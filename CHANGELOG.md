@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Changed
+- Added Phase 3 deterministic Zephyr simulator impairment scheduling for loss,
+  duplicate, reorder, malformed packets and GPIO heartbeat gaps, plus debounce,
+  pulse-duration and RTP-timing calculations.
 - Extended Phase 3 Zephyr implementation with worker RTP/AAC graph descriptions,
   RTP fan-out branches, Zephyr source capabilities, heartbeat thresholds and
   timing profile fields. Live decode, real sender and native plugin acceptance

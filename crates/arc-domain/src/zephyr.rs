@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ZephyrParseError {
@@ -295,6 +295,99 @@ impl GpioStateTracker {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpioDebouncer {
+    stable_mask: Option<u32>,
+    pending_mask: Option<u32>,
+    pending_since_ms: Option<u64>,
+    debounce_ms: u64,
+}
+
+impl GpioDebouncer {
+    pub fn new(debounce_ms: u64) -> Self {
+        Self {
+            stable_mask: None,
+            pending_mask: None,
+            pending_since_ms: None,
+            debounce_ms,
+        }
+    }
+
+    pub fn observe(&mut self, logical_mask: u32, now_ms: u64) -> Option<(u32, u32)> {
+        let stable = self.stable_mask.unwrap_or(logical_mask);
+        if self.stable_mask.is_none() {
+            self.stable_mask = Some(logical_mask);
+            return None;
+        }
+        if stable == logical_mask {
+            self.pending_mask = None;
+            self.pending_since_ms = None;
+            return None;
+        }
+        if self.pending_mask != Some(logical_mask) {
+            self.pending_mask = Some(logical_mask);
+            self.pending_since_ms = Some(now_ms);
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(self.pending_since_ms.unwrap_or(now_ms));
+        if elapsed >= self.debounce_ms {
+            let previous = stable;
+            self.stable_mask = Some(logical_mask);
+            self.pending_mask = None;
+            self.pending_since_ms = None;
+            return Some((previous, logical_mask));
+        }
+        None
+    }
+
+    pub fn reset(&mut self) {
+        self.stable_mask = None;
+        self.pending_mask = None;
+        self.pending_since_ms = None;
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpioPulse {
+    pub pin: u8,
+    pub on_ms: u64,
+    pub off_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GpioPulseTracker {
+    active_on_ms: [Option<u64>; 5],
+}
+
+impl GpioPulseTracker {
+    pub fn observe(&mut self, transitions: &[GpioTransition], now_ms: u64) -> Vec<GpioPulse> {
+        let mut pulses = Vec::new();
+        for transition in transitions {
+            if transition.pin >= 5 {
+                continue;
+            }
+            if transition.logical_on {
+                self.active_on_ms[transition.pin as usize] = Some(now_ms);
+            } else if let Some(on_ms) = self.active_on_ms[transition.pin as usize].take() {
+                pulses.push(GpioPulse {
+                    pin: transition.pin,
+                    on_ms,
+                    off_ms: now_ms,
+                });
+            }
+        }
+        pulses
+    }
+}
+
+pub fn zephyr_gpio_dispatch_ms(
+    rtp_timestamp: u32,
+    decoded_playout_ms: u64,
+    timing_offset_ms: i64,
+) -> i64 {
+    rtp_timestamp as i64 * 1000 / 48_000 + decoded_playout_ms as i64 + timing_offset_ms
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GpioHealthState {
@@ -515,10 +608,53 @@ mod tests {
         let mut health = GpioHealthTracker::new(profile);
         let now = Utc::now();
         assert_eq!(health.observe(now), GpioHealthState::Healthy);
-        assert_eq!(health.refresh(now + chrono::Duration::milliseconds(10_001)), GpioHealthState::Warning);
-        assert_eq!(health.refresh(now + chrono::Duration::milliseconds(15_001)), GpioHealthState::Stale);
+        assert_eq!(
+            health.refresh(now + chrono::Duration::milliseconds(10_001)),
+            GpioHealthState::Warning
+        );
+        assert_eq!(
+            health.refresh(now + chrono::Duration::milliseconds(15_001)),
+            GpioHealthState::Stale
+        );
         health.reset();
         assert_eq!(health.refresh(now), GpioHealthState::Healthy);
+    }
+
+    #[test]
+    fn gpio_debounce_requires_stable_mask_for_configured_interval() {
+        let mut debouncer = GpioDebouncer::new(20);
+        assert_eq!(debouncer.observe(0x1f, 0), None);
+        assert_eq!(debouncer.observe(0x1e, 5), None);
+        assert_eq!(debouncer.observe(0x1e, 24), None);
+        assert_eq!(debouncer.observe(0x1e, 25), Some((0x1f, 0x1e)));
+    }
+
+    #[test]
+    fn gpio_pulse_tracker_calculates_completed_duration() {
+        let mut tracker = GpioPulseTracker::default();
+        let on = vec![GpioTransition {
+            pin: 0,
+            logical_on: true,
+        }];
+        assert!(tracker.observe(&on, 100).is_empty());
+        let off = vec![GpioTransition {
+            pin: 0,
+            logical_on: false,
+        }];
+        assert_eq!(
+            tracker.observe(&off, 590),
+            vec![GpioPulse {
+                pin: 0,
+                on_ms: 100,
+                off_ms: 590
+            }]
+        );
+    }
+
+    #[test]
+    fn gpio_dispatch_uses_rtp_clock_decoded_delay_and_offset() {
+        assert_eq!(zephyr_gpio_dispatch_ms(240_640, 500, 25), 5538);
+        assert_eq!(zephyr_gpio_dispatch_ms(240_640, 500, -25), 5488);
     }
 
     #[test]

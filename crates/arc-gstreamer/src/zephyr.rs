@@ -2,8 +2,8 @@ use std::net::{IpAddr, SocketAddr};
 
 use arc_application::{PortError, PortResult, SignalEvent};
 use arc_domain::{
-    GpioStateTracker, RtpHeader, SequenceHealth, SourceMediaProfile, parse_gpio_payload,
-    parse_rtp, scan_adts,
+    parse_gpio_payload, parse_rtp, scan_adts, GpioStateTracker, RtpHeader, SequenceHealth,
+    SourceMediaProfile,
 };
 use chrono::Utc;
 use tokio::{net::UdpSocket, sync::mpsc};
@@ -28,6 +28,119 @@ pub struct ZephyrSimulatorChannel {
     pub port: u16,
     pub audio_ssrc: u32,
     pub gpio_ssrc: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZephyrImpairment {
+    DropAudioEvery(u32),
+    DuplicateAudioEvery(u32),
+    ReorderAudioPairEvery(u32),
+    MalformedEvery(u32),
+    GpioHeartbeatGap(u32),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ZephyrSimulatorPlan {
+    pub channel_count: u8,
+    pub packet_count: u32,
+    pub impairments: Vec<ZephyrImpairment>,
+}
+
+impl ZephyrSimulatorPlan {
+    pub fn five_channel(packet_count: u32, impairments: Vec<ZephyrImpairment>) -> Self {
+        Self {
+            channel_count: 5,
+            packet_count,
+            impairments,
+        }
+    }
+
+    pub fn scheduled_actions(&self) -> Vec<ZephyrScheduledAction> {
+        let mut actions = Vec::new();
+        for packet_index in 0..self.packet_count {
+            for channel in 0..self.channel_count {
+                if self.impairments.iter().any(|impairment| {
+                    matches!(impairment, ZephyrImpairment::ReorderAudioPairEvery(interval)
+                        if *interval > 0 && packet_index % *interval == 0)
+                }) {
+                    actions.push(ZephyrScheduledAction::ReorderPair {
+                        channel_index: channel,
+                        packet_index,
+                    });
+                }
+                if self.impairments.iter().any(|impairment| {
+                    matches!(impairment, ZephyrImpairment::GpioHeartbeatGap(interval)
+                        if *interval > 0 && packet_index % *interval == 0)
+                }) {
+                    actions.push(ZephyrScheduledAction::GpioHeartbeatGap {
+                        channel_index: channel,
+                        packet_index,
+                    });
+                }
+                if self.impairments.iter().any(|impairment| {
+                    matches!(impairment, ZephyrImpairment::MalformedEvery(interval)
+                        if *interval > 0 && packet_index % *interval == 0)
+                }) {
+                    actions.push(ZephyrScheduledAction::Malformed {
+                        channel_index: channel,
+                        packet_index,
+                    });
+                }
+                if self.impairments.iter().any(|impairment| {
+                    matches!(impairment, ZephyrImpairment::DropAudioEvery(interval)
+                        if *interval > 0 && packet_index % *interval == 0)
+                }) {
+                    actions.push(ZephyrScheduledAction::DropAudio {
+                        channel_index: channel,
+                        packet_index,
+                    });
+                    continue;
+                }
+                actions.push(ZephyrScheduledAction::SendAudio {
+                    channel_index: channel,
+                    packet_index,
+                });
+                if self.impairments.iter().any(|impairment| {
+                    matches!(impairment, ZephyrImpairment::DuplicateAudioEvery(interval)
+                        if *interval > 0 && packet_index % *interval == 0)
+                }) {
+                    actions.push(ZephyrScheduledAction::SendAudioDuplicate {
+                        channel_index: channel,
+                        packet_index,
+                    });
+                }
+            }
+        }
+        actions
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZephyrScheduledAction {
+    SendAudio {
+        channel_index: u8,
+        packet_index: u32,
+    },
+    SendAudioDuplicate {
+        channel_index: u8,
+        packet_index: u32,
+    },
+    DropAudio {
+        channel_index: u8,
+        packet_index: u32,
+    },
+    Malformed {
+        channel_index: u8,
+        packet_index: u32,
+    },
+    ReorderPair {
+        channel_index: u8,
+        packet_index: u32,
+    },
+    GpioHeartbeatGap {
+        channel_index: u8,
+        packet_index: u32,
+    },
 }
 
 impl ZephyrSimulatorChannel {
@@ -106,11 +219,7 @@ impl ZephyrReceiver {
     pub fn channels(
         source_id: Uuid,
         profile: SourceMediaProfile,
-    ) -> (
-        Self,
-        mpsc::Receiver<Vec<u8>>,
-        mpsc::Receiver<SignalEvent>,
-    ) {
+    ) -> (Self, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<SignalEvent>) {
         let (audio_tx, audio_rx) = mpsc::channel(ZEPHYR_AUDIO_QUEUE);
         let (gpio_tx, gpio_rx) = mpsc::channel(ZEPHYR_GPIO_QUEUE);
         (
@@ -275,9 +384,8 @@ impl ZephyrReceiver {
         if header.payload_type == gpio_payload_type && header.ssrc == gpio_ssrc {
             gpio_sequence.observe(header.sequence);
             statistics.gpio_packets += 1;
-            let state = parse_gpio_payload(payload, gpio_profile).map_err(|error| {
-                zephyr_error("invalid_gpio_payload", &format!("{error:?}"))
-            })?;
+            let state = parse_gpio_payload(payload, gpio_profile)
+                .map_err(|error| zephyr_error("invalid_gpio_payload", &format!("{error:?}")))?;
             let transitions = gpio_tracker.observe(&state);
             if transitions.is_empty() {
                 return Ok(());
@@ -349,9 +457,7 @@ mod tests {
 
     #[tokio::test]
     async fn receives_audio_and_gpio_from_exact_sender() {
-        let source_port_reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
+        let source_port_reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let receive_port = source_port_reservation.local_addr().unwrap().port();
         drop(source_port_reservation);
 
@@ -419,7 +525,13 @@ mod tests {
         let channels = (0..5)
             .map(|index| ZephyrSimulatorChannel::for_index(index).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(channels.iter().map(|channel| channel.port).collect::<Vec<_>>(), vec![9150, 9151, 9152, 9153, 9154]);
+        assert_eq!(
+            channels
+                .iter()
+                .map(|channel| channel.port)
+                .collect::<Vec<_>>(),
+            vec![9150, 9151, 9152, 9153, 9154]
+        );
 
         let audio = build_zephyr_adts_payload(3);
         assert_eq!(scan_adts(&audio).len(), 3);
@@ -433,5 +545,38 @@ mod tests {
         assert_eq!(header.payload_type, 99);
         assert_eq!(header.ssrc, 0x00518c3b);
         assert_eq!(header.sequence, 34064);
+    }
+
+    #[test]
+    fn simulator_plan_schedules_loss_duplicate_reorder_malformed_and_gap() {
+        let plan = ZephyrSimulatorPlan::five_channel(
+            2,
+            vec![
+                ZephyrImpairment::DropAudioEvery(2),
+                ZephyrImpairment::DuplicateAudioEvery(2),
+                ZephyrImpairment::ReorderAudioPairEvery(2),
+                ZephyrImpairment::MalformedEvery(2),
+                ZephyrImpairment::GpioHeartbeatGap(2),
+            ],
+        );
+        let actions = plan.scheduled_actions();
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, ZephyrScheduledAction::DropAudio { .. })));
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, ZephyrScheduledAction::ReorderPair { .. })));
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, ZephyrScheduledAction::Malformed { .. })));
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, ZephyrScheduledAction::GpioHeartbeatGap { .. })));
+        let duplicate_plan =
+            ZephyrSimulatorPlan::five_channel(1, vec![ZephyrImpairment::DuplicateAudioEvery(1)]);
+        assert!(duplicate_plan
+            .scheduled_actions()
+            .iter()
+            .any(|action| { matches!(action, ZephyrScheduledAction::SendAudioDuplicate { .. }) }));
     }
 }

@@ -34,7 +34,8 @@ mod zephyr;
 
 pub use zephyr::{
     build_zephyr_adts_payload, build_zephyr_gpio_payload, build_zephyr_rtp_packet,
-    ZephyrReceiver, ZephyrReceiverStatistics, ZephyrSimulatorChannel,
+    ZephyrImpairment, ZephyrReceiver, ZephyrReceiverStatistics, ZephyrScheduledAction,
+    ZephyrSimulatorChannel, ZephyrSimulatorPlan,
 };
 
 pub struct GstreamerMediaPipeline {

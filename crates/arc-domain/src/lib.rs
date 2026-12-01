@@ -13,7 +13,7 @@ pub use worker::{
     WorkerState,
 };
 pub use zephyr::{
-    AdtsFrame, AdtsProfile, AdtsReassembler, GpioState, GpioStateTracker, GpioTransition,
-    RtpHeader, SequenceHealth, ZephyrGpioProfile, ZephyrParseError, ZephyrUdpProfile,
-    parse_rtp, parse_gpio_payload, scan_adts,
+    AdtsFrame, AdtsProfile, AdtsReassembler, GpioHealthState, GpioHealthTracker, GpioState,
+    GpioStateTracker, GpioTransition, RtpHeader, SequenceHealth, ZephyrGpioProfile,
+    ZephyrParseError, ZephyrTimingMode, ZephyrUdpProfile, parse_gpio_payload, parse_rtp, scan_adts,
 };

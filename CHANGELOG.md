@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Changed
+- Extended Phase 3 Zephyr implementation with worker RTP/AAC graph descriptions,
+  RTP fan-out branches, Zephyr source capabilities, heartbeat thresholds and
+  timing profile fields. Live decode, real sender and native plugin acceptance
+  remain open.
 - Added deterministic Zephyr simulator builders for five channel ports,
   ADTS frames, GPIO masks and RTP packets. Live sender timing and native output
   acceptance remain external.

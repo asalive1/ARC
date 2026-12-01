@@ -64,6 +64,11 @@ export type SourceMediaProfile =
         maskOffset: number;
         enabledMask: number;
         activeLow: boolean;
+        heartbeatWarningMs: number;
+        heartbeatStaleMs: number;
+        transitionDebounceMs: number;
+        timingMode: "arrival" | "rtp_timestamp" | "decoded_playout" | "configured_offset";
+        timingOffsetMs: number;
       };
     };
 

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ZephyrParseError {
@@ -184,11 +185,26 @@ impl AdtsReassembler {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct ZephyrGpioProfile {
     pub payload_length: usize,
     pub mask_offset: usize,
     pub enabled_mask: u32,
     pub active_low: bool,
+    pub heartbeat_warning_ms: u64,
+    pub heartbeat_stale_ms: u64,
+    pub transition_debounce_ms: u64,
+    pub timing_mode: ZephyrTimingMode,
+    pub timing_offset_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZephyrTimingMode {
+    Arrival,
+    RtpTimestamp,
+    DecodedPlayout,
+    ConfiguredOffset,
 }
 
 impl Default for ZephyrGpioProfile {
@@ -198,6 +214,11 @@ impl Default for ZephyrGpioProfile {
             mask_offset: 10,
             enabled_mask: 0x1f,
             active_low: true,
+            heartbeat_warning_ms: 10_000,
+            heartbeat_stale_ms: 15_000,
+            transition_debounce_ms: 0,
+            timing_mode: ZephyrTimingMode::DecodedPlayout,
+            timing_offset_ms: 0,
         }
     }
 }
@@ -271,6 +292,68 @@ impl GpioStateTracker {
 
     pub fn reset(&mut self) {
         self.baseline = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpioHealthState {
+    Healthy,
+    Warning,
+    Stale,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpioHealthTracker {
+    profile: ZephyrGpioProfile,
+    last_valid_packet: Option<DateTime<Utc>>,
+    state: GpioHealthState,
+}
+
+impl GpioHealthTracker {
+    pub fn new(profile: ZephyrGpioProfile) -> Self {
+        Self {
+            profile,
+            last_valid_packet: None,
+            state: GpioHealthState::Healthy,
+        }
+    }
+
+    pub fn observe(&mut self, now: DateTime<Utc>) -> GpioHealthState {
+        let elapsed = self
+            .last_valid_packet
+            .map(|previous| (now - previous).num_milliseconds().max(0) as u64)
+            .unwrap_or(0);
+        self.last_valid_packet = Some(now);
+        self.state = if elapsed >= self.profile.heartbeat_stale_ms {
+            GpioHealthState::Stale
+        } else if elapsed >= self.profile.heartbeat_warning_ms {
+            GpioHealthState::Warning
+        } else {
+            GpioHealthState::Healthy
+        };
+        self.state
+    }
+
+    pub fn refresh(&mut self, now: DateTime<Utc>) -> GpioHealthState {
+        let Some(previous) = self.last_valid_packet else {
+            self.state = GpioHealthState::Healthy;
+            return self.state;
+        };
+        let elapsed = (now - previous).num_milliseconds().max(0) as u64;
+        self.state = if elapsed >= self.profile.heartbeat_stale_ms {
+            GpioHealthState::Stale
+        } else if elapsed >= self.profile.heartbeat_warning_ms {
+            GpioHealthState::Warning
+        } else {
+            GpioHealthState::Healthy
+        };
+        self.state
+    }
+
+    pub fn reset(&mut self) {
+        self.last_valid_packet = None;
+        self.state = GpioHealthState::Healthy;
     }
 }
 
@@ -424,6 +507,18 @@ mod tests {
         let state = parse_gpio_payload(&payload, &profile).unwrap();
         assert_eq!(state.raw_mask, 0xff);
         assert_eq!(state.logical_mask, 0);
+    }
+
+    #[test]
+    fn gpio_health_tracks_warning_and_stale_thresholds() {
+        let profile = ZephyrGpioProfile::default();
+        let mut health = GpioHealthTracker::new(profile);
+        let now = Utc::now();
+        assert_eq!(health.observe(now), GpioHealthState::Healthy);
+        assert_eq!(health.refresh(now + chrono::Duration::milliseconds(10_001)), GpioHealthState::Warning);
+        assert_eq!(health.refresh(now + chrono::Duration::milliseconds(15_001)), GpioHealthState::Stale);
+        health.reset();
+        assert_eq!(health.refresh(now), GpioHealthState::Healthy);
     }
 
     #[test]

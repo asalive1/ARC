@@ -200,18 +200,35 @@ pub fn estimate_pipeline_requirements(
     destination: &DestinationMediaProfile,
 ) -> Result<PipelineEstimate, MediaProfileError> {
     let media_path = plan_media_path(source, destination)?;
-    let (platform, audio_backends, ingress, egress) = match media_path {
+    let (platform, audio_backends, ingress, egress, codecs, signal_parsers) =
+        match media_path {
         MediaPath::AlsaL16ToRtpL16 => (
             Some(Platform::Linux),
             ["alsa".to_owned()].into_iter().collect(),
             None,
             Some(48_000 * 2 * 16),
+            Default::default(),
+            Default::default(),
         ),
         MediaPath::RtpL16ToRtpL16
         | MediaPath::RtpL24ToRtpL24
         | MediaPath::RtpMp2tToSrtMpegTs
-        | MediaPath::SrtMpegTsToSrtMpegTs
-        | MediaPath::ZephyrConnectRtpToRtpL16 => (None, Default::default(), None, None),
+        | MediaPath::SrtMpegTsToSrtMpegTs => (
+            None,
+            Default::default(),
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+        ),
+        MediaPath::ZephyrConnectRtpToRtpL16 => (
+            None,
+            Default::default(),
+            None,
+            Some(48_000 * 2 * 16),
+            ["aac-lc".to_owned()].into_iter().collect(),
+            ["zephyr_gpio".to_owned()].into_iter().collect(),
+        ),
     };
     Ok(PipelineEstimate {
         media_path,
@@ -220,6 +237,8 @@ pub fn estimate_pipeline_requirements(
             destination_adapter: Some(destination.adapter_id().to_owned()),
             platform,
             audio_backends,
+            codecs,
+            signal_parsers,
             capacity_units: 2,
             ingress_bits_per_second: ingress,
             egress_bits_per_second: egress,
@@ -273,6 +292,8 @@ pub fn validate_source_profile(source: &SourceMediaProfile) -> Result<(), MediaP
                 || gpio.payload_length != 13
                 || gpio.mask_offset != 10
                 || gpio.enabled_mask != 0x1f
+                || gpio.heartbeat_warning_ms == 0
+                || gpio.heartbeat_stale_ms <= gpio.heartbeat_warning_ms
             {
                 Err(MediaProfileError::InvalidZephyrProfile)
             } else {

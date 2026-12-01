@@ -810,6 +810,11 @@ function WorkspaceApp({
             maskOffset: 10,
             enabledMask: 31,
             activeLow: true,
+            heartbeatWarningMs: 10000,
+            heartbeatStaleMs: 15000,
+            transitionDebounceMs: 0,
+            timingMode: "decoded_playout",
+            timingOffsetMs: 0,
           },
         };
       }

@@ -5,9 +5,11 @@
 Phase 3 has begun. The framework-neutral RTP/ADTS/GPIO parser foundations,
 persisted Zephyr source profile/API/UI fields, bounded exact-sender UDP
 receiver, and deterministic five-channel packet builders are implemented.
-They pass domain, GStreamer, UI, and GitHub CI validation. Worker attachment,
-AAC decode delivery, heartbeat/timing alignment, simulator impairments,
-native plugin integration and live sender acceptance remain open.
+They pass domain, GStreamer, UI, OpenAPI, and GitHub CI validation. Worker
+RTP/AAC graph descriptions and fan-out branches are implemented. Worker
+attachment/restart reconciliation, live AAC appsrc decode delivery,
+heartbeat debounce/pulse execution and timing alignment, simulator
+impairments, native plugin integration and live sender acceptance remain open.
 
 The focused PostgreSQL test
 `route_batch_execution_dispatches_and_records_worker_acknowledgement` also

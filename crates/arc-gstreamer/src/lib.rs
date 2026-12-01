@@ -32,7 +32,10 @@ const MAX_ACTIVE_PREVIEWS: usize = 8;
 
 mod zephyr;
 
-pub use zephyr::{ZephyrReceiver, ZephyrReceiverStatistics};
+pub use zephyr::{
+    build_zephyr_adts_payload, build_zephyr_gpio_payload, build_zephyr_rtp_packet,
+    ZephyrReceiver, ZephyrReceiverStatistics, ZephyrSimulatorChannel,
+};
 
 pub struct GstreamerMediaPipeline {
     pipelines: Mutex<PipelineState>,
@@ -1455,6 +1458,35 @@ pub fn pipeline_description(
                 *destination_mode
             )?)?,
         ),
+        (
+            MediaPath::ZephyrConnectRtpToRtpL16,
+            SourceMediaProfile::ZephyrConnectRtp {
+                bind_address,
+                port,
+                audio_payload_type,
+                audio_ssrc,
+                ..
+            },
+            DestinationMediaProfile::RtpL16 {
+                address,
+                port: destination_port,
+                payload_type: destination_payload_type,
+            },
+        ) => format!(
+            "udpsrc address={} port={port} caps={} ! \
+             rtpjitterbuffer latency=500 ! rtpmp4adepay ! aacparse ! avdec_aac ! \
+             audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
+             rtpL16pay pt={destination_payload_type} ! \
+             udpsink host={} port={destination_port} sync=false async=false",
+            gst_string(&bind_address.to_string())?,
+            gst_string(
+                &format!(
+                    "application/x-rtp,media=(string)audio,payload=(int){audio_payload_type},\
+                     clock-rate=(int)48000,encoding-name=(string)MP4A-LATM,ssrc=(uint){audio_ssrc}"
+                )
+            )?,
+            gst_string(&address.to_string())?,
+        ),
         _ => {
             return Err(pipeline_error(
                 "unsupported_media_path",
@@ -1509,12 +1541,25 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
             "srtsrc uri={} ! tee name=source_tee",
             gst_string(&srt_uri(host, *port, *mode)?)?,
         ),
-        SourceMediaProfile::ZephyrConnectRtp { .. } => {
-            return Err(pipeline_error(
-                "zephyr_receive_unimplemented",
-                "Zephyr Connect RTP receive is not implemented by the runtime adapter",
-            ))
-        }
+        SourceMediaProfile::ZephyrConnectRtp {
+            bind_address,
+            port,
+            audio_payload_type,
+            audio_ssrc,
+            ..
+        } => format!(
+            "udpsrc address={} port={port} caps={} ! \
+             rtpjitterbuffer latency=500 ! rtpmp4adepay ! aacparse ! avdec_aac ! \
+             audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
+             tee name=source_tee",
+            gst_string(&bind_address.to_string())?,
+            gst_string(
+                &format!(
+                    "application/x-rtp,media=(string)audio,payload=(int){audio_payload_type},\
+                     clock-rate=(int)48000,encoding-name=(string)MP4A-LATM,ssrc=(uint){audio_ssrc}"
+                )
+            )?,
+        ),
     };
     Ok(description)
 }
@@ -1565,6 +1610,18 @@ fn shared_branch_description(
                 gst_string(&srt_uri(host, *port, *mode)?)?,
             )
         }
+        (
+            Ok(MediaPath::ZephyrConnectRtpToRtpL16),
+            DestinationMediaProfile::RtpL16 {
+                address,
+                port,
+                payload_type,
+            },
+        ) => format!(
+            "{queue} ! rtpL16pay pt={payload_type} ! \
+             udpsink host={} port={port} sync=false async=false",
+            gst_string(&address.to_string())?,
+        ),
         _ => {
             return Err(pipeline_error(
                 "unsupported_media_path",
@@ -1778,6 +1835,40 @@ mod tests {
             gst::parse::bin_from_description(&branch, true)
                 .unwrap_or_else(|error| panic!("invalid destination branch {branch}: {error}"));
         }
+    }
+
+    #[test]
+    fn zephyr_profile_builds_aac_rtp_and_rtp_l16_branch_descriptions() {
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test0".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 9150,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::from([99, 49, 96, 47])),
+            allowed_source_port: 55097,
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 5004,
+            payload_type: 96,
+        };
+        let pipeline = pipeline_description(&source, &destination).unwrap();
+        assert!(pipeline.contains("udpsrc"));
+        assert!(pipeline.contains("rtpmp4adepay"));
+        assert!(pipeline.contains("aacparse"));
+        assert!(pipeline.contains("avdec_aac"));
+        assert!(pipeline.contains("rtpL16pay pt=96"));
+        assert!(pipeline.contains("udpsink"));
+
+        let shared = shared_source_description(&source).unwrap();
+        assert!(shared.contains("tee name=source_tee"));
+        let branch = shared_branch_description(&source, &destination).unwrap();
+        assert!(branch.contains("rtpL16pay pt=96"));
     }
 
     #[test]

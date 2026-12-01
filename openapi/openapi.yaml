@@ -1433,7 +1433,7 @@ components:
                   minimum: 7
             gpio:
               type: object
-              required: [payloadLength, maskOffset, enabledMask, activeLow]
+              required: [payloadLength, maskOffset, enabledMask, activeLow, heartbeatWarningMs, heartbeatStaleMs, transitionDebounceMs, timingMode, timingOffsetMs]
               properties:
                 payloadLength:
                   type: integer
@@ -1446,6 +1446,24 @@ components:
                   const: 31
                 activeLow:
                   type: boolean
+                heartbeatWarningMs:
+                  type: integer
+                  minimum: 1
+                  default: 10000
+                heartbeatStaleMs:
+                  type: integer
+                  minimum: 1
+                  default: 15000
+                transitionDebounceMs:
+                  type: integer
+                  minimum: 0
+                  default: 0
+                timingMode:
+                  type: string
+                  enum: [arrival, rtp_timestamp, decoded_playout, configured_offset]
+                  default: decoded_playout
+                timingOffsetMs:
+                  type: integer
     DestinationMediaProfile:
       description: RTP L24 uses 48 kHz stereo linear PCM and an endpoint-local dynamic payload type.
       oneOf:

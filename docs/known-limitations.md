@@ -27,8 +27,9 @@
 - Phase 3 Zephyr RTP/ADTS/GPIO receive and live AAC decode are not complete.
   The source profile/API/UI, domain parser, and bounded exact-sender UDP receive
   path are implemented and tested. Worker attachment, ADTS frame delivery to
-  GStreamer, GPIO heartbeat, impairment scheduling, five-channel live soak,
-  live timing, real output and native plugin acceptance remain open.
+  GStreamer graph descriptions and heartbeat/timing profile fields are added;
+  live appsrc/decode attachment, debounce/pulse execution, impairment scheduling,
+  five-channel live soak, live timing, real output and native plugin acceptance remain open.
 
 - Event replay and WebSocket snapshot/replay are not implemented.
 - Network-interface discovery is an interface contract, not a completed

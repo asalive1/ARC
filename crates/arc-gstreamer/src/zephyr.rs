@@ -22,6 +22,66 @@ pub struct ZephyrReceiverStatistics {
     pub gpio_transitions: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ZephyrSimulatorChannel {
+    pub channel_index: u8,
+    pub port: u16,
+    pub audio_ssrc: u32,
+    pub gpio_ssrc: u32,
+}
+
+impl ZephyrSimulatorChannel {
+    pub fn for_index(channel_index: u8) -> Option<Self> {
+        if channel_index >= 5 {
+            return None;
+        }
+        let offset = u16::from(channel_index);
+        Some(Self {
+            channel_index,
+            port: 9150u16.saturating_add(offset),
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+        })
+    }
+}
+
+pub fn build_zephyr_adts_payload(frame_count: usize) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for _ in 0..frame_count {
+        payload.extend_from_slice(&[0xff, 0xf1, 0x4c, 0x80, 0x04, 0x00, 0xfc]);
+        payload.extend_from_slice(&[0u8; 25]);
+    }
+    payload
+}
+
+pub fn build_zephyr_gpio_payload(group: u8, counter: u16, raw_mask: u32) -> [u8; 13] {
+    let mut payload = [0u8; 13];
+    payload[0] = 0x19;
+    payload[1..5].copy_from_slice(&1u32.to_be_bytes());
+    payload[5..7].copy_from_slice(&0x0034u16.to_be_bytes());
+    payload[7] = group;
+    payload[8..10].copy_from_slice(&counter.to_be_bytes());
+    payload[10..13].copy_from_slice(&[0, 0, (raw_mask & 0xff) as u8]);
+    payload
+}
+
+pub fn build_zephyr_rtp_packet(
+    payload_type: u8,
+    ssrc: u32,
+    sequence: u16,
+    timestamp: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(12 + payload.len());
+    packet.push(0x80);
+    packet.push(payload_type);
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(&timestamp.to_be_bytes());
+    packet.extend_from_slice(&ssrc.to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
 impl Default for ZephyrReceiverStatistics {
     fn default() -> Self {
         Self {
@@ -352,5 +412,26 @@ mod tests {
             parse_rtp(&[0u8; 11]),
             Err(ZephyrParseError::DatagramTooShort)
         );
+    }
+
+    #[test]
+    fn simulator_builds_five_channels_and_deterministic_packets() {
+        let channels = (0..5)
+            .map(|index| ZephyrSimulatorChannel::for_index(index).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(channels.iter().map(|channel| channel.port).collect::<Vec<_>>(), vec![9150, 9151, 9152, 9153, 9154]);
+
+        let audio = build_zephyr_adts_payload(3);
+        assert_eq!(scan_adts(&audio).len(), 3);
+        let gpio = build_zephyr_gpio_payload(12, 0x1234, 0x1e);
+        assert_eq!(gpio.len(), 13);
+        assert_eq!(gpio[7], 12);
+        assert_eq!(&gpio[10..13], &[0, 0, 0x1e]);
+
+        let packet = build_zephyr_rtp_packet(99, 0x00518c3b, 34064, 1187896110, &audio);
+        let header = parse_rtp(&packet).unwrap();
+        assert_eq!(header.payload_type, 99);
+        assert_eq!(header.ssrc, 0x00518c3b);
+        assert_eq!(header.sequence, 34064);
     }
 }

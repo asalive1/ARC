@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Changed
+- Added deterministic Zephyr simulator builders for five channel ports,
+  ADTS frames, GPIO masks and RTP packets. Live sender timing and native output
+  acceptance remain external.
 - Added a tested Phase 3 Zephyr UDP receive slice for exact sender identity,
   RTP PT/SSRC demux, sequence accounting, ADTS extraction and GPIO transitions.
   Live AAC decode, timing alignment and native/host acceptance remain open.

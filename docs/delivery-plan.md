@@ -2,6 +2,13 @@
 
 **Status:** Phase 1 implementation and the current Phase 2 routing scope are complete. External hardware, public-DNS/TLS, native-plugin, and release-artifact gates remain open and are not represented as passed. The Phase 2 routing scope is immediate/Take, explicit replacement, shared-source fan-out, and saved route presets/salvos; locks, concurrency, granular permissions, and user-facing undo/rollback remain explicitly deferred. Closeout verification passes 81 UI tests, 23 GStreamer tests, 16 default PostgreSQL/API tests, the fenced preview PostgreSQL test, Rust unit suites, production API/UI builds, and the live test-host health route. Remaining external gates include native hardware, final SRT receiver, public certificate issuance, ARM64/Windows smoke tests, package/license closure, and operator-approved release/tagging.
 
+Phase 3 has begun. The framework-neutral RTP/ADTS/GPIO parser foundations,
+persisted Zephyr source profile/API/UI fields, bounded exact-sender UDP
+receiver, and deterministic five-channel packet builders are implemented.
+They pass domain, GStreamer, UI, and GitHub CI validation. Worker attachment,
+AAC decode delivery, heartbeat/timing alignment, simulator impairments,
+native plugin integration and live sender acceptance remain open.
+
 The focused PostgreSQL test
 `route_batch_execution_dispatches_and_records_worker_acknowledgement` also
 verifies that failed Stop retains the reservation and scheduler capacity until

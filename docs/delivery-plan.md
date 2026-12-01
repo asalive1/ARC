@@ -13,7 +13,11 @@ impairments, native plugin integration and live sender acceptance remain open.
 
 Phase 3 now also has deterministic loss, duplicate, reorder, malformed datagram,
 heartbeat-gap, debounce, pulse-duration and RTP-timing calculations. These are
-synthetic domain/test capabilities, not live sender or native plugin evidence.
+synthetic domain/test capabilities. The synthetic worker lifecycle now also
+attaches Zephyr appsrc ADTS/AAC graphs, receives exact-sender UDP packets,
+pushes frames into GStreamer and stops the receiver with the last route. Live
+sender, restart reconciliation, 60-minute soak, native plugin and real-output
+measurements remain external evidence.
 
 The focused PostgreSQL test
 `route_batch_execution_dispatches_and_records_worker_acknowledgement` also

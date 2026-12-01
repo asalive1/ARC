@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use gstreamer_app::{AppSink, AppSinkCallbacks};
+use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use serde::Deserialize;
 use tokio::sync::mpsc::{self, error::TrySendError, Receiver};
 use uuid::Uuid;
@@ -157,6 +157,11 @@ struct ManagedSourceGroup {
     pipeline: gst::Pipeline,
     tee: gst::Element,
     active_branches: HashSet<Uuid>,
+    zephyr_profile: Option<SourceMediaProfile>,
+    zephyr_source_id: Option<Uuid>,
+    zephyr_appsrc: Option<AppSrc>,
+    zephyr_shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    zephyr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Deserialize)]
@@ -296,6 +301,9 @@ impl GstreamerMediaPipeline {
             description,
             branch,
         )?;
+        if let SourceMediaProfile::ZephyrConnectRtp { .. } = source {
+            attach_zephyr_profile(&mut state, identity, source)?;
+        }
         state.previews.insert(pipeline_id);
         if reserved {
             state.reserved_previews.insert(pipeline_id);
@@ -475,6 +483,12 @@ impl MediaPipeline for GstreamerMediaPipeline {
                 source_description,
                 branch_description,
             )?;
+            if let Some(profile) =
+                matches!(&route.source, SourceMediaProfile::ZephyrConnectRtp { .. })
+                    .then(|| route.source.clone())
+            {
+                attach_zephyr_profile(&mut state, identity, &profile)?;
+            }
         } else {
             state.pipelines.insert(
                 specification.pipeline_id,
@@ -893,6 +907,11 @@ fn prepare_shared_pipeline(
                 pipeline,
                 tee,
                 active_branches: HashSet::new(),
+                zephyr_profile: None,
+                zephyr_source_id: None,
+                zephyr_appsrc: None,
+                zephyr_shutdown: None,
+                zephyr_task: None,
             },
         );
     }
@@ -910,6 +929,38 @@ fn prepare_shared_pipeline(
             health_reasons: Vec::new(),
         },
     );
+    Ok(())
+}
+
+fn attach_zephyr_profile(
+    state: &mut PipelineState,
+    identity: PipelineSourceIdentity,
+    source: &SourceMediaProfile,
+) -> PortResult<()> {
+    let SourceMediaProfile::ZephyrConnectRtp { .. } = source else {
+        return Ok(());
+    };
+    let group = state.source_groups.get_mut(&identity).ok_or_else(|| {
+        pipeline_error(
+            "zephyr_source_group_missing",
+            "Zephyr source group was not prepared",
+        )
+    })?;
+    let appsrc = group
+        .pipeline
+        .by_name("zephyr_appsrc")
+        .and_then(|element| element.downcast::<AppSrc>().ok())
+        .ok_or_else(|| {
+            pipeline_error(
+                "zephyr_appsrc_missing",
+                "Zephyr shared source graph has no appsrc",
+            )
+        })?;
+    appsrc.set_property("format", gst::Format::Time);
+    appsrc.set_is_live(true);
+    group.zephyr_profile = Some(source.clone());
+    group.zephyr_source_id = Some(identity.source_id);
+    group.zephyr_appsrc = Some(appsrc);
     Ok(())
 }
 
@@ -936,6 +987,70 @@ fn isolate_branch_flow(
             }
             Ok(gst::FlowSuccess::Ok)
         }
+    }
+}
+
+fn start_zephyr_receiver_for_group(group: &mut ManagedSourceGroup) -> PortResult<()> {
+    let Some(profile) = group.zephyr_profile.clone() else {
+        return Ok(());
+    };
+    if group.zephyr_task.is_some() {
+        return Ok(());
+    }
+    let Some(appsrc) = group.zephyr_appsrc.clone() else {
+        return Err(pipeline_error(
+            "zephyr_appsrc_missing",
+            "Zephyr shared source graph has no appsrc",
+        ));
+    };
+    let source_id = group.zephyr_source_id.unwrap_or_else(Uuid::new_v4);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (receiver, mut audio_rx, mut gpio_rx) =
+        ZephyrReceiver::channels(source_id, profile);
+    let receiver_shutdown = shutdown_rx.clone();
+    let receiver_task = tokio::spawn(async move {
+        if let Err(error) = receiver.run(receiver_shutdown).await {
+            tracing::warn!(code = error.code, message = %error.message, "Zephyr UDP receiver stopped");
+        }
+    });
+    let task = tokio::spawn(async move {
+        let receiver_task = receiver_task;
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                frame = audio_rx.recv() => {
+                    let Some(frame) = frame else { break };
+                    let buffer = gst::Buffer::from_mut_slice(frame);
+                    if appsrc.push_buffer(buffer).is_err() {
+                        break;
+                    }
+                }
+                event = gpio_rx.recv() => {
+                    if event.is_none() { break; }
+                }
+            }
+        }
+        let _ = receiver_task.await;
+    });
+    group.zephyr_shutdown = Some(shutdown_tx);
+    group.zephyr_task = Some(task);
+    Ok(())
+}
+
+fn stop_zephyr_receiver_for_group(group: &mut ManagedSourceGroup) {
+    if let Some(shutdown) = &group.zephyr_shutdown {
+        let _ = shutdown.send(true);
+    }
+    if let Some(task) = group.zephyr_task.take() {
+        task.abort();
+    }
+    group.zephyr_shutdown = None;
+    if let Some(appsrc) = &group.zephyr_appsrc {
+        let _ = appsrc.end_of_stream();
     }
 }
 
@@ -971,6 +1086,11 @@ fn start_shared_pipeline(state: &mut PipelineState, pipeline_id: Uuid) -> PortRe
         return Ok(());
     }
     let was_empty = group.active_branches.is_empty();
+    if was_empty {
+        if let Err(error) = start_zephyr_receiver_for_group(group) {
+            return Err(error);
+        }
+    }
     let tee_sink = group.tee.static_pad("sink").ok_or_else(|| {
         pipeline_error(
             "gstreamer_branch_state_unavailable",
@@ -1138,6 +1258,7 @@ fn detach_shared_branch(
         drop(stream_lock);
     }
     if group.active_branches.is_empty() {
+        stop_zephyr_receiver_for_group(group);
         transition_pipeline(
             &group.pipeline,
             gst::State::Null,
@@ -1185,6 +1306,9 @@ fn prune_source_group(state: &mut PipelineState, identity: PipelineSourceIdentit
             .get(&identity)
             .is_some_and(|group| group.active_branches.is_empty())
     {
+        if let Some(group) = state.source_groups.get_mut(&identity) {
+            stop_zephyr_receiver_for_group(group);
+        }
         state.source_groups.remove(&identity);
     }
 }
@@ -1462,10 +1586,6 @@ pub fn pipeline_description(
         (
             MediaPath::ZephyrConnectRtpToRtpL16,
             SourceMediaProfile::ZephyrConnectRtp {
-                bind_address,
-                port,
-                audio_payload_type,
-                audio_ssrc,
                 ..
             },
             DestinationMediaProfile::RtpL16 {
@@ -1474,16 +1594,14 @@ pub fn pipeline_description(
                 payload_type: destination_payload_type,
             },
         ) => format!(
-            "udpsrc address={} port={port} caps={} ! \
-             rtpjitterbuffer latency=500 ! rtpmp4adepay ! aacparse ! avdec_aac ! \
+            "appsrc name=zephyr_appsrc is-live=true format=time do-timestamp=true ! \
+             capsfilter caps={} ! aacparse ! avdec_aac ! \
              audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
              rtpL16pay pt={destination_payload_type} ! \
              udpsink host={} port={destination_port} sync=false async=false",
-            gst_string(&bind_address.to_string())?,
             gst_string(
                 &format!(
-                    "application/x-rtp,media=(string)audio,payload=(int){audio_payload_type},\
-                     clock-rate=(int)48000,encoding-name=(string)MP4A-LATM,ssrc=(uint){audio_ssrc}"
+                    "audio/mpeg,mpegversion=(int)4,stream-format=(string)adts,rate=(int)48000,channels=(int)2"
                 )
             )?,
             gst_string(&address.to_string())?,
@@ -1542,22 +1660,14 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
             "srtsrc uri={} ! tee name=source_tee",
             gst_string(&srt_uri(host, *port, *mode)?)?,
         ),
-        SourceMediaProfile::ZephyrConnectRtp {
-            bind_address,
-            port,
-            audio_payload_type,
-            audio_ssrc,
-            ..
-        } => format!(
-            "udpsrc address={} port={port} caps={} ! \
-             rtpjitterbuffer latency=500 ! rtpmp4adepay ! aacparse ! avdec_aac ! \
+        SourceMediaProfile::ZephyrConnectRtp { .. } => format!(
+            "appsrc name=zephyr_appsrc is-live=true format=time do-timestamp=true ! \
+             capsfilter caps={} ! aacparse ! avdec_aac ! \
              audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
              tee name=source_tee",
-            gst_string(&bind_address.to_string())?,
             gst_string(
                 &format!(
-                    "application/x-rtp,media=(string)audio,payload=(int){audio_payload_type},\
-                     clock-rate=(int)48000,encoding-name=(string)MP4A-LATM,ssrc=(uint){audio_ssrc}"
+                    "audio/mpeg,mpegversion=(int)4,stream-format=(string)adts,rate=(int)48000,channels=(int)2"
                 )
             )?,
         ),
@@ -1750,6 +1860,72 @@ mod tests {
     use super::*;
     use gstreamer_app::{AppSink, AppSinkCallbacks};
 
+    #[tokio::test]
+    async fn zephyr_shared_source_attaches_receives_and_stops() {
+        gst::init().expect("GStreamer initializes");
+        let receive_reservation = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("Zephyr receive port reserves");
+        let receive_port = receive_reservation.local_addr().unwrap().port();
+        drop(receive_reservation);
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("Zephyr sender binds");
+        let sender_port = sender.local_addr().unwrap().port();
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: receive_port,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            allowed_source_port: sender_port,
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let identity = PipelineSourceIdentity {
+            source_id: Uuid::new_v4(),
+            source_revision: 1,
+        };
+        let pipeline_id = Uuid::new_v4();
+        let media = GstreamerMediaPipeline::new().expect("media pipeline initializes");
+
+        let mut state = media.lock_pipelines().unwrap();
+        prepare_shared_pipeline(
+            &mut state,
+            pipeline_id,
+            1,
+            "zephyr runtime test".to_owned(),
+            identity,
+            shared_source_description(&source).unwrap(),
+            "queue ! appsink name=zephyr_test_sink sync=false async=false".to_owned(),
+        )
+        .unwrap();
+        attach_zephyr_profile(&mut state, identity, &source).unwrap();
+        start_shared_pipeline(&mut state, pipeline_id).unwrap();
+        drop(state);
+
+        let audio = build_zephyr_adts_payload(1);
+        let packet = build_zephyr_rtp_packet(99, 0x00518c3b, 1, 1024, &audio);
+        sender
+            .send_to(&packet, (Ipv4Addr::LOCALHOST, receive_port))
+            .expect("synthetic Zephyr audio sends");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let mut state = media.lock_pipelines().unwrap();
+        let managed = state.pipelines.get(&pipeline_id).unwrap();
+        assert!(matches!(
+            managed.observed_state,
+            PipelineObservedState::Running
+        ));
+        let mut managed = state.pipelines.remove(&pipeline_id).unwrap();
+        detach_shared_branch(&mut state, pipeline_id, &mut managed).unwrap();
+        if let Some(identity) = managed.source_identity {
+            prune_source_group(&mut state, identity);
+        }
+        drop(state);
+    }
+
     #[test]
     fn builds_and_parses_typed_phase_one_pipeline_descriptions() {
         gst::init().expect("GStreamer initializes");
@@ -1859,8 +2035,8 @@ mod tests {
             payload_type: 96,
         };
         let pipeline = pipeline_description(&source, &destination).unwrap();
-        assert!(pipeline.contains("udpsrc"));
-        assert!(pipeline.contains("rtpmp4adepay"));
+        assert!(pipeline.contains("appsrc"));
+        assert!(pipeline.contains("capsfilter"));
         assert!(pipeline.contains("aacparse"));
         assert!(pipeline.contains("avdec_aac"));
         assert!(pipeline.contains("rtpL16pay pt=96"));

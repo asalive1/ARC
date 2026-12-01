@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Changed
+- Added worker-managed Zephyr shared-source lifecycle with appsrc ADTS/AAC
+  delivery, exact-sender UDP receive, fan-out branches and clean last-route
+  shutdown. Synthetic lifecycle, 32 domain tests and 29 GStreamer tests pass;
+  live sender and native plugin acceptance remain open.
 - Added Phase 3 deterministic Zephyr simulator impairment scheduling for loss,
   duplicate, reorder, malformed packets and GPIO heartbeat gaps, plus debounce,
   pulse-duration and RTP-timing calculations.

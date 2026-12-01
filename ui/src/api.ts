@@ -42,6 +42,29 @@ export type SourceMediaProfile =
       bindAddress: string;
       port: number;
       payloadType: number;
+    }
+  | {
+      kind: "zephyr_connect_rtp";
+      interfaceId: string;
+      bindAddress: string;
+      port: number;
+      allowedSourceAddress: string;
+      allowedSourcePort: number;
+      audioPayloadType: number;
+      gpioPayloadType: number;
+      audioSsrc: number;
+      gpioSsrc: number;
+      adts: {
+        expectedSampleRateHz: number;
+        expectedChannels: number;
+        maxReassemblyBytes: number;
+      };
+      gpio: {
+        payloadLength: number;
+        maskOffset: number;
+        enabledMask: number;
+        activeLow: boolean;
+      };
     };
 
 export type DestinationMediaProfile =

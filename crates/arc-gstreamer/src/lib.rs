@@ -30,6 +30,10 @@ const PREVIEW_QUEUE_PACKETS: usize = 16;
 const PREVIEW_PACKET_BYTES: usize = 4096;
 const MAX_ACTIVE_PREVIEWS: usize = 8;
 
+mod zephyr;
+
+pub use zephyr::{ZephyrReceiver, ZephyrReceiverStatistics};
+
 pub struct GstreamerMediaPipeline {
     pipelines: Mutex<PipelineState>,
 }
@@ -196,6 +200,11 @@ impl GstreamerMediaPipeline {
             capabilities
                 .source_adapters
                 .insert("srt_mpeg_ts".to_owned());
+        }
+        if available(&["udpsrc", "avdec_aac"]) {
+            capabilities
+                .source_adapters
+                .insert("zephyr_connect_rtp".to_owned());
         }
         if available(&["rtpL16pay", "udpsink"]) {
             capabilities
@@ -1500,6 +1509,12 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
             "srtsrc uri={} ! tee name=source_tee",
             gst_string(&srt_uri(host, *port, *mode)?)?,
         ),
+        SourceMediaProfile::ZephyrConnectRtp { .. } => {
+            return Err(pipeline_error(
+                "zephyr_receive_unimplemented",
+                "Zephyr Connect RTP receive is not implemented by the runtime adapter",
+            ))
+        }
     };
     Ok(description)
 }

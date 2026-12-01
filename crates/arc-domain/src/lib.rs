@@ -12,3 +12,8 @@ pub use worker::{
     PlacementRejection, Platform, Worker, WorkerCapabilities, WorkerCapacity, WorkerRejection,
     WorkerState,
 };
+pub use zephyr::{
+    AdtsFrame, AdtsProfile, AdtsReassembler, GpioState, GpioStateTracker, GpioTransition,
+    RtpHeader, SequenceHealth, ZephyrGpioProfile, ZephyrParseError, ZephyrUdpProfile,
+    parse_rtp, parse_gpio_payload, scan_adts,
+};

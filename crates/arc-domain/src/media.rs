@@ -3,6 +3,7 @@ use std::{error::Error, fmt, net::IpAddr};
 use serde::{Deserialize, Serialize};
 
 use crate::worker::{PipelineRequirements, Platform};
+use crate::zephyr::{AdtsProfile, ZephyrGpioProfile};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
@@ -32,6 +33,19 @@ pub enum SourceMediaProfile {
         bind_address: IpAddr,
         port: u16,
         payload_type: u8,
+    },
+    ZephyrConnectRtp {
+        interface_id: String,
+        bind_address: IpAddr,
+        port: u16,
+        allowed_source_address: IpAddr,
+        allowed_source_port: u16,
+        audio_payload_type: u8,
+        gpio_payload_type: u8,
+        audio_ssrc: u32,
+        gpio_ssrc: u32,
+        adts: AdtsProfile,
+        gpio: ZephyrGpioProfile,
     },
 }
 
@@ -74,6 +88,7 @@ pub enum MediaPath {
     RtpL24ToRtpL24,
     RtpMp2tToSrtMpegTs,
     SrtMpegTsToSrtMpegTs,
+    ZephyrConnectRtpToRtpL16,
 }
 
 impl SourceMediaProfile {
@@ -84,6 +99,7 @@ impl SourceMediaProfile {
             Self::RtpMp2t { .. } => "rtp_mp2t",
             Self::RtpL16 { .. } => "rtp_l16",
             Self::RtpL24 { .. } => "rtp_l24",
+            Self::ZephyrConnectRtp { .. } => "zephyr_connect_rtp",
         }
     }
 }
@@ -106,6 +122,7 @@ impl MediaPath {
             Self::RtpL24ToRtpL24 => "rtp_l24_to_rtp_l24",
             Self::RtpMp2tToSrtMpegTs => "rtp_mp2t_to_srt_mpeg_ts",
             Self::SrtMpegTsToSrtMpegTs => "srt_mpeg_ts_to_srt_mpeg_ts",
+            Self::ZephyrConnectRtpToRtpL16 => "zephyr_connect_rtp_to_rtp_l16",
         }
     }
 }
@@ -117,6 +134,7 @@ pub enum MediaProfileError {
     InvalidPort,
     InvalidRtpPayloadType,
     UnsupportedConversion,
+    InvalidZephyrProfile,
 }
 
 impl fmt::Display for MediaProfileError {
@@ -129,6 +147,7 @@ impl fmt::Display for MediaProfileError {
                 "RTP audio payload type must be in the dynamic range 96..=127"
             }
             Self::UnsupportedConversion => "media conversion is not supported by Phase 1",
+            Self::InvalidZephyrProfile => "Zephyr Connect RTP profile is invalid",
         };
         formatter.write_str(message)
     }
@@ -159,6 +178,10 @@ pub fn plan_media_path(
         (SourceMediaProfile::SrtMpegTs { .. }, DestinationMediaProfile::SrtMpegTs { .. }) => {
             Ok(MediaPath::SrtMpegTsToSrtMpegTs)
         }
+        (
+            SourceMediaProfile::ZephyrConnectRtp { .. },
+            DestinationMediaProfile::RtpL16 { .. },
+        ) => Ok(MediaPath::ZephyrConnectRtpToRtpL16),
         _ => Err(MediaProfileError::UnsupportedConversion),
     }
 }
@@ -187,7 +210,8 @@ pub fn estimate_pipeline_requirements(
         MediaPath::RtpL16ToRtpL16
         | MediaPath::RtpL24ToRtpL24
         | MediaPath::RtpMp2tToSrtMpegTs
-        | MediaPath::SrtMpegTsToSrtMpegTs => (None, Default::default(), None, None),
+        | MediaPath::SrtMpegTsToSrtMpegTs
+        | MediaPath::ZephyrConnectRtpToRtpL16 => (None, Default::default(), None, None),
     };
     Ok(PipelineEstimate {
         media_path,
@@ -229,6 +253,32 @@ pub fn validate_source_profile(source: &SourceMediaProfile) -> Result<(), MediaP
             Err(MediaProfileError::InvalidRtpPayloadType)
         }
         SourceMediaProfile::RtpL16 { .. } | SourceMediaProfile::RtpL24 { .. } => Ok(()),
+        SourceMediaProfile::ZephyrConnectRtp {
+            interface_id,
+            port,
+            allowed_source_port,
+            audio_payload_type,
+            gpio_payload_type,
+            adts,
+            gpio,
+            ..
+        } => {
+            if interface_id.trim().is_empty()
+                || *port == 0
+                || *allowed_source_port == 0
+                || *audio_payload_type != 99
+                || *gpio_payload_type != 25
+                || adts.expected_sample_rate_hz != 48_000
+                || adts.expected_channels != 2
+                || gpio.payload_length != 13
+                || gpio.mask_offset != 10
+                || gpio.enabled_mask != 0x1f
+            {
+                Err(MediaProfileError::InvalidZephyrProfile)
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
@@ -424,6 +474,34 @@ mod tests {
         assert_eq!(
             validate_destination_profile(&destination),
             Err(MediaProfileError::InvalidRtpPayloadType)
+        );
+    }
+
+    #[test]
+    fn validates_zephyr_profile_and_plans_rtp_output() {
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "ethernet-test".to_owned(),
+            bind_address: IpAddr::from([0, 0, 0, 0]),
+            port: 9150,
+            allowed_source_address: IpAddr::from([99, 49, 96, 47]),
+            allowed_source_port: 55097,
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            adts: crate::zephyr::AdtsProfile::default(),
+            gpio: crate::zephyr::ZephyrGpioProfile::default(),
+        };
+        let destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::from([127, 0, 0, 1]),
+            port: 5004,
+            payload_type: 96,
+        };
+
+        assert_eq!(validate_source_profile(&source), Ok(()));
+        assert_eq!(
+            plan_media_path(&source, &destination),
+            Ok(MediaPath::ZephyrConnectRtpToRtpL16)
         );
     }
 

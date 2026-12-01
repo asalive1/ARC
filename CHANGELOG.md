@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Changed
+- Added a tested Phase 3 Zephyr UDP receive slice for exact sender identity,
+  RTP PT/SSRC demux, sequence accounting, ADTS extraction and GPIO transitions.
+  Live AAC decode, timing alignment and native/host acceptance remain open.
 - Began Phase 3 Zephyr Connect implementation with framework-neutral RTP header,
   ADTS reassembly, active-low GPIO state, sequence-health and synthetic fixture
   foundations. Seven new domain parser tests pass.

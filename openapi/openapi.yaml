@@ -1383,6 +1383,69 @@ components:
               type: integer
               minimum: 96
               maximum: 127
+        - type: object
+          required: [kind, interfaceId, bindAddress, port, allowedSourceAddress, allowedSourcePort, audioPayloadType, gpioPayloadType, audioSsrc, gpioSsrc, adts, gpio]
+          properties:
+            kind:
+              type: string
+              const: zephyr_connect_rtp
+            interfaceId:
+              type: string
+              minLength: 1
+            bindAddress:
+              type: string
+            port:
+              type: integer
+              minimum: 1
+              maximum: 65535
+            allowedSourceAddress:
+              type: string
+            allowedSourcePort:
+              type: integer
+              minimum: 1
+              maximum: 65535
+            audioPayloadType:
+              type: integer
+              const: 99
+            gpioPayloadType:
+              type: integer
+              const: 25
+            audioSsrc:
+              type: integer
+              minimum: 0
+              maximum: 4294967295
+            gpioSsrc:
+              type: integer
+              minimum: 0
+              maximum: 4294967295
+            adts:
+              type: object
+              required: [expectedSampleRateHz, expectedChannels, maxReassemblyBytes]
+              properties:
+                expectedSampleRateHz:
+                  type: integer
+                  const: 48000
+                expectedChannels:
+                  type: integer
+                  const: 2
+                maxReassemblyBytes:
+                  type: integer
+                  minimum: 7
+            gpio:
+              type: object
+              required: [payloadLength, maskOffset, enabledMask, activeLow]
+              properties:
+                payloadLength:
+                  type: integer
+                  const: 13
+                maskOffset:
+                  type: integer
+                  const: 10
+                enabledMask:
+                  type: integer
+                  const: 31
+                activeLow:
+                  type: boolean
     DestinationMediaProfile:
       description: RTP L24 uses 48 kHz stereo linear PCM and an endpoint-local dynamic payload type.
       oneOf:

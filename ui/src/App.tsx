@@ -500,6 +500,11 @@ function WorkspaceApp({
   const [sourceBindAddress, setSourceBindAddress] = useState("0.0.0.0");
   const [sourcePort, setSourcePort] = useState("5000");
   const [sourcePayloadType, setSourcePayloadType] = useState("96");
+  const [sourceInterfaceId, setSourceInterfaceId] = useState("");
+  const [sourceAllowedAddress, setSourceAllowedAddress] = useState("99.49.96.47");
+  const [sourceAllowedPort, setSourceAllowedPort] = useState("55097");
+  const [sourceAudioSsrc, setSourceAudioSsrc] = useState("5311547");
+  const [sourceGpioSsrc, setSourceGpioSsrc] = useState("5730336");
   const [sourceMode, setSourceMode] = useState<"caller" | "listener">(
     "caller",
   );
@@ -688,6 +693,14 @@ function WorkspaceApp({
           record.configuration.kind === "rtp_l24"
         ) {
           setSourcePayloadType(String(record.configuration.payloadType));
+        } else if (record.configuration.kind === "zephyr_connect_rtp") {
+          setSourceInterfaceId(record.configuration.interfaceId);
+          setSourceBindAddress(record.configuration.bindAddress);
+          setSourcePort(String(record.configuration.port));
+          setSourceAllowedAddress(record.configuration.allowedSourceAddress);
+          setSourceAllowedPort(String(record.configuration.allowedSourcePort));
+          setSourceAudioSsrc(String(record.configuration.audioSsrc));
+          setSourceGpioSsrc(String(record.configuration.gpioSsrc));
         }
       }
       return;
@@ -721,6 +734,11 @@ function WorkspaceApp({
     setSourceBindAddress("0.0.0.0");
     setSourcePort("5000");
     setSourcePayloadType("96");
+    setSourceInterfaceId("");
+    setSourceAllowedAddress("99.49.96.47");
+    setSourceAllowedPort("55097");
+    setSourceAudioSsrc("5311547");
+    setSourceGpioSsrc("5730336");
     setSourceMode("caller");
   }
 
@@ -768,6 +786,31 @@ function WorkspaceApp({
           bindAddress: sourceBindAddress,
           port: Number(sourcePort),
           payloadType: Number(sourcePayloadType),
+        };
+      }
+      if (sourceKind === "zephyr_connect_rtp") {
+        return {
+          kind: "zephyr_connect_rtp",
+          interfaceId: sourceInterfaceId,
+          bindAddress: sourceBindAddress,
+          port: Number(sourcePort),
+          allowedSourceAddress: sourceAllowedAddress,
+          allowedSourcePort: Number(sourceAllowedPort),
+          audioPayloadType: 99,
+          gpioPayloadType: 25,
+          audioSsrc: Number(sourceAudioSsrc),
+          gpioSsrc: Number(sourceGpioSsrc),
+          adts: {
+            expectedSampleRateHz: 48000,
+            expectedChannels: 2,
+            maxReassemblyBytes: 65536,
+          },
+          gpio: {
+            payloadLength: 13,
+            maskOffset: 10,
+            enabledMask: 31,
+            activeLow: true,
+          },
         };
       }
       return {
@@ -1080,6 +1123,16 @@ function WorkspaceApp({
                   onSourcePortChange={setSourcePort}
                   sourcePayloadType={sourcePayloadType}
                   onSourcePayloadTypeChange={setSourcePayloadType}
+                  sourceInterfaceId={sourceInterfaceId}
+                  onSourceInterfaceIdChange={setSourceInterfaceId}
+                  sourceAllowedAddress={sourceAllowedAddress}
+                  onSourceAllowedAddressChange={setSourceAllowedAddress}
+                  sourceAllowedPort={sourceAllowedPort}
+                  onSourceAllowedPortChange={setSourceAllowedPort}
+                  sourceAudioSsrc={sourceAudioSsrc}
+                  onSourceAudioSsrcChange={setSourceAudioSsrc}
+                  sourceGpioSsrc={sourceGpioSsrc}
+                  onSourceGpioSsrcChange={setSourceGpioSsrc}
                   sourceMode={sourceMode}
                   onSourceModeChange={setSourceMode}
                   saving={createSource.isPending || updateSource.isPending}
@@ -1966,6 +2019,16 @@ type ResourceWorkspaceProps =
       onSourcePortChange: (value: string) => void;
       sourcePayloadType: string;
       onSourcePayloadTypeChange: (value: string) => void;
+      sourceInterfaceId: string;
+      onSourceInterfaceIdChange: (value: string) => void;
+      sourceAllowedAddress: string;
+      onSourceAllowedAddressChange: (value: string) => void;
+      sourceAllowedPort: string;
+      onSourceAllowedPortChange: (value: string) => void;
+      sourceAudioSsrc: string;
+      onSourceAudioSsrcChange: (value: string) => void;
+      sourceGpioSsrc: string;
+      onSourceGpioSsrcChange: (value: string) => void;
       sourceMode: "caller" | "listener";
       onSourceModeChange: (value: "caller" | "listener") => void;
       saving: boolean;
@@ -2200,6 +2263,7 @@ function SourceFields(
         <MenuItem value="rtp_l16">RTP L16</MenuItem>
         <MenuItem value="rtp_l24">RTP L24</MenuItem>
         <MenuItem value="alsa_l16">ALSA</MenuItem>
+        <MenuItem value="zephyr_connect_rtp">Zephyr Connect RTP</MenuItem>
         {props.profileKind === "rtp_mp2t" && (
           <MenuItem value="rtp_mp2t">Legacy RTP MPEG-TS</MenuItem>
         )}
@@ -2268,6 +2332,64 @@ function SourceFields(
               inputProps={{ min: 96, max: 127 }}
               required
             />
+          )}
+          {props.profileKind === "zephyr_connect_rtp" && (
+            <>
+              <TextField
+                label="Stable interface ID"
+                disabled={props.disabled}
+                value={props.sourceInterfaceId}
+                onChange={(event) =>
+                  props.onSourceInterfaceIdChange(event.target.value)
+                }
+                required
+              />
+              <TextField
+                label="Allowed sender IP"
+                disabled={props.disabled}
+                value={props.sourceAllowedAddress}
+                onChange={(event) =>
+                  props.onSourceAllowedAddressChange(event.target.value)
+                }
+                required
+              />
+              <TextField
+                label="Allowed sender UDP port"
+                disabled={props.disabled}
+                type="number"
+                value={props.sourceAllowedPort}
+                onChange={(event) =>
+                  props.onSourceAllowedPortChange(event.target.value)
+                }
+                inputProps={{ min: 1, max: 65535 }}
+                required
+              />
+              <TextField
+                label="Audio RTP SSRC"
+                disabled={props.disabled}
+                type="number"
+                value={props.sourceAudioSsrc}
+                onChange={(event) =>
+                  props.onSourceAudioSsrcChange(event.target.value)
+                }
+                inputProps={{ min: 0, max: 4294967295 }}
+                required
+              />
+              <TextField
+                label="GPIO RTP SSRC"
+                disabled={props.disabled}
+                type="number"
+                value={props.sourceGpioSsrc}
+                onChange={(event) =>
+                  props.onSourceGpioSsrcChange(event.target.value)
+                }
+                inputProps={{ min: 0, max: 4294967295 }}
+                required
+              />
+              <Typography variant="caption" color="text.secondary">
+                Fixed POC profile: RTP PT 99 audio, PT 25 GPIO, 48 kHz stereo AAC-LC ADTS, active-low 13-byte GPIO mask.
+              </Typography>
+            </>
           )}
           {props.profileKind === "srt_mpeg_ts" && (
             <TextField

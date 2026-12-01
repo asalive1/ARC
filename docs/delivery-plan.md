@@ -11,6 +11,10 @@ attachment/restart reconciliation, live AAC appsrc decode delivery,
 heartbeat debounce/pulse execution and timing alignment, simulator
 impairments, native plugin integration and live sender acceptance remain open.
 
+Phase 3 now also has deterministic loss, duplicate, reorder, malformed datagram,
+heartbeat-gap, debounce, pulse-duration and RTP-timing calculations. These are
+synthetic domain/test capabilities, not live sender or native plugin evidence.
+
 The focused PostgreSQL test
 `route_batch_execution_dispatches_and_records_worker_acknowledgement` also
 verifies that failed Stop retains the reservation and scheduler capacity until

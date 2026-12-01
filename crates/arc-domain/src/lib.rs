@@ -1,5 +1,6 @@
 pub mod media;
 pub mod worker;
+pub mod zephyr;
 
 pub use media::{
     estimate_pipeline_requirements, plan_media_path, validate_destination_profile,

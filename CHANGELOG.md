@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Changed
+- Began Phase 3 Zephyr Connect implementation with framework-neutral RTP header,
+  ADTS reassembly, active-low GPIO state, sequence-health and synthetic fixture
+  foundations. Seven new domain parser tests pass.
 - Completed the in-repository Phase 1 implementation and current Phase 2 routing
   closeout. Verified 81 UI tests, 23 GStreamer tests, 16 default and 1 fenced
   PostgreSQL/API tests, Rust unit suites, API/UI builds, live route health and

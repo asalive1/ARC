@@ -1,8 +1,8 @@
 # ARC Product Roadmap
 
-Phase 1 implementation is in place, with external acceptance still outstanding.
-Routing expansion is the next implementation phase; no product phase is
-complete yet.
+Phase 1 implementation and the routing expansion scope are in place, with
+external acceptance still outstanding. Zephyr Connect is the next implementation
+phase and has begun with protocol-domain parser foundations.
 
 See [the delivery plan](delivery-plan.md) for phase scope, gates, validation,
 and release workflow.

@@ -24,6 +24,11 @@
 
 ## Implementation limitations
 
+- Phase 3 Zephyr RTP/ADTS/GPIO receive and live AAC decode are not complete.
+  The first domain parser foundation is implemented and tested; UDP receive,
+  source profiles, ADTS frame delivery to GStreamer, GPIO baseline heartbeat,
+  synthetic five-channel simulator, and live timing remain open.
+
 - Event replay and WebSocket snapshot/replay are not implemented.
 - Network-interface discovery is an interface contract, not a completed
   platform inventory adapter.

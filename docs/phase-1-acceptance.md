@@ -1,6 +1,6 @@
 # Phase 1 Acceptance Report
 
-**Status:** Implementation and local acceptance evidence are in progress.
+**Status:** Phase 1 implementation and automated/local acceptance evidence are complete. External hardware, certificate, portability, and release-artifact acceptance remain open.
 
 ## Implemented and verified
 

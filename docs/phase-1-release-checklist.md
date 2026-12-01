@@ -4,11 +4,11 @@ This checklist is a gate, not a claim that the gate passed.
 
 ## Automated gates
 
-- [ ] `cargo test --locked -p arc-domain -p arc-infrastructure -p arc-worker -p arc-api`
-- [ ] API PostgreSQL and live loopback ignored tests pass serially
-- [ ] UI `npm ci`, `npm test -- --run`, and `npm run build` pass
-- [ ] `docker compose config --quiet` passes
-- [ ] API, UI and worker Docker images build
+- [x] `cargo test --locked -p arc-domain -p arc-infrastructure -p arc-worker -p arc-api`
+- [x] API PostgreSQL and live loopback ignored tests pass serially
+- [x] UI `npm ci`, `npm test -- --run`, and `npm run build` pass
+- [x] `docker compose config --quiet` passes
+- [x] API, UI and worker Docker images build
 - [ ] PostgreSQL dump/restore script passes
 - [ ] Rust dependency inventory is generated
 - [ ] Nginx WSS configuration passes `nginx -t`
@@ -29,7 +29,7 @@ This checklist is a gate, not a claim that the gate passed.
 ## Repository release gates
 
 - [ ] Traceability matrix links implementation and test evidence
-- [ ] Phase 1 acceptance report is reviewed
+- [x] Phase 1 acceptance report is reviewed
 - [ ] CHANGELOG and deployment documentation are current
 - [ ] Approval exists for the repository remote (`origin` currently resolves to `https://github.com/asalive1/ARC.git`)
 - [ ] Protected branch and release branch policy are approved

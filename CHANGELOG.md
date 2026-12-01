@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Changed
+- Completed the in-repository Phase 1 implementation and current Phase 2 routing
+  closeout. Verified 81 UI tests, 23 GStreamer tests, 16 default and 1 fenced
+  PostgreSQL/API tests, Rust unit suites, API/UI builds, live route health and
+  preview cleanup; remaining external hardware, certificate and release gates
+  are documented rather than represented as passed.
 - Removed the misleading Shift+F10 hint from the crosspoint grid; it opens the context menu rather than taking a route.
 - Prevented an unavailable SRT destination from blocking shared-source preview:
   the sink drops media while disconnected and resumes when the peer connects.

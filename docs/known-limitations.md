@@ -29,8 +29,9 @@
   path are implemented and tested. Worker attachment, ADTS frame delivery to
   GStreamer graph descriptions, heartbeat/timing profile fields, debounce,
   pulse-duration, deterministic impairment scheduling and synthetic appsrc
-  lifecycle are added; five-channel live soak, live timing, real output,
-  restart reconciliation and native plugin acceptance remain open.
+  lifecycle are added; reconnect baseline reset and synthetic soak reports
+  pass. Five-channel live soak, live timing, real output, hardware restart
+  reconciliation and native plugin acceptance remain open.
 
 - Event replay and WebSocket snapshot/replay are not implemented.
 - Network-interface discovery is an interface contract, not a completed

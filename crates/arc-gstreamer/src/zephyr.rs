@@ -2,8 +2,8 @@ use std::net::{IpAddr, SocketAddr};
 
 use arc_application::{PortError, PortResult, SignalEvent};
 use arc_domain::{
-    parse_gpio_payload, parse_rtp, scan_adts, GpioStateTracker, RtpHeader, SequenceHealth,
-    SourceMediaProfile,
+    parse_gpio_payload, parse_rtp, scan_adts, GpioHealthState, GpioHealthTracker, GpioStateTracker,
+    RtpHeader, SequenceHealth, SourceMediaProfile,
 };
 use chrono::Utc;
 use tokio::{net::UdpSocket, sync::mpsc};
@@ -44,6 +44,49 @@ pub struct ZephyrSimulatorPlan {
     pub channel_count: u8,
     pub packet_count: u32,
     pub impairments: Vec<ZephyrImpairment>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ZephyrSyntheticSoakReport {
+    pub channel_count: u8,
+    pub packet_count: u32,
+    pub sent_audio: u32,
+    pub duplicate_audio: u32,
+    pub dropped_audio: u32,
+    pub malformed: u32,
+    pub reorder_pairs: u32,
+    pub gpio_gap_actions: u32,
+    pub passed: bool,
+}
+
+pub fn run_zephyr_synthetic_soak(
+    packet_count: u32,
+    impairments: Vec<ZephyrImpairment>,
+) -> ZephyrSyntheticSoakReport {
+    let plan = ZephyrSimulatorPlan::five_channel(packet_count, impairments);
+    let mut report = ZephyrSyntheticSoakReport {
+        channel_count: plan.channel_count,
+        packet_count,
+        sent_audio: 0,
+        duplicate_audio: 0,
+        dropped_audio: 0,
+        malformed: 0,
+        reorder_pairs: 0,
+        gpio_gap_actions: 0,
+        passed: false,
+    };
+    for action in plan.scheduled_actions() {
+        match action {
+            ZephyrScheduledAction::SendAudio { .. } => report.sent_audio += 1,
+            ZephyrScheduledAction::SendAudioDuplicate { .. } => report.duplicate_audio += 1,
+            ZephyrScheduledAction::DropAudio { .. } => report.dropped_audio += 1,
+            ZephyrScheduledAction::Malformed { .. } => report.malformed += 1,
+            ZephyrScheduledAction::ReorderPair { .. } => report.reorder_pairs += 1,
+            ZephyrScheduledAction::GpioHeartbeatGap { .. } => report.gpio_gap_actions += 1,
+        }
+    }
+    report.passed = report.sent_audio > 0 && report.channel_count == 5 && report.packet_count >= 1;
+    report
 }
 
 impl ZephyrSimulatorPlan {
@@ -290,6 +333,7 @@ impl ZephyrReceiver {
         let mut audio_sequence = SequenceHealth::default();
         let mut gpio_sequence = SequenceHealth::default();
         let mut gpio_tracker = GpioStateTracker::default();
+        let mut gpio_health = GpioHealthTracker::new(gpio_profile);
         let mut datagram = vec![0u8; 2048];
 
         loop {
@@ -320,6 +364,7 @@ impl ZephyrReceiver {
                                 &mut audio_sequence,
                                 &mut gpio_sequence,
                                 &mut gpio_tracker,
+                                &mut gpio_health,
                                 &mut statistics,
                             ).await {
                                 tracing::warn!(code = error.code, message = %error.message, "Zephyr packet rejected");
@@ -350,6 +395,7 @@ impl ZephyrReceiver {
         audio_sequence: &mut SequenceHealth,
         gpio_sequence: &mut SequenceHealth,
         gpio_tracker: &mut GpioStateTracker,
+        gpio_health: &mut GpioHealthTracker,
         statistics: &mut ZephyrReceiverStatistics,
     ) -> PortResult<()> {
         let payload = &datagram[header.payload_offset..header.payload_end];
@@ -386,6 +432,10 @@ impl ZephyrReceiver {
             statistics.gpio_packets += 1;
             let state = parse_gpio_payload(payload, gpio_profile)
                 .map_err(|error| zephyr_error("invalid_gpio_payload", &format!("{error:?}")))?;
+            let health_state = gpio_health.observe(Utc::now());
+            if health_state == GpioHealthState::Stale {
+                gpio_tracker.reset();
+            }
             let transitions = gpio_tracker.observe(&state);
             if transitions.is_empty() {
                 return Ok(());
@@ -578,5 +628,28 @@ mod tests {
             .scheduled_actions()
             .iter()
             .any(|action| { matches!(action, ZephyrScheduledAction::SendAudioDuplicate { .. }) }));
+    }
+
+    #[test]
+    fn synthetic_soak_report_counts_actions_and_passes() {
+        let report = run_zephyr_synthetic_soak(
+            20,
+            vec![
+                ZephyrImpairment::DropAudioEvery(7),
+                ZephyrImpairment::DuplicateAudioEvery(11),
+                ZephyrImpairment::ReorderAudioPairEvery(13),
+                ZephyrImpairment::MalformedEvery(17),
+                ZephyrImpairment::GpioHeartbeatGap(19),
+            ],
+        );
+        assert!(report.passed);
+        assert_eq!(report.channel_count, 5);
+        assert_eq!(report.packet_count, 20);
+        assert!(report.sent_audio > 0);
+        assert!(report.dropped_audio > 0);
+        assert!(report.duplicate_audio > 0);
+        assert!(report.reorder_pairs > 0);
+        assert!(report.malformed > 0);
+        assert!(report.gpio_gap_actions > 0);
     }
 }

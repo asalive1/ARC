@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Changed
+- Added Zephyr reconnect GPIO baseline recovery and a machine-readable
+  five-channel synthetic soak report. Domain suite now has 33 tests and
+  GStreamer suite has 30 tests; live sender, output and native plugin evidence
+  remain external.
 - Added worker-managed Zephyr shared-source lifecycle with appsrc ADTS/AAC
   delivery, exact-sender UDP receive, fan-out branches and clean last-route
   shutdown. Synthetic lifecycle, 32 domain tests and 29 GStreamer tests pass;

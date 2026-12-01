@@ -621,6 +621,28 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_resets_gpio_baseline_without_a_transition() {
+        let profile = ZephyrGpioProfile::default();
+        let idle = parse_gpio_payload(
+            &[0x19, 0, 0, 0, 1, 0, 0, 0x34, 0x7d, 4, 0, 0, 0x1f],
+            &profile,
+        )
+        .unwrap();
+        let active = parse_gpio_payload(
+            &[0x19, 0, 0, 0, 1, 0, 0, 0x34, 0x7d, 4, 0, 0, 0x1e],
+            &profile,
+        )
+        .unwrap();
+        let mut tracker = GpioStateTracker::default();
+        assert!(tracker.observe(&idle).is_empty());
+        assert_eq!(tracker.observe(&active).len(), 1);
+
+        tracker.reset();
+        assert!(tracker.observe(&active).is_empty());
+        assert_eq!(tracker.observe(&idle).len(), 1);
+    }
+
+    #[test]
     fn gpio_debounce_requires_stable_mask_for_configured_interval() {
         let mut debouncer = GpioDebouncer::new(20);
         assert_eq!(debouncer.observe(0x1f, 0), None);

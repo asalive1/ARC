@@ -2239,6 +2239,35 @@ pub fn pipeline_description(
             gst_string(&address.to_string())?,
         ),
         (
+            MediaPath::RtpL16ToAlsaL16,
+            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type },
+            DestinationMediaProfile::AlsaL16 { device },
+        ) => format!(
+            "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
+             rtpjitterbuffer ! rtpL16depay ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! alsasink device={} sync=false",
+            gst_string(&bind_address.to_string())?,
+            gst_string(device)?,
+        ),
+        (
+            MediaPath::AlsaL16ToAlsaL16,
+            SourceMediaProfile::AlsaL16 { device: source_device },
+            DestinationMediaProfile::AlsaL16 { device: destination_device },
+        ) => format!(
+            "alsasrc device={} ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! alsasink device={} sync=false",
+            gst_string(source_device)?,
+            gst_string(destination_device)?,
+        ),
+        (
+            MediaPath::RtpL16ToWasapiL16,
+            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type },
+            DestinationMediaProfile::WasapiL16 { device },
+        ) => format!(
+            "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
+             rtpjitterbuffer ! rtpL16depay ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! wasapisink device={} sync=false",
+            gst_string(&bind_address.to_string())?,
+            gst_string(device)?,
+        ),
+        (
             MediaPath::HlsToRtpL16,
             SourceMediaProfile::Hls { uri },
             DestinationMediaProfile::RtpL16 { address, port, payload_type },
@@ -2423,7 +2452,7 @@ fn shared_branch_description(
             gst_string(&address.to_string())?,
         ),
         (
-            Ok(MediaPath::UdpMpegTsToSrtMpegTs | MediaPath::SrtMpegTsToUdpMpegTs),
+            Ok(MediaPath::UdpMpegTsToSrtMpegTs),
             DestinationMediaProfile::SrtMpegTs { host, port, mode },
         ) => format!(
             "{queue} ! srtsink uri={} async=false wait-for-connection=false",

@@ -138,6 +138,18 @@ export interface RoutePlan {
     | "rtp_l24_to_rtp_l24"
     | "rtp_mp2t_to_srt_mpeg_ts"
     | "srt_mpeg_ts_to_srt_mpeg_ts"
+    | "udp_mpeg_ts_to_udp_mpeg_ts"
+    | "udp_mpeg_ts_to_srt_mpeg_ts"
+    | "srt_mpeg_ts_to_udp_mpeg_ts"
+    | "hls_to_rtp_l16"
+    | "icecast_to_rtp_l16"
+    | "rtp_l16_to_hls"
+    | "rtp_l16_to_icecast"
+    | "rtp_l16_to_alsa_l16"
+    | "rtp_l16_to_wasapi_l16"
+    | "alsa_l16_to_alsa_l16"
+    | "alsa_l16_to_wasapi_l16"
+    | "alsa_l16_to_udp_mpeg_ts"
     | "zephyr_connect_rtp_to_rtp_l16"
     | "zephyr_connect_tcp_to_rtp_l16";
   estimate?: {
@@ -1091,6 +1103,18 @@ function isMediaPath(value: unknown): value is RoutePlan["mediaPath"] {
     value === "rtp_l24_to_rtp_l24" ||
     value === "rtp_mp2t_to_srt_mpeg_ts" ||
     value === "srt_mpeg_ts_to_srt_mpeg_ts" ||
+    value === "udp_mpeg_ts_to_udp_mpeg_ts" ||
+    value === "udp_mpeg_ts_to_srt_mpeg_ts" ||
+    value === "srt_mpeg_ts_to_udp_mpeg_ts" ||
+    value === "hls_to_rtp_l16" ||
+    value === "icecast_to_rtp_l16" ||
+    value === "rtp_l16_to_hls" ||
+    value === "rtp_l16_to_icecast" ||
+    value === "rtp_l16_to_alsa_l16" ||
+    value === "rtp_l16_to_wasapi_l16" ||
+    value === "alsa_l16_to_alsa_l16" ||
+    value === "alsa_l16_to_wasapi_l16" ||
+    value === "alsa_l16_to_udp_mpeg_ts" ||
     value === "zephyr_connect_rtp_to_rtp_l16" ||
     value === "zephyr_connect_tcp_to_rtp_l16"
   );

@@ -36,9 +36,15 @@ jobs:
             gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav \
             gstreamer1.0-alsa
       - name: Rust unit tests
         run: cargo test --locked -p arc-domain -p arc-infrastructure -p arc-worker -p arc-api
+      - name: Zephyr media and simulator tests
+        timeout-minutes: 5
+        run: |
+          cargo test --locked -p arc-gstreamer --lib zephyr
+          cargo test --locked -p arc-gstreamer --bin zephyr_simulator
       - name: API PostgreSQL and live media tests
         env:
           DATABASE_URL: postgres://arc:arc-test-only@127.0.0.1:5432/arc

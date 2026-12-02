@@ -4,12 +4,13 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_application::{
-    AudioPreview, MediaPipeline, PipelineObservation, PipelineObservedState,
-    PipelineSourceIdentity, PipelineSpecification, PortError, PortResult,
+    AudioPreview, GpioMonitorSnapshot, GpioMonitorState, MediaPipeline, PipelineObservation, PipelineObservedState,
+    PipelineSourceIdentity, PipelineSpecification, PortError, PortResult, SignalEvent,
+    SoftwareGpioAction, SoftwareGpioSnapshot,
 };
 use arc_domain::{
     estimate_pipeline_requirements, DestinationMediaProfile, MediaPath, SourceMediaProfile,
@@ -29,14 +30,275 @@ const BRANCH_QUEUE_MAX_BUFFERS: u32 = 100;
 const PREVIEW_QUEUE_PACKETS: usize = 16;
 const PREVIEW_PACKET_BYTES: usize = 4096;
 const MAX_ACTIVE_PREVIEWS: usize = 8;
+const ZEPHYR_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const ZEPHYR_APPSRC_MAX_BYTES: u64 = 16 * 1024;
+const SOFTWARE_GPIO_HISTORY: usize = 32;
+
+struct PendingGpioTransition {
+    event: SignalEvent,
+    deadline: Instant,
+    state: bool,
+}
+
+struct SoftwareGpioDebouncer {
+    delay: Duration,
+    origin: Instant,
+    epoch: u64,
+    timing_mode: arc_domain::ZephyrTimingMode,
+    timing_offset_ms: i64,
+    audio_buffer_ms: u32,
+    audio_clock: Option<(u32, Instant)>,
+    stable: [Option<bool>; 5],
+    pending: [Option<PendingGpioTransition>; 5],
+}
+
+impl SoftwareGpioDebouncer {
+    fn new(
+        delay: Duration,
+        origin: Instant,
+        timing_mode: arc_domain::ZephyrTimingMode,
+        timing_offset_ms: i64,
+        audio_buffer_ms: u32,
+    ) -> Self {
+        Self {
+            delay,
+            origin,
+            epoch: 0,
+            timing_mode,
+            timing_offset_ms,
+            audio_buffer_ms,
+            audio_clock: None,
+            stable: [None; 5],
+            pending: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn observe_audio(&mut self, rtp_timestamp: Option<u32>, discontinuity: bool) {
+        let Some(timestamp) = rtp_timestamp else {
+            if discontinuity {
+                self.audio_clock = None;
+            }
+            return;
+        };
+        if self.audio_clock.is_none() || discontinuity {
+            self.audio_clock = Some((timestamp, Instant::now()));
+        }
+    }
+
+    fn synchronized_deadline(
+        &self,
+        event: &SignalEvent,
+        received: Instant,
+    ) -> Option<(Instant, i64, &'static str)> {
+        if self.timing_mode == arc_domain::ZephyrTimingMode::Arrival {
+            return None;
+        }
+        let timestamp = u32::try_from(event.media_timestamp? as u64).ok()?;
+        let (origin_timestamp, origin_instant) = self.audio_clock?;
+        let difference = timestamp.wrapping_sub(origin_timestamp);
+        if difference > 0x7fff_ffff {
+            return Some((received, 0, "unhealthy"));
+        }
+        let rtp_ms = i64::from(difference) * 1000 / 48_000;
+        let buffer_ms = if self.timing_mode == arc_domain::ZephyrTimingMode::DecodedPlayout {
+            i64::from(self.audio_buffer_ms)
+        } else {
+            0
+        };
+        let offset = if self.timing_mode == arc_domain::ZephyrTimingMode::ConfiguredOffset {
+            self.timing_offset_ms
+        } else {
+            self.timing_offset_ms
+        };
+        let target_ms = rtp_ms + buffer_ms + offset;
+        let deadline = if target_ms >= 0 {
+            origin_instant.checked_add(Duration::from_millis(target_ms as u64))?
+        } else {
+            origin_instant.checked_sub(Duration::from_millis((-target_ms) as u64))?
+        };
+        Some((deadline, target_ms, "healthy"))
+    }
+
+    fn reset_if_changed(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.stable = [None; 5];
+            self.pending = std::array::from_fn(|_| None);
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending.iter().flatten().map(|pending| pending.deadline).min()
+    }
+
+    fn due(&mut self, now: Instant, epoch: u64) -> Vec<SignalEvent> {
+        self.reset_if_changed(epoch);
+        let mut due = Vec::new();
+        for (pin, pending) in self.pending.iter_mut().enumerate() {
+            if pending.as_ref().is_some_and(|pending| pending.deadline <= now) {
+                let transition = pending.take().expect("pending transition was checked");
+                self.stable[pin] = Some(transition.state);
+                due.push((transition.deadline, transition.event));
+            }
+        }
+        due.sort_by_key(|(deadline, _)| *deadline);
+        due.into_iter().map(|(_, event)| event).collect()
+    }
+
+    fn observe(&mut self, event: SignalEvent, epoch: u64) -> PortResult<Vec<SignalEvent>> {
+        self.reset_if_changed(epoch);
+        if event.event_type == "zephyr_gpio_discontinuity" {
+            self.stable = [None; 5];
+            self.pending = std::array::from_fn(|_| None);
+            return Ok(vec![event]);
+        }
+        if event.event_type != "zephyr_gpio_transition" {
+            return Err(pipeline_error("invalid_gpio_event", "unexpected GPIO event type"));
+        }
+        let event_epoch = event.attributes["executionEpoch"].as_u64()
+            .ok_or_else(|| pipeline_error("invalid_gpio_event", "GPIO event has no execution epoch"))?;
+        if event_epoch != epoch {
+            return Ok(Vec::new());
+        }
+        let pin = event.attributes["pin"].as_u64().filter(|pin| *pin < 5)
+            .ok_or_else(|| pipeline_error("invalid_gpio_event", "GPIO event pin is invalid"))? as usize;
+        let state = event.logical_state
+            .ok_or_else(|| pipeline_error("invalid_gpio_event", "GPIO event has no logical state"))?;
+        let received_ns = event.attributes["receivedMonotonicNs"].as_u64()
+            .ok_or_else(|| pipeline_error("invalid_gpio_event", "GPIO event has no monotonic receive time"))?;
+        let received = self.origin.checked_add(Duration::from_nanos(received_ns))
+            .ok_or_else(|| pipeline_error("gpio_clock_overflow", "GPIO receive time exceeds the supported clock range"))?;
+        let mut deadline = received.checked_add(self.delay)
+            .ok_or_else(|| pipeline_error("gpio_clock_overflow", "GPIO debounce deadline exceeds the supported clock range"))?;
+        let mut synchronized_late_ms = None;
+        let mut synchronized_health = "not_required";
+        if let Some((target, _target_ms, health)) = self.synchronized_deadline(&event, received) {
+            synchronized_health = health;
+            deadline = target.checked_add(self.delay)
+                .ok_or_else(|| pipeline_error("gpio_clock_overflow", "GPIO synchronized deadline exceeds the supported clock range"))?;
+            if deadline <= Instant::now() {
+                synchronized_late_ms = Some(
+                    i64::try_from(Instant::now().duration_since(deadline).as_millis())
+                        .unwrap_or(i64::MAX),
+                );
+                deadline = received;
+            }
+        } else if self.timing_mode != arc_domain::ZephyrTimingMode::Arrival {
+            synchronized_health = "unavailable";
+            deadline = received;
+            tracing::warn!(source_id = %event.source_id, "Zephyr synchronized GPIO clock is unavailable; dispatching immediately");
+        }
+        let due = self.due(received, epoch);
+        let mut event = event;
+        event.attributes["synchronizedClockHealth"] = serde_json::Value::String(synchronized_health.to_owned());
+        if let Some(late_ms) = synchronized_late_ms {
+            event.attributes["synchronizedLatenessMs"] = serde_json::json!(late_ms);
+            event.attributes["synchronizedLatePolicy"] = serde_json::json!("dispatch_immediately");
+        }
+        if self.delay.is_zero() {
+            self.stable[pin] = Some(state);
+            let mut immediate = due;
+            immediate.push(event);
+            return Ok(immediate);
+        }
+        let stable = *self.stable[pin].get_or_insert(!state);
+        if state == stable {
+            if self.pending[pin].take().is_some() {
+                tracing::info!(source_id = %event.source_id, pin, "software GPIO debounce suppressed a transient");
+            }
+        } else if self.pending[pin].as_ref().is_none_or(|pending| pending.state != state) {
+            if self.delay.is_zero() || synchronized_late_ms.is_some()
+                || synchronized_health == "unavailable"
+            {
+                self.stable[pin] = Some(state);
+                let mut immediate = due;
+                immediate.push(event);
+                return Ok(immediate);
+            }
+            self.pending[pin] = Some(PendingGpioTransition { event, deadline, state });
+        }
+        Ok(due)
+    }
+}
+
+fn dispatch_software_gpio_events(
+    sender: &Option<tokio::sync::watch::Sender<GpioMonitorSnapshot>>,
+    events: Vec<SignalEvent>,
+    epoch: u64,
+) -> PortResult<()> {
+    if let Some(sender) = sender {
+        for event in events {
+            if event.event_type == "zephyr_gpio_discontinuity" {
+                tracing::warn!(source_id = %event.source_id, reason = %event.attributes["reason"], "Zephyr GPIO state is unknown");
+            }
+            let mut result = Ok(());
+            sender.send_modify(|snapshot| {
+                if let Some(outputs) = &mut snapshot.software_outputs {
+                    result = apply_software_gpio_event(outputs, &event, epoch);
+                }
+            });
+            result?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_software_gpio_event(
+    outputs: &mut SoftwareGpioSnapshot,
+    event: &SignalEvent,
+    epoch: u64,
+) -> PortResult<()> {
+    if event.event_type == "zephyr_gpio_discontinuity" {
+        outputs.states = [None; 5];
+        return Ok(());
+    }
+    if event.event_type != "zephyr_gpio_transition" {
+        return Err(pipeline_error("invalid_gpio_event", "unexpected GPIO event type"));
+    }
+    let event_epoch = event.attributes["executionEpoch"].as_u64()
+        .ok_or_else(|| pipeline_error("invalid_gpio_event", "GPIO event has no execution epoch"))?;
+    if event_epoch != epoch {
+        return Ok(());
+    }
+    let input_pin = event.attributes["pin"].as_u64()
+        .filter(|pin| *pin < 5)
+        .ok_or_else(|| pipeline_error("invalid_gpio_event", "GPIO event pin is invalid"))? as u8;
+    let logical_state = event.logical_state
+        .ok_or_else(|| pipeline_error("invalid_gpio_event", "GPIO event has no logical state"))?;
+    let Some(output_pin) = outputs.mapping[usize::from(input_pin)] else {
+        return Ok(());
+    };
+    let state = outputs.states.get_mut(usize::from(output_pin))
+        .ok_or_else(|| pipeline_error("invalid_gpio_mapping", "software GPIO output pin is invalid"))?;
+    *state = Some(logical_state);
+    if outputs.recent_actions.len() == SOFTWARE_GPIO_HISTORY {
+        outputs.recent_actions.remove(0);
+        outputs.history_dropped = outputs.history_dropped.saturating_add(1);
+    }
+    outputs.recent_actions.push(SoftwareGpioAction {
+        source_event_id: event.event_id,
+        input_pin,
+        output_pin,
+        logical_state,
+        received_at: event.received_at,
+        applied_at: Utc::now(),
+        observed_pulse_duration_ms: event.attributes["observedPulseDurationMs"].as_u64(),
+    });
+    Ok(())
+}
 
 mod zephyr;
 
+#[cfg(all(test, target_os = "linux"))]
+mod zephyr_soak;
+
 pub use zephyr::{
     build_zephyr_adts_payload, build_zephyr_gpio_payload, build_zephyr_rtp_packet,
-    ZephyrImpairment, ZephyrReceiver, ZephyrReceiverStatistics, ZephyrScheduledAction,
-    ZephyrSimulatorChannel, ZephyrSimulatorPlan,
+    summarize_zephyr_scheduled_actions, ZephyrImpairment, ZephyrReceiver, ZephyrReceiverStatistics,
+    ZephyrScheduledAction, ZephyrScheduledActionSummary, ZephyrSimulatorChannel,
+    ZephyrSimulatorPlan, ZephyrSimulatorSender, ZephyrSimulatorSenderConfig,
 };
+use zephyr::ZephyrAudioFrame;
 
 pub struct GstreamerMediaPipeline {
     pipelines: Mutex<PipelineState>,
@@ -158,10 +420,16 @@ struct ManagedSourceGroup {
     tee: gst::Element,
     active_branches: HashSet<Uuid>,
     zephyr_profile: Option<SourceMediaProfile>,
-    zephyr_source_id: Option<Uuid>,
+    zephyr_source_identity: Option<PipelineSourceIdentity>,
     zephyr_appsrc: Option<AppSrc>,
-    zephyr_shutdown: Option<tokio::sync::watch::Sender<bool>>,
-    zephyr_task: Option<tokio::task::JoinHandle<()>>,
+    zephyr_task: Option<ZephyrTask>,
+}
+
+struct ZephyrTask {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    completion: std::sync::mpsc::Receiver<PortResult<()>>,
+    receiver_thread: Option<std::thread::JoinHandle<()>>,
+    gpio_monitor: Option<tokio::sync::watch::Receiver<GpioMonitorSnapshot>>,
 }
 
 #[derive(Deserialize)]
@@ -210,10 +478,23 @@ impl GstreamerMediaPipeline {
                 .source_adapters
                 .insert("srt_mpeg_ts".to_owned());
         }
-        if available(&["udpsrc", "avdec_aac"]) {
+        if available(&[
+            "appsrc",
+            "aacparse",
+            "avdec_aac",
+            "audioconvert",
+            "audioresample",
+        ]) {
             capabilities
                 .source_adapters
-                .insert("zephyr_connect_rtp".to_owned());
+                .insert("zephyr_connect_tcp".to_owned());
+            capabilities.codecs.insert("aac-lc".to_owned());
+            if available(&["queue", "identity"]) {
+                capabilities
+                    .source_adapters
+                    .insert("zephyr_connect_rtp".to_owned());
+                capabilities.signal_parsers.insert("zephyr_gpio".to_owned());
+            }
         }
         if available(&["rtpL16pay", "udpsink"]) {
             capabilities
@@ -301,8 +582,11 @@ impl GstreamerMediaPipeline {
             description,
             branch,
         )?;
-        if let SourceMediaProfile::ZephyrConnectRtp { .. } = source {
-            attach_zephyr_profile(&mut state, identity, source)?;
+        if matches!(source, SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. }) {
+            if let Err(error) = attach_zephyr_profile(&mut state, identity, source) {
+                retire_pipeline(&mut state, pipeline_id)?;
+                return Err(error);
+            }
         }
         state.previews.insert(pipeline_id);
         if reserved {
@@ -387,6 +671,25 @@ impl GstreamerMediaPipeline {
 
 #[async_trait]
 impl MediaPipeline for GstreamerMediaPipeline {
+    fn supports_gpio_monitor(&self) -> bool {
+        true
+    }
+
+    fn gpio_monitor(&self, identity: PipelineSourceIdentity) -> PortResult<Option<GpioMonitorSnapshot>> {
+        let state = self.lock_pipelines()?;
+        let Some(task) = state.source_groups.get(&identity).and_then(|group| group.zephyr_task.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(monitor) = &task.gpio_monitor else {
+            return Ok(None);
+        };
+        if task.receiver_thread.as_ref().is_some_and(|thread| thread.is_finished()) {
+            return Err(pipeline_error("gpio_monitor_unavailable", "Zephyr receiver has stopped"));
+        }
+        let snapshot = monitor.borrow().clone();
+        Ok(Some(snapshot))
+    }
+
     async fn start_active_preview(
         self: Arc<Self>,
         identity: PipelineSourceIdentity,
@@ -411,6 +714,14 @@ impl MediaPipeline for GstreamerMediaPipeline {
                     format!("pipeline route configuration is invalid: {error}"),
                 )
             })?;
+        if matches!(route.source, SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. })
+            && specification.source_identity.is_none()
+        {
+            return Err(pipeline_error(
+                "zephyr_source_identity_required",
+                "Zephyr pipelines require a pinned shared source identity",
+            ));
+        }
         let estimate = estimate_pipeline_requirements(&route.source, &route.destination)
             .map_err(|error| pipeline_error("invalid_media_profile", error.to_string()))?;
         if estimate.requirements != specification.requirements {
@@ -484,10 +795,13 @@ impl MediaPipeline for GstreamerMediaPipeline {
                 branch_description,
             )?;
             if let Some(profile) =
-                matches!(&route.source, SourceMediaProfile::ZephyrConnectRtp { .. })
+                matches!(&route.source, SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. })
                     .then(|| route.source.clone())
             {
-                attach_zephyr_profile(&mut state, identity, &profile)?;
+                if let Err(error) = attach_zephyr_profile(&mut state, identity, &profile) {
+                    retire_pipeline(&mut state, specification.pipeline_id)?;
+                    return Err(error);
+                }
             }
         } else {
             state.pipelines.insert(
@@ -606,7 +920,7 @@ impl MediaPipeline for GstreamerMediaPipeline {
         let source_identity = managed.source_identity;
         state.pipelines.insert(pipeline_id, managed);
         if let Some(identity) = source_identity {
-            prune_source_group(&mut state, identity);
+            prune_source_group(&mut state, identity)?;
         }
         Ok(())
     }
@@ -689,7 +1003,10 @@ impl Drop for GstreamerMediaPipeline {
                     }
                 }
             }
-            for group in state.source_groups.values() {
+            for group in state.source_groups.values_mut() {
+                if let Err(error) = stop_zephyr_receiver_for_group(group) {
+                    tracing::error!(code = error.code, message = %error.message, "failed to stop Zephyr receiver on shutdown");
+                }
                 if let Err(error) = group.pipeline.set_state(gst::State::Null) {
                     tracing::warn!(%error, "failed to stop shared GStreamer source on shutdown");
                 }
@@ -908,9 +1225,8 @@ fn prepare_shared_pipeline(
                 tee,
                 active_branches: HashSet::new(),
                 zephyr_profile: None,
-                zephyr_source_id: None,
+                zephyr_source_identity: None,
                 zephyr_appsrc: None,
-                zephyr_shutdown: None,
                 zephyr_task: None,
             },
         );
@@ -937,15 +1253,25 @@ fn attach_zephyr_profile(
     identity: PipelineSourceIdentity,
     source: &SourceMediaProfile,
 ) -> PortResult<()> {
-    let SourceMediaProfile::ZephyrConnectRtp { .. } = source else {
+    if !matches!(source, SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. }) {
         return Ok(());
-    };
+    }
     let group = state.source_groups.get_mut(&identity).ok_or_else(|| {
         pipeline_error(
             "zephyr_source_group_missing",
             "Zephyr source group was not prepared",
         )
     })?;
+    if group
+        .zephyr_profile
+        .as_ref()
+        .is_some_and(|existing| existing != source)
+    {
+        return Err(pipeline_error(
+            "source_group_configuration_conflict",
+            "one source revision cannot use different Zephyr configurations",
+        ));
+    }
     let appsrc = group
         .pipeline
         .by_name("zephyr_appsrc")
@@ -958,10 +1284,61 @@ fn attach_zephyr_profile(
         })?;
     appsrc.set_property("format", gst::Format::Time);
     appsrc.set_is_live(true);
+    appsrc.set_max_bytes(ZEPHYR_APPSRC_MAX_BYTES);
+    appsrc.set_property("block", false);
     group.zephyr_profile = Some(source.clone());
-    group.zephyr_source_id = Some(identity.source_id);
+    group.zephyr_source_identity = Some(identity);
     group.zephyr_appsrc = Some(appsrc);
     Ok(())
+}
+
+#[derive(Default)]
+struct ZephyrAudioDelivery {
+    dropped_frames: u64,
+    congested: bool,
+}
+
+impl ZephyrAudioDelivery {
+    fn push(
+        &mut self,
+        appsrc: &AppSrc,
+        source_id: Uuid,
+        frame: ZephyrAudioFrame,
+    ) -> Result<bool, gst::FlowError> {
+        tracing::trace!(%source_id, rtp_timestamp = ?frame.rtp_timestamp, "Delivering Zephyr AAC frame");
+        let queued_bytes = appsrc.current_level_bytes();
+        if frame.data.len() as u64 > ZEPHYR_APPSRC_MAX_BYTES.saturating_sub(queued_bytes) {
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
+            if !self.congested || self.dropped_frames.is_power_of_two() {
+                tracing::warn!(
+                    %source_id,
+                    queued_bytes,
+                    frame_bytes = frame.data.len(),
+                    dropped_frames = self.dropped_frames,
+                    "Zephyr appsrc queue full; dropping new audio frames"
+                );
+            }
+            self.congested = true;
+            return Ok(false);
+        }
+        let mut buffer = gst::Buffer::from_mut_slice(frame.data);
+        if self.congested || frame.discontinuity {
+            buffer
+                .get_mut()
+                .expect("new buffer is writable")
+                .set_flags(gst::BufferFlags::DISCONT);
+        }
+        appsrc.push_buffer(buffer)?;
+        if self.congested {
+            tracing::info!(
+                %source_id,
+                dropped_frames = self.dropped_frames,
+                "Zephyr appsrc queue recovered"
+            );
+            self.congested = false;
+        }
+        Ok(true)
+    }
 }
 
 fn isolate_branch_flow(
@@ -995,7 +1372,10 @@ fn start_zephyr_receiver_for_group(group: &mut ManagedSourceGroup) -> PortResult
         return Ok(());
     };
     if group.zephyr_task.is_some() {
-        return Ok(());
+        return Err(pipeline_error(
+            "zephyr_stop_unconfirmed",
+            "the previous Zephyr receiver has not been stopped",
+        ));
     }
     let Some(appsrc) = group.zephyr_appsrc.clone() else {
         return Err(pipeline_error(
@@ -1003,55 +1383,256 @@ fn start_zephyr_receiver_for_group(group: &mut ManagedSourceGroup) -> PortResult
             "Zephyr shared source graph has no appsrc",
         ));
     };
-    let source_id = group.zephyr_source_id.unwrap_or_else(Uuid::new_v4);
+    let identity = group.zephyr_source_identity.ok_or_else(|| {
+        pipeline_error(
+            "zephyr_source_id_missing",
+            "Zephyr source identity is missing",
+        )
+    })?;
+    let source_id = identity.source_id;
+    enum ZephyrSocket {
+        Udp(std::net::UdpSocket),
+        Tcp(std::net::TcpListener),
+    }
+    let socket = match &profile {
+        SourceMediaProfile::ZephyrConnectRtp {
+            bind_address, port, ..
+        } => {
+            let socket = std::net::UdpSocket::bind((*bind_address, *port)).map_err(|error| {
+                pipeline_error("zephyr_bind_failed", format!("Zephyr UDP bind failed: {error}"))
+            })?;
+            socket.set_nonblocking(true).map_err(|error| pipeline_error("zephyr_socket_failed", error.to_string()))?;
+            ZephyrSocket::Udp(socket)
+        }
+        SourceMediaProfile::ZephyrConnectTcp {
+            bind_address, port, ..
+        } => {
+            let socket = std::net::TcpListener::bind((*bind_address, *port)).map_err(|error| {
+                pipeline_error("zephyr_bind_failed", format!("Zephyr TCP bind failed: {error}"))
+            })?;
+            socket.set_nonblocking(true).map_err(|error| pipeline_error("zephyr_socket_failed", error.to_string()))?;
+            ZephyrSocket::Tcp(socket)
+        }
+        _ => {
+            return Err(pipeline_error(
+                "invalid_zephyr_profile",
+                "source profile is not Zephyr Connect RTP",
+            ))
+        }
+    };
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let (receiver, mut audio_rx, mut gpio_rx) =
-        ZephyrReceiver::channels(source_id, profile);
+        ZephyrReceiver::channels_with_discontinuities(source_id, profile.clone());
+    let gpio_epoch = receiver.gpio_epoch();
+    let gpio_origin = receiver.gpio_origin();
+    let gpio_debounce = match &profile {
+        SourceMediaProfile::ZephyrConnectRtp { gpio, .. } if gpio.software_output_pins.is_some() =>
+            Duration::from_millis(gpio.transition_debounce_ms),
+        _ => Duration::ZERO,
+    };
+    let (gpio_timing_mode, gpio_timing_offset_ms, audio_buffer_ms) =
+        match &profile {
+            SourceMediaProfile::ZephyrConnectRtp { gpio, audio_buffer_ms, .. } =>
+                (gpio.timing_mode, gpio.timing_offset_ms, *audio_buffer_ms),
+            _ => (arc_domain::ZephyrTimingMode::Arrival, 0, 0),
+        };
+    if gpio_origin.checked_add(gpio_debounce).is_none() {
+        return Err(pipeline_error("invalid_zephyr_profile", "GPIO debounce interval exceeds the supported clock range"));
+    }
+    let (receiver, gpio_monitor, gpio_monitor_sender) = if let SourceMediaProfile::ZephyrConnectRtp { gpio, .. } = &profile {
+        let (sender, monitor) = tokio::sync::watch::channel(GpioMonitorSnapshot {
+            source_id,
+            source_revision: identity.source_revision,
+            instance_id: Uuid::new_v4(),
+            state: GpioMonitorState::Awaiting,
+            logical_mask: None,
+            last_received_at: None,
+            recent_events: Vec::new(),
+            history_dropped: 0,
+            last_packet_fields: None,
+            software_outputs: gpio.software_output_pins.map(|mapping| SoftwareGpioSnapshot {
+                mapping,
+                states: [None; 5],
+                recent_actions: Vec::new(),
+                history_dropped: 0,
+            }),
+        });
+        (receiver.with_gpio_monitor(sender.clone()), Some(monitor), Some(sender))
+    } else {
+        (receiver, None, None)
+    };
     let receiver_shutdown = shutdown_rx.clone();
-    let receiver_task = tokio::spawn(async move {
-        if let Err(error) = receiver.run(receiver_shutdown).await {
-            tracing::warn!(code = error.code, message = %error.message, "Zephyr UDP receiver stopped");
-        }
-    });
-    let task = tokio::spawn(async move {
-        let receiver_task = receiver_task;
-        loop {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
+    let (completion_tx, completion) = std::sync::mpsc::sync_channel(1);
+    let (startup_tx, startup) = std::sync::mpsc::sync_channel(1);
+    let receiver_appsrc = appsrc.clone();
+    let receiver_thread = std::thread::Builder::new()
+        .name(format!("zephyr-{source_id}"))
+        .spawn(move || {
+            let result = (|| -> PortResult<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| pipeline_error("zephyr_runtime_failed", format!("Zephyr receiver runtime failed: {error}")))?;
+                enum RuntimeSocket {
+                    Udp(tokio::net::UdpSocket),
+                    Tcp(tokio::net::TcpListener),
+                }
+                let socket = {
+                    let _guard = runtime.enter();
+                    match socket {
+                        ZephyrSocket::Udp(socket) => RuntimeSocket::Udp(tokio::net::UdpSocket::from_std(socket).map_err(|error| {
+                            pipeline_error("zephyr_socket_failed", format!("Zephyr UDP socket registration failed: {error}"))
+                        })?),
+                        ZephyrSocket::Tcp(socket) => RuntimeSocket::Tcp(tokio::net::TcpListener::from_std(socket).map_err(|error| {
+                            pipeline_error("zephyr_socket_failed", format!("Zephyr TCP socket registration failed: {error}"))
+                        })?),
                     }
-                }
-                frame = audio_rx.recv() => {
-                    let Some(frame) = frame else { break };
-                    let buffer = gst::Buffer::from_mut_slice(frame);
-                    if appsrc.push_buffer(buffer).is_err() {
-                        break;
+                };
+                startup_tx.send(Ok(())).map_err(|_| {
+                    pipeline_error("zephyr_start_unconfirmed", "Zephyr receiver startup owner disconnected")
+                })?;
+                runtime.block_on(async move {
+                    let receive = async move {
+                        match socket {
+                            RuntimeSocket::Udp(socket) => receiver.run_with_socket(socket, receiver_shutdown).await,
+                            RuntimeSocket::Tcp(socket) => receiver.run_with_tcp_listener(socket, receiver_shutdown).await,
+                        }
+                    };
+                    let consume = async move {
+                        let mut audio_delivery = ZephyrAudioDelivery::default();
+                        let mut gpio_debouncer = SoftwareGpioDebouncer::new(
+                            gpio_debounce,
+                            gpio_origin,
+                            gpio_timing_mode,
+                            gpio_timing_offset_ms,
+                            audio_buffer_ms,
+                        );
+                        loop {
+                            let deadline = gpio_debouncer.deadline();
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        return Ok(());
+                                    }
+                                }
+                                frame = audio_rx.recv() => {
+                                    let Some(frame) = frame else {
+                                        return if *shutdown_rx.borrow() {
+                                            Ok(())
+                                        } else {
+                                            Err(pipeline_error("zephyr_audio_closed", "Zephyr audio receiver stopped"))
+                                        };
+                                    };
+                                    gpio_debouncer.observe_audio(frame.rtp_timestamp, frame.discontinuity);
+                                    if let Err(error) = audio_delivery.push(&appsrc, source_id, frame) {
+                                        return if *shutdown_rx.borrow() {
+                                            Ok(())
+                                        } else {
+                                            Err(pipeline_error("zephyr_audio_delivery_failed", format!("Zephyr audio delivery failed: {error}")))
+                                        };
+                                    }
+                                }
+                                event = gpio_rx.recv() => {
+                                    match event {
+                                        Some(event) => {
+                                            let epoch = gpio_epoch.load(Ordering::SeqCst);
+                                            let events = gpio_debouncer.observe(event, epoch)?;
+                                            dispatch_software_gpio_events(&gpio_monitor_sender, events, epoch)?;
+                                        }
+                                        None => {
+                                            return if *shutdown_rx.borrow() {
+                                                Ok(())
+                                            } else {
+                                                Err(pipeline_error("zephyr_gpio_closed", "Zephyr GPIO receiver stopped"))
+                                            };
+                                        }
+                                    }
+                                }
+                                _ = async {
+                                    match deadline {
+                                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => {
+                                    // Drain already-received transitions before applying a due action.
+                                    while let Ok(event) = gpio_rx.try_recv() {
+                                        let epoch = gpio_epoch.load(Ordering::SeqCst);
+                                        let events = gpio_debouncer.observe(event, epoch)?;
+                                        dispatch_software_gpio_events(&gpio_monitor_sender, events, epoch)?;
+                                    }
+                                    let epoch = gpio_epoch.load(Ordering::SeqCst);
+                                    let events = gpio_debouncer.due(Instant::now(), epoch);
+                                    dispatch_software_gpio_events(&gpio_monitor_sender, events, epoch)?;
+                                }
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        result = receive => result.map(|_| ()),
+                        result = consume => result,
                     }
-                }
-                event = gpio_rx.recv() => {
-                    if event.is_none() { break; }
-                }
+                })
+            })();
+            if let Err(error) = &result {
+                let _ = startup_tx.try_send(Err(error.clone()));
+                gst::element_error!(
+                    receiver_appsrc,
+                    gst::StreamError::Failed,
+                    ("Zephyr receiver failed: {}", error.message)
+                );
             }
-        }
-        let _ = receiver_task.await;
+            if completion_tx.send(result).is_err() {
+                tracing::error!("Zephyr receiver exited without a lifecycle owner");
+            }
+        })
+        .map_err(|error| pipeline_error("zephyr_thread_failed", format!("Zephyr receiver thread failed: {error}")))?;
+    group.zephyr_task = Some(ZephyrTask {
+        shutdown: shutdown_tx,
+        completion,
+        receiver_thread: Some(receiver_thread),
+        gpio_monitor,
     });
-    group.zephyr_shutdown = Some(shutdown_tx);
-    group.zephyr_task = Some(task);
+    let ready = match startup.recv_timeout(ZEPHYR_STOP_TIMEOUT) {
+        Ok(result) => result,
+        Err(error) => Err(pipeline_error(
+            "zephyr_start_unconfirmed",
+            format!("Zephyr receiver startup was not confirmed: {error}"),
+        )),
+    };
+    if let Err(error) = ready {
+        stop_zephyr_receiver_for_group(group)?;
+        return Err(error);
+    }
     Ok(())
 }
 
-fn stop_zephyr_receiver_for_group(group: &mut ManagedSourceGroup) {
-    if let Some(shutdown) = &group.zephyr_shutdown {
-        let _ = shutdown.send(true);
+fn stop_zephyr_receiver_for_group(group: &mut ManagedSourceGroup) -> PortResult<()> {
+    let Some(task) = group.zephyr_task.as_mut() else {
+        return Ok(());
+    };
+    task.shutdown.send_replace(true);
+    let result = match task.completion.recv_timeout(ZEPHYR_STOP_TIMEOUT) {
+        Ok(result) => Some(result),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return Err(pipeline_error(
+                "zephyr_stop_unconfirmed",
+                "Zephyr receiver did not release its socket before the shutdown timeout",
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+    };
+    let thread_result = task.receiver_thread.take().map(|thread| thread.join());
+    group.zephyr_task = None;
+    if result.is_none() || !matches!(thread_result, Some(Ok(()))) {
+        return Err(pipeline_error(
+            "zephyr_receiver_panicked",
+            "Zephyr receiver exited without reporting cleanup",
+        ));
     }
-    if let Some(task) = group.zephyr_task.take() {
-        task.abort();
+    if let Some(Err(error)) = result {
+        tracing::error!(code = error.code, message = %error.message, "Zephyr receiver failed before shutdown");
     }
-    group.zephyr_shutdown = None;
-    if let Some(appsrc) = &group.zephyr_appsrc {
-        let _ = appsrc.end_of_stream();
-    }
+    Ok(())
 }
 
 fn start_shared_pipeline(state: &mut PipelineState, pipeline_id: Uuid) -> PortResult<()> {
@@ -1086,11 +1667,6 @@ fn start_shared_pipeline(state: &mut PipelineState, pipeline_id: Uuid) -> PortRe
         return Ok(());
     }
     let was_empty = group.active_branches.is_empty();
-    if was_empty {
-        if let Err(error) = start_zephyr_receiver_for_group(group) {
-            return Err(error);
-        }
-    }
     let tee_sink = group.tee.static_pad("sink").ok_or_else(|| {
         pipeline_error(
             "gstreamer_branch_state_unavailable",
@@ -1147,6 +1723,13 @@ fn start_shared_pipeline(state: &mut PipelineState, pipeline_id: Uuid) -> PortRe
             )
         })
     };
+    let activation = activation.and_then(|()| {
+        if was_empty {
+            start_zephyr_receiver_for_group(group)
+        } else {
+            Ok(())
+        }
+    });
     if let Err(error) = activation {
         let _ = branch.set_state(gst::State::Null);
         let _ = tee_pad.unlink(&branch_sink);
@@ -1258,7 +1841,7 @@ fn detach_shared_branch(
         drop(stream_lock);
     }
     if group.active_branches.is_empty() {
-        stop_zephyr_receiver_for_group(group);
+        stop_zephyr_receiver_for_group(group)?;
         transition_pipeline(
             &group.pipeline,
             gst::State::Null,
@@ -1288,14 +1871,17 @@ fn retire_pipeline(state: &mut PipelineState, pipeline_id: Uuid) -> PortResult<(
         }
     }
     if let Some(identity) = source_identity {
-        prune_source_group(state, identity);
+        prune_source_group(state, identity)?;
     }
     state.previews.remove(&pipeline_id);
     state.reserved_previews.remove(&pipeline_id);
     Ok(())
 }
 
-fn prune_source_group(state: &mut PipelineState, identity: PipelineSourceIdentity) {
+fn prune_source_group(
+    state: &mut PipelineState,
+    identity: PipelineSourceIdentity,
+) -> PortResult<()> {
     let still_referenced = state
         .pipelines
         .values()
@@ -1307,10 +1893,11 @@ fn prune_source_group(state: &mut PipelineState, identity: PipelineSourceIdentit
             .is_some_and(|group| group.active_branches.is_empty())
     {
         if let Some(group) = state.source_groups.get_mut(&identity) {
-            stop_zephyr_receiver_for_group(group);
+            stop_zephyr_receiver_for_group(group)?;
         }
         state.source_groups.remove(&identity);
     }
+    Ok(())
 }
 
 fn observe_shared_group(
@@ -1324,7 +1911,19 @@ fn observe_shared_group(
                 "shared source group is not available on this worker",
             )
         })?;
-        drain_pipeline_errors(&group.pipeline)
+        let mut errors = drain_pipeline_errors(&group.pipeline);
+        if !group.active_branches.is_empty()
+            && group.zephyr_task.as_ref().is_some_and(|task| {
+                !*task.shutdown.borrow()
+                    && task
+                        .receiver_thread
+                        .as_ref()
+                        .is_some_and(|thread| thread.is_finished())
+            })
+        {
+            errors.push((None, "Zephyr receiver stopped unexpectedly".to_owned()));
+        }
+        errors
     };
     let had_errors = !errors.is_empty();
     for (branch_id, reason) in errors {
@@ -1584,26 +2183,17 @@ pub fn pipeline_description(
             )?)?,
         ),
         (
-            MediaPath::ZephyrConnectRtpToRtpL16,
-            SourceMediaProfile::ZephyrConnectRtp {
-                ..
-            },
+            MediaPath::ZephyrConnectRtpToRtpL16 | MediaPath::ZephyrConnectTcpToRtpL16,
+            SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. },
             DestinationMediaProfile::RtpL16 {
                 address,
                 port: destination_port,
                 payload_type: destination_payload_type,
             },
         ) => format!(
-            "appsrc name=zephyr_appsrc is-live=true format=time do-timestamp=true ! \
-             capsfilter caps={} ! aacparse ! avdec_aac ! \
-             audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
-             rtpL16pay pt={destination_payload_type} ! \
+            "{} ! rtpL16pay pt={destination_payload_type} ! \
              udpsink host={} port={destination_port} sync=false async=false",
-            gst_string(
-                &format!(
-                    "audio/mpeg,mpegversion=(int)4,stream-format=(string)adts,rate=(int)48000,channels=(int)2"
-                )
-            )?,
+            zephyr_audio_source_description(source)?,
             gst_string(&address.to_string())?,
         ),
         _ => {
@@ -1660,19 +2250,28 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
             "srtsrc uri={} ! tee name=source_tee",
             gst_string(&srt_uri(host, *port, *mode)?)?,
         ),
-        SourceMediaProfile::ZephyrConnectRtp { .. } => format!(
-            "appsrc name=zephyr_appsrc is-live=true format=time do-timestamp=true ! \
-             capsfilter caps={} ! aacparse ! avdec_aac ! \
-             audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
-             tee name=source_tee",
-            gst_string(
-                &format!(
-                    "audio/mpeg,mpegversion=(int)4,stream-format=(string)adts,rate=(int)48000,channels=(int)2"
-                )
-            )?,
-        ),
+        SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. } =>
+            format!("{} ! tee name=source_tee", zephyr_audio_source_description(source)?),
     };
     Ok(description)
+}
+
+fn zephyr_audio_source_description(source: &SourceMediaProfile) -> PortResult<String> {
+    let delay = match source {
+        SourceMediaProfile::ZephyrConnectRtp { audio_buffer_ms, .. } => format!(
+            " ! queue max-size-buffers=0 max-size-bytes=1200000 max-size-time=6000000000 \
+             ! identity name=zephyr_audio_delay sync=true ts-offset={}",
+            u64::from(*audio_buffer_ms) * 1_000_000
+        ),
+        SourceMediaProfile::ZephyrConnectTcp { .. } => String::new(),
+        _ => return Err(pipeline_error("invalid_zephyr_profile", "source is not Zephyr Connect")),
+    };
+    Ok(format!(
+        "appsrc name=zephyr_appsrc is-live=true format=time do-timestamp=true ! \
+         capsfilter caps={} ! aacparse ! avdec_aac ! \
+         audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2{delay}",
+        gst_string("audio/mpeg,mpegversion=(int)4,stream-format=(string)adts,rate=(int)48000,channels=(int)2")?,
+    ))
 }
 
 fn shared_branch_description(
@@ -1722,7 +2321,7 @@ fn shared_branch_description(
             )
         }
         (
-            Ok(MediaPath::ZephyrConnectRtpToRtpL16),
+            Ok(MediaPath::ZephyrConnectRtpToRtpL16 | MediaPath::ZephyrConnectTcpToRtpL16),
             DestinationMediaProfile::RtpL16 {
                 address,
                 port,
@@ -1860,6 +2459,309 @@ mod tests {
     use super::*;
     use gstreamer_app::{AppSink, AppSinkCallbacks};
 
+    fn debounce_event(pin: u8, state: bool, ms: u64, epoch: u64) -> SignalEvent {
+        SignalEvent {
+            event_id: Uuid::new_v4(),
+            source_id: Uuid::new_v4(),
+            event_type: "zephyr_gpio_transition".to_owned(),
+            logical_state: Some(state),
+            media_timestamp: Some(0),
+            received_at: Utc::now(),
+            attributes: serde_json::json!({
+                "pin": pin, "executionEpoch": epoch,
+                "receivedMonotonicNs": ms * 1_000_000,
+            }),
+        }
+    }
+
+    #[test]
+    fn software_gpio_debounce_suppresses_short_transients_and_keeps_pins_independent() {
+        let origin = Instant::now();
+        let mut debounce = SoftwareGpioDebouncer::new(
+            Duration::from_millis(20),
+            origin,
+            arc_domain::ZephyrTimingMode::Arrival,
+            0,
+            500,
+        );
+        assert!(debounce.observe(debounce_event(0, true, 0, 0), 0).unwrap().is_empty());
+        assert!(debounce.observe(debounce_event(1, true, 5, 0), 0).unwrap().is_empty());
+        assert!(debounce.observe(debounce_event(0, false, 10, 0), 0).unwrap().is_empty());
+        assert!(debounce.due(origin + Duration::from_millis(24), 0).is_empty());
+        let due = debounce.due(origin + Duration::from_millis(25), 0);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].attributes["pin"], 1);
+        assert_eq!(due[0].logical_state, Some(true));
+        assert!(debounce.observe(debounce_event(1, false, 26, 0), 0).unwrap().is_empty());
+        let due = debounce.due(origin + Duration::from_millis(46), 0);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].logical_state, Some(false));
+    }
+
+    #[test]
+    fn software_gpio_synchronized_clock_dispatches_late_events_immediately() {
+        let origin = Instant::now();
+        let mut debounce = SoftwareGpioDebouncer::new(
+            Duration::ZERO,
+            origin,
+            arc_domain::ZephyrTimingMode::DecodedPlayout,
+            0,
+            500,
+        );
+        debounce.observe_audio(Some(48_000), false);
+        std::thread::sleep(Duration::from_millis(600));
+        let mut event = debounce_event(0, true, 600, 0);
+        event.media_timestamp = Some(49_000);
+        let due = debounce.observe(event, 0).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].attributes["synchronizedClockHealth"], "healthy");
+        assert_eq!(due[0].attributes["synchronizedLatePolicy"], "dispatch_immediately");
+        assert!(due[0].attributes["synchronizedLatenessMs"].as_i64().unwrap_or(0) >= 0);
+    }
+
+    #[test]
+    fn software_gpio_debounce_preserves_eligible_edges_when_consumer_is_delayed() {
+        let origin = Instant::now();
+        let mut debounce = SoftwareGpioDebouncer::new(
+            Duration::from_millis(20),
+            origin,
+            arc_domain::ZephyrTimingMode::Arrival,
+            0,
+            500,
+        );
+        debounce.observe(debounce_event(0, true, 0, 0), 0).unwrap();
+        let due = debounce.observe(debounce_event(0, false, 25, 0), 0).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].logical_state, Some(true));
+        assert_eq!(debounce.due(origin + Duration::from_millis(45), 0)[0].logical_state, Some(false));
+    }
+
+    #[test]
+    fn software_gpio_debounce_fences_pending_and_preserves_zero_delay() {
+        let origin = Instant::now();
+        let mut debounce = SoftwareGpioDebouncer::new(
+            Duration::from_millis(20),
+            origin,
+            arc_domain::ZephyrTimingMode::Arrival,
+            0,
+            500,
+        );
+        debounce.observe(debounce_event(0, true, 0, 0), 0).unwrap();
+        assert!(debounce.due(origin + Duration::from_millis(20), 1).is_empty());
+        assert!(debounce.observe(debounce_event(0, false, 21, 0), 1).unwrap().is_empty());
+        debounce.observe(debounce_event(0, true, 22, 1), 1).unwrap();
+        let mut discontinuity = debounce_event(0, false, 23, 1);
+        discontinuity.event_type = "zephyr_gpio_discontinuity".to_owned();
+        assert_eq!(debounce.observe(discontinuity, 1).unwrap().len(), 1);
+        assert!(debounce.due(origin + Duration::from_millis(100), 1).is_empty());
+        let mut immediate = SoftwareGpioDebouncer::new(
+            Duration::ZERO,
+            origin,
+            arc_domain::ZephyrTimingMode::Arrival,
+            0,
+            500,
+        );
+        assert_eq!(immediate.observe(debounce_event(0, true, 0, 0), 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn software_gpio_discards_fenced_events_and_bounds_action_history() {
+        let mut outputs = SoftwareGpioSnapshot {
+            mapping: [Some(3), None, None, None, None],
+            states: [None; 5], recent_actions: Vec::new(), history_dropped: 0,
+        };
+        let mut event = SignalEvent {
+            event_id: Uuid::new_v4(), source_id: Uuid::new_v4(),
+            event_type: "zephyr_gpio_transition".to_owned(), logical_state: Some(true),
+            media_timestamp: Some(0), received_at: Utc::now(),
+            attributes: serde_json::json!({"pin": 0, "executionEpoch": 1}),
+        };
+        apply_software_gpio_event(&mut outputs, &event, 2).unwrap();
+        assert_eq!(outputs.states, [None; 5]);
+        assert!(outputs.recent_actions.is_empty());
+        for _ in 0..33 {
+            apply_software_gpio_event(&mut outputs, &event, 1).unwrap();
+        }
+        assert_eq!(outputs.states[3], Some(true));
+        assert_eq!(outputs.recent_actions.len(), 32);
+        assert_eq!(outputs.history_dropped, 1);
+        event.event_type = "zephyr_gpio_discontinuity".to_owned();
+        event.logical_state = None;
+        apply_software_gpio_event(&mut outputs, &event, 2).unwrap();
+        assert_eq!(outputs.states, [None; 5]);
+        assert_eq!(outputs.recent_actions.len(), 32);
+    }
+
+    #[test]
+    fn zephyr_appsrc_drops_new_frames_when_downstream_stalls_and_recovers() {
+        gst::init().unwrap();
+        let pipeline = parse_pipeline(
+            "appsrc name=zephyr_appsrc is-live=true format=time ! \
+             identity sleep-time=500000 ! appsink name=output sync=false async=false",
+        )
+        .unwrap();
+        let appsrc = pipeline
+            .by_name("zephyr_appsrc")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        appsrc.set_max_bytes(ZEPHYR_APPSRC_MAX_BYTES);
+        appsrc.set_property("block", false);
+        let sink = pipeline.by_name("output").unwrap().downcast::<AppSink>().unwrap();
+        transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+
+        let source_id = Uuid::new_v4();
+        let mut delivery = ZephyrAudioDelivery::default();
+        let frame = vec![0; 8192];
+        let mut accepted = 0;
+        for _ in 0..100 {
+            if delivery.push(&appsrc, source_id, ZephyrAudioFrame {
+                data: frame.clone(),
+                discontinuity: false,
+                rtp_timestamp: None,
+            }).unwrap() {
+                accepted += 1;
+            }
+            assert!(appsrc.current_level_bytes() <= ZEPHYR_APPSRC_MAX_BYTES);
+        }
+        assert!(accepted > 0);
+        assert!(delivery.dropped_frames > 0);
+        assert!(delivery.congested);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while appsrc.current_level_bytes() > ZEPHYR_APPSRC_MAX_BYTES - frame.len() as u64 {
+            assert!(Instant::now() < deadline, "appsrc queue did not drain");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(delivery.push(&appsrc, source_id, ZephyrAudioFrame {
+            data: vec![1; frame.len()],
+            discontinuity: false,
+            rtp_timestamp: None,
+        }).unwrap());
+        assert!(!delivery.congested);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "recovered audio did not reach the sink");
+            let sample = sink
+                .try_pull_sample(gst::ClockTime::from_nseconds(remaining.as_nanos() as u64))
+                .expect("recovered audio did not reach the sink");
+            let buffer = sample.buffer().unwrap();
+            if buffer.map_readable().unwrap().as_slice()[0] == 1 {
+                assert!(buffer.flags().contains(gst::BufferFlags::DISCONT));
+                break;
+            }
+        }
+        assert!(delivery.push(&appsrc, source_id, ZephyrAudioFrame {
+            data: vec![2; frame.len()],
+            discontinuity: true,
+            rtp_timestamp: None,
+        }).unwrap());
+        let sample = sink
+            .try_pull_sample(gst::ClockTime::from_seconds(3))
+            .expect("receiver-marked audio did not reach the sink");
+        let buffer = sample.buffer().unwrap();
+        assert_eq!(buffer.map_readable().unwrap().as_slice()[0], 2);
+        assert!(buffer.flags().contains(gst::BufferFlags::DISCONT));
+        let dropped = delivery.dropped_frames;
+        assert!(!delivery
+            .push(&appsrc, source_id, ZephyrAudioFrame {
+                data: vec![0; ZEPHYR_APPSRC_MAX_BYTES as usize + 1],
+                discontinuity: true,
+                rtp_timestamp: None,
+            })
+            .unwrap());
+        assert_eq!(delivery.dropped_frames, dropped + 1);
+        assert!(delivery.push(&appsrc, source_id, ZephyrAudioFrame {
+            data: vec![3; frame.len()],
+            discontinuity: false,
+            rtp_timestamp: None,
+        }).unwrap());
+        let sample = sink
+            .try_pull_sample(gst::ClockTime::from_seconds(3))
+            .expect("audio did not recover after dropping a discontinuity");
+        let buffer = sample.buffer().unwrap();
+        assert_eq!(buffer.map_readable().unwrap().as_slice()[0], 3);
+        assert!(buffer.flags().contains(gst::BufferFlags::DISCONT));
+        transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zephyr_gpio_and_shutdown_continue_under_appsrc_pressure() {
+        gst::init().unwrap();
+        let pipeline = parse_pipeline(
+            "appsrc name=zephyr_appsrc is-live=true format=time ! \
+             identity sleep-time=500000 ! fakesink sync=false async=false",
+        )
+        .unwrap();
+        let appsrc = pipeline
+            .by_name("zephyr_appsrc")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        appsrc.set_max_bytes(ZEPHYR_APPSRC_MAX_BYTES);
+        appsrc.set_property("block", false);
+        transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let sender = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let source_id = Uuid::new_v4();
+        let profile = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(),
+            bind_address: address.ip(),
+            port: address.port(),
+            allowed_source_address: sender.local_addr().unwrap().ip(),
+            allowed_source_port: sender.local_addr().unwrap().port(),
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 1,
+            gpio_ssrc: 2,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let (receiver, mut audio, mut gpio) =
+            ZephyrReceiver::channels_with_discontinuities(source_id, profile);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let receiver_task = tokio::spawn(receiver.run_with_socket(socket, shutdown));
+        let (counts, mut count_rx) = tokio::sync::mpsc::unbounded_channel();
+        let appsrc_task = appsrc.clone();
+        let delivery_task = tokio::spawn(async move {
+            let mut delivery = ZephyrAudioDelivery::default();
+            while let Some(frame) = audio.recv().await {
+                delivery.push(&appsrc_task, source_id, frame).unwrap();
+                counts.send(delivery.dropped_frames).unwrap();
+            }
+        });
+
+        let mut frame = vec![0; 8191];
+        frame[..7].copy_from_slice(&[0xff, 0xf1, 0x4c, 0x83, 0xff, 0xff, 0xfc]);
+        assert_eq!(arc_domain::scan_adts(&frame).len(), 1);
+        let mut dropped = 0;
+        for sequence in 0..12u16 {
+            let packet = build_zephyr_rtp_packet(99, 1, sequence, u32::from(sequence) * 1024, &frame);
+            sender.send_to(&packet, address).await.unwrap();
+            dropped = tokio::time::timeout(Duration::from_secs(2), count_rx.recv())
+                .await.unwrap().unwrap();
+            assert!(appsrc.current_level_bytes() <= ZEPHYR_APPSRC_MAX_BYTES);
+        }
+        assert!(dropped > 0);
+        for (sequence, mask) in [(0, 0x1f), (1, 0x1e)] {
+            let payload = build_zephyr_gpio_payload(1, sequence, mask);
+            sender.send_to(&build_zephyr_rtp_packet(25, 2, sequence, 0, &payload), address).await.unwrap();
+        }
+        let event = tokio::time::timeout(Duration::from_secs(2), gpio.recv()).await.unwrap().unwrap();
+        assert_eq!(event.event_type, "zephyr_gpio_transition");
+        assert_eq!(event.logical_state, Some(true));
+
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), receiver_task).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), delivery_task).await.unwrap().unwrap();
+        transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+    }
+
     #[tokio::test]
     async fn zephyr_shared_source_attaches_receives_and_stops() {
         gst::init().expect("GStreamer initializes");
@@ -1880,8 +2782,17 @@ mod tests {
             gpio_payload_type: 25,
             audio_ssrc: 0x00518c3b,
             gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
             adts: arc_domain::AdtsProfile::default(),
-            gpio: arc_domain::ZephyrGpioProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile {
+                heartbeat_warning_ms: 200,
+                heartbeat_stale_ms: 400,
+                transition_debounce_ms: 60,
+                timing_mode: arc_domain::ZephyrTimingMode::Arrival,
+                software_output_pins: Some([Some(3), None, None, None, None]),
+                ..arc_domain::ZephyrGpioProfile::default()
+            },
         };
         let identity = PipelineSourceIdentity {
             source_id: Uuid::new_v4(),
@@ -1910,7 +2821,55 @@ mod tests {
         sender
             .send_to(&packet, (Ipv4Addr::LOCALHOST, receive_port))
             .expect("synthetic Zephyr audio sends");
+        for (sequence, mask) in [(1, 0x1f)] {
+            let payload = build_zephyr_gpio_payload(1, sequence, mask);
+            let packet = build_zephyr_rtp_packet(25, 0x00547420, sequence, 0, &payload);
+            sender.send_to(&packet, (Ipv4Addr::LOCALHOST, receive_port)).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let baseline = media.gpio_monitor(identity).unwrap().unwrap().software_outputs.unwrap();
+        assert_eq!(baseline.states, [None; 5]);
+        assert!(baseline.recent_actions.is_empty());
+        for (sequence, mask) in [(2, 0x1e), (3, 0x1f)] {
+            let payload = build_zephyr_gpio_payload(1, sequence, mask);
+            sender.send_to(&build_zephyr_rtp_packet(25, 0x00547420, sequence, 0, &payload), (Ipv4Addr::LOCALHOST, receive_port)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(media.gpio_monitor(identity).unwrap().unwrap().software_outputs.unwrap().recent_actions.is_empty());
+        let payload = build_zephyr_gpio_payload(1, 4, 0x1e);
+        let packet = build_zephyr_rtp_packet(25, 0x00547420, 4, 0, &payload);
+        sender.send_to(&packet, (Ipv4Addr::LOCALHOST, receive_port)).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let snapshot = media.gpio_monitor(identity).unwrap().unwrap();
+        assert_eq!(snapshot.source_revision, identity.source_revision);
+        assert_eq!(snapshot.logical_mask, Some(1));
+        assert_eq!(snapshot.recent_events.len(), 3);
+        assert_eq!(snapshot.recent_events[0].logical_state, Some(true));
+        let outputs = snapshot.software_outputs.unwrap();
+        assert_eq!(outputs.states[3], Some(true));
+        assert_eq!(outputs.recent_actions.len(), 1);
+        assert_eq!(outputs.recent_actions[0].input_pin, 0);
+        assert_eq!(outputs.recent_actions[0].output_pin, 3);
+        let payload = build_zephyr_gpio_payload(1, 5, 0x1f);
+        let packet = build_zephyr_rtp_packet(25, 0x00547420, 5, 0, &payload);
+        sender.send_to(&packet, (Ipv4Addr::LOCALHOST, receive_port)).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let outputs = media.gpio_monitor(identity).unwrap().unwrap().software_outputs.unwrap();
+        assert_eq!(outputs.states[3], Some(false));
+        assert_eq!(outputs.recent_actions.len(), 2);
+        assert!(outputs.recent_actions[1].observed_pulse_duration_ms.unwrap() >= 250);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let stale = media.gpio_monitor(identity).unwrap().unwrap();
+        assert_eq!(stale.state, GpioMonitorState::Stale);
+        assert_eq!(stale.software_outputs.unwrap().states, [None; 5]);
+        let payload = build_zephyr_gpio_payload(1, 6, 0x1e);
+        sender.send_to(&build_zephyr_rtp_packet(25, 0x00547420, 6, 0, &payload), (Ipv4Addr::LOCALHOST, receive_port)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rebaseline = media.gpio_monitor(identity).unwrap().unwrap();
+        assert_eq!(rebaseline.state, GpioMonitorState::Healthy);
+        let outputs = rebaseline.software_outputs.unwrap();
+        assert_eq!(outputs.states, [None; 5]);
+        assert_eq!(outputs.recent_actions.len(), 2);
 
         let mut state = media.lock_pipelines().unwrap();
         let managed = state.pipelines.get(&pipeline_id).unwrap();
@@ -1921,9 +2880,568 @@ mod tests {
         let mut managed = state.pipelines.remove(&pipeline_id).unwrap();
         detach_shared_branch(&mut state, pipeline_id, &mut managed).unwrap();
         if let Some(identity) = managed.source_identity {
-            prune_source_group(&mut state, identity);
+            prune_source_group(&mut state, identity).unwrap();
         }
         drop(state);
+        assert!(media.gpio_monitor(identity).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn zephyr_bind_failure_fanout_stop_and_restart_release_socket() {
+        gst::init().unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let receive_port = reservation.local_addr().unwrap().port();
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: receive_port,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            allowed_source_port: 12345,
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let identity = PipelineSourceIdentity {
+            source_id: Uuid::new_v4(),
+            source_revision: 1,
+        };
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let mut state = media.lock_pipelines().unwrap();
+        let first = Uuid::new_v4();
+        prepare_shared_pipeline(
+            &mut state,
+            first,
+            1,
+            "first test branch".to_owned(),
+            identity,
+            shared_source_description(&source).unwrap(),
+            "queue ! appsink sync=false async=false".to_owned(),
+        )
+        .unwrap();
+        attach_zephyr_profile(&mut state, identity, &source).unwrap();
+        assert_eq!(
+            start_shared_pipeline(&mut state, first).unwrap_err().code,
+            "zephyr_bind_failed"
+        );
+        assert!(state.source_groups[&identity].zephyr_task.is_none());
+        assert!(state.source_groups[&identity].active_branches.is_empty());
+
+        drop(reservation);
+        start_shared_pipeline(&mut state, first).unwrap();
+        assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, receive_port)).is_err());
+        let second = Uuid::new_v4();
+        prepare_shared_pipeline(
+            &mut state,
+            second,
+            1,
+            "second test branch".to_owned(),
+            identity,
+            shared_source_description(&source).unwrap(),
+            "queue ! appsink sync=false async=false".to_owned(),
+        )
+        .unwrap();
+        start_shared_pipeline(&mut state, second).unwrap();
+        let mut managed = state.pipelines.remove(&first).unwrap();
+        detach_shared_branch(&mut state, first, &mut managed).unwrap();
+        assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, receive_port)).is_err());
+        let mut managed = state.pipelines.remove(&second).unwrap();
+        detach_shared_branch(&mut state, second, &mut managed).unwrap();
+        let rebound = UdpSocket::bind((Ipv4Addr::LOCALHOST, receive_port)).unwrap();
+        drop(rebound);
+
+        let restart = Uuid::new_v4();
+        prepare_shared_pipeline(
+            &mut state,
+            restart,
+            1,
+            "restarted test branch".to_owned(),
+            identity,
+            shared_source_description(&source).unwrap(),
+            "queue ! appsink sync=false async=false".to_owned(),
+        )
+        .unwrap();
+        attach_zephyr_profile(&mut state, identity, &source).unwrap();
+        start_shared_pipeline(&mut state, restart).unwrap();
+        let mut managed = state.pipelines.remove(&restart).unwrap();
+        detach_shared_branch(&mut state, restart, &mut managed).unwrap();
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, receive_port)).unwrap();
+        prune_source_group(&mut state, identity).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zephyr_prepare_requires_identity_and_rejects_conflicting_profile() {
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 9150,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            allowed_source_port: 12345,
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 5004,
+            payload_type: 96,
+        };
+        let mut specification = PipelineSpecification {
+            pipeline_id: Uuid::new_v4(),
+            assignment_generation: 1,
+            source_identity: None,
+            requirements: estimate_pipeline_requirements(&source, &destination)
+                .unwrap()
+                .requirements,
+            configuration: serde_json::json!({"source": source, "destination": destination}),
+        };
+        assert_eq!(
+            media.prepare(&specification).await.unwrap_err().code,
+            "zephyr_source_identity_required"
+        );
+        specification.source_identity = Some(PipelineSourceIdentity {
+            source_id: Uuid::new_v4(),
+            source_revision: 1,
+        });
+        media.prepare(&specification).await.unwrap();
+
+        let mut conflict = specification.clone();
+        conflict.pipeline_id = Uuid::new_v4();
+        conflict.configuration["source"]["allowedSourcePort"] = 12346.into();
+        assert_eq!(
+            media.prepare(&conflict).await.unwrap_err().code,
+            "source_group_configuration_conflict"
+        );
+        let state = media.lock_pipelines().unwrap();
+        assert!(state.pipelines.contains_key(&specification.pipeline_id));
+        assert!(!state.pipelines.contains_key(&conflict.pipeline_id));
+    }
+
+    #[tokio::test]
+    async fn zephyr_unconfirmed_stop_retains_ownership_until_retry() {
+        gst::init().unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            allowed_source_port: 12345,
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let identity = PipelineSourceIdentity {
+            source_id: Uuid::new_v4(),
+            source_revision: 1,
+        };
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let mut state = media.lock_pipelines().unwrap();
+        prepare_shared_pipeline(
+            &mut state,
+            Uuid::new_v4(),
+            1,
+            "timeout test branch".to_owned(),
+            identity,
+            shared_source_description(&source).unwrap(),
+            "queue ! appsink sync=false async=false".to_owned(),
+        )
+        .unwrap();
+        attach_zephyr_profile(&mut state, identity, &source).unwrap();
+        let (shutdown, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let (completion_tx, completion) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let receiver_thread = std::thread::spawn(move || {
+            release_rx.recv().unwrap();
+            drop(socket);
+            completion_tx.send(Ok(())).unwrap();
+        });
+        let group = state.source_groups.get_mut(&identity).unwrap();
+        group.zephyr_task = Some(ZephyrTask {
+            shutdown,
+            completion,
+            receiver_thread: Some(receiver_thread),
+            gpio_monitor: None,
+        });
+        assert_eq!(
+            stop_zephyr_receiver_for_group(group).unwrap_err().code,
+            "zephyr_stop_unconfirmed"
+        );
+        assert!(group.zephyr_task.is_some());
+        assert_eq!(
+            start_zephyr_receiver_for_group(group).unwrap_err().code,
+            "zephyr_stop_unconfirmed"
+        );
+        assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+        release_tx.send(()).unwrap();
+        stop_zephyr_receiver_for_group(group).unwrap();
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zephyr_unexpected_receiver_exit_fails_the_active_route() {
+        gst::init().unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            allowed_source_port: 12345,
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let identity = PipelineSourceIdentity {
+            source_id: Uuid::new_v4(),
+            source_revision: 1,
+        };
+        let pipeline_id = Uuid::new_v4();
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let mut state = media.lock_pipelines().unwrap();
+        prepare_shared_pipeline(
+            &mut state,
+            pipeline_id,
+            1,
+            "receiver failure test".to_owned(),
+            identity,
+            shared_source_description(&source).unwrap(),
+            "queue ! appsink sync=false async=false".to_owned(),
+        )
+        .unwrap();
+        attach_zephyr_profile(&mut state, identity, &source).unwrap();
+        start_shared_pipeline(&mut state, pipeline_id).unwrap();
+        let group = state.source_groups.get_mut(&identity).unwrap();
+        stop_zephyr_receiver_for_group(group).unwrap();
+
+        let (shutdown, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let (completion_tx, completion) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || {
+            completion_tx
+                .send(Err(pipeline_error(
+                    "test_receiver_failure",
+                    "injected failure",
+                )))
+                .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "test receiver thread did not finish"
+            );
+            std::thread::yield_now();
+        }
+        group.zephyr_task = Some(ZephyrTask {
+            shutdown,
+            completion,
+            receiver_thread: Some(thread),
+            gpio_monitor: None,
+        });
+        observe_shared_group(&mut state, identity).unwrap();
+        let managed = &state.pipelines[&pipeline_id];
+        assert!(matches!(
+            managed.observed_state,
+            PipelineObservedState::Failed
+        ));
+        assert!(managed
+            .health_reasons
+            .iter()
+            .any(|reason| reason.contains("Zephyr receiver")));
+        assert!(state.source_groups[&identity].zephyr_task.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zephyr_udp_aac_decodes_to_nonzero_rtp_l16() {
+        gst::init().unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let receive_port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let output = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        output.set_nonblocking(true).unwrap();
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: receive_port,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            allowed_source_port: sender.local_addr().unwrap().port(),
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: output.local_addr().unwrap().port(),
+            payload_type: 96,
+        };
+        let identity = PipelineSourceIdentity {
+            source_id: Uuid::new_v4(),
+            source_revision: 1,
+        };
+        let pipeline_id = Uuid::new_v4();
+        let media = GstreamerMediaPipeline::new().unwrap();
+        {
+            let mut state = media.lock_pipelines().unwrap();
+            prepare_shared_pipeline(
+                &mut state,
+                pipeline_id,
+                1,
+                "Zephyr AAC to RTP test".to_owned(),
+                identity,
+                shared_source_description(&source).unwrap(),
+                shared_branch_description(&source, &destination).unwrap(),
+            )
+            .unwrap();
+            attach_zephyr_profile(&mut state, identity, &source).unwrap();
+            start_shared_pipeline(&mut state, pipeline_id).unwrap();
+        }
+
+        let encoder = parse_pipeline(
+            "audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+             voaacenc ! aacparse ! audio/mpeg,mpegversion=4,stream-format=adts ! \
+             appsink name=encoded sync=false",
+        )
+        .unwrap();
+        let encoded = encoder
+            .by_name("encoded")
+            .unwrap()
+            .downcast::<AppSink>()
+            .unwrap();
+        transition_pipeline(&encoder, gst::State::Playing, "test_start_failed").unwrap();
+
+        let mut received_nonzero_pcm = false;
+        let mut datagram = [0u8; 2048];
+        for sequence in 0..200u16 {
+            let sample = encoded
+                .try_pull_sample(gst::ClockTime::from_seconds(2))
+                .expect("AAC encoder produces ADTS");
+            let buffer = sample.buffer().unwrap();
+            let bytes = buffer.map_readable().unwrap();
+            let midpoint = bytes.len() / 2;
+            for (offset, fragment) in [&bytes.as_slice()[..midpoint], &bytes.as_slice()[midpoint..]]
+                .into_iter()
+                .enumerate()
+            {
+                let packet = build_zephyr_rtp_packet(
+                    99,
+                    0x00518c3b,
+                    sequence * 2 + offset as u16,
+                    u32::from(sequence) * 1024,
+                    fragment,
+                );
+                sender
+                    .send_to(&packet, (Ipv4Addr::LOCALHOST, receive_port))
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            while let Ok(size) = output.recv(&mut datagram) {
+                let header = arc_domain::parse_rtp(&datagram[..size]).unwrap();
+                if header.payload_type == 96
+                    && datagram[header.payload_offset..header.payload_end]
+                        .iter()
+                        .any(|byte| *byte != 0)
+                {
+                    received_nonzero_pcm = true;
+                    break;
+                }
+            }
+            if received_nonzero_pcm {
+                break;
+            }
+        }
+        transition_pipeline(&encoder, gst::State::Null, "test_stop_failed").unwrap();
+        {
+            let mut state = media.lock_pipelines().unwrap();
+            let mut managed = state.pipelines.remove(&pipeline_id).unwrap();
+            detach_shared_branch(&mut state, pipeline_id, &mut managed).unwrap();
+            prune_source_group(&mut state, identity).unwrap();
+        }
+        assert!(
+            received_nonzero_pcm,
+            "Zephyr RTP output contained no nonzero PCM"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn five_zephyr_udp_channels_decode_to_nonzero_rtp_l16() {
+        gst::init().unwrap();
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let mut channels = Vec::new();
+        for index in 0..5u32 {
+            let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let receive_port = reservation.local_addr().unwrap().port();
+            drop(reservation);
+            let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let output = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            output.set_nonblocking(true).unwrap();
+            let source = SourceMediaProfile::ZephyrConnectRtp {
+                interface_id: "test".to_owned(),
+                bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: receive_port,
+                allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                allowed_source_port: sender.local_addr().unwrap().port(),
+                audio_payload_type: 99,
+                gpio_payload_type: 25,
+                audio_ssrc: 1000 + index,
+                gpio_ssrc: 2000 + index,
+                auto_relearn_identity: false,
+                audio_buffer_ms: 500,
+                adts: arc_domain::AdtsProfile::default(),
+                gpio: arc_domain::ZephyrGpioProfile::default(),
+            };
+            let destination = DestinationMediaProfile::RtpL16 {
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: output.local_addr().unwrap().port(),
+                payload_type: 96,
+            };
+            let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
+            let pipeline_id = Uuid::new_v4();
+            {
+                let mut state = media.lock_pipelines().unwrap();
+                prepare_shared_pipeline(&mut state, pipeline_id, 1, "Zephyr five-channel test".to_owned(),
+                    identity, shared_source_description(&source).unwrap(),
+                    shared_branch_description(&source, &destination).unwrap()).unwrap();
+                attach_zephyr_profile(&mut state, identity, &source).unwrap();
+                start_shared_pipeline(&mut state, pipeline_id).unwrap();
+            }
+            channels.push((sender, output, receive_port, identity, pipeline_id, false));
+        }
+        let encoder = parse_pipeline(
+            "audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+             voaacenc ! aacparse ! audio/mpeg,mpegversion=4,stream-format=adts ! \
+             appsink name=encoded sync=false",
+        ).unwrap();
+        let encoded = encoder.by_name("encoded").unwrap().downcast::<AppSink>().unwrap();
+        transition_pipeline(&encoder, gst::State::Playing, "test_start_failed").unwrap();
+        let mut datagram = [0u8; 2048];
+        for sequence in 0..200u16 {
+            let sample = encoded.try_pull_sample(gst::ClockTime::from_seconds(2)).expect("AAC encoder produces ADTS");
+            let bytes = sample.buffer().unwrap().map_readable().unwrap();
+            for (index, (sender, _, port, _, _, _)) in channels.iter().enumerate() {
+                let packet = build_zephyr_rtp_packet(99, 1000 + index as u32, sequence,
+                    u32::from(sequence) * 1024, bytes.as_slice());
+                sender.send_to(&packet, (Ipv4Addr::LOCALHOST, *port)).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            for (_, output, _, _, _, nonzero) in &mut channels {
+                while let Ok(size) = output.recv(&mut datagram) {
+                    let header = arc_domain::parse_rtp(&datagram[..size]).unwrap();
+                    if header.payload_type == 96
+                        && datagram[header.payload_offset..header.payload_end].iter().any(|byte| *byte != 0)
+                    {
+                        *nonzero = true;
+                    }
+                }
+            }
+            if channels.iter().all(|channel| channel.5) { break; }
+        }
+        transition_pipeline(&encoder, gst::State::Null, "test_stop_failed").unwrap();
+        for (_, _, _, identity, pipeline_id, _) in &channels {
+            let mut state = media.lock_pipelines().unwrap();
+            let mut managed = state.pipelines.remove(pipeline_id).unwrap();
+            detach_shared_branch(&mut state, *pipeline_id, &mut managed).unwrap();
+            prune_source_group(&mut state, *identity).unwrap();
+        }
+        assert!(channels.iter().all(|channel| channel.5), "not all five channels produced nonzero RTP audio");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zephyr_tcp_aac_decodes_to_nonzero_rtp_l16() {
+        use tokio::{io::AsyncWriteExt, net::TcpStream};
+        gst::init().unwrap();
+        let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let receive_port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let output = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        output.set_nonblocking(true).unwrap();
+        let source = SourceMediaProfile::ZephyrConnectTcp {
+            interface_id: "test".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: receive_port,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            adts: arc_domain::AdtsProfile::default(),
+        };
+        assert!(!shared_source_description(&source).unwrap().contains("zephyr_audio_delay"));
+        let destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: output.local_addr().unwrap().port(),
+            payload_type: 96,
+        };
+        let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
+        let pipeline_id = Uuid::new_v4();
+        let media = GstreamerMediaPipeline::new().unwrap();
+        {
+            let mut state = media.lock_pipelines().unwrap();
+            prepare_shared_pipeline(&mut state, pipeline_id, 1, "Zephyr TCP AAC test".to_owned(),
+                identity, shared_source_description(&source).unwrap(),
+                shared_branch_description(&source, &destination).unwrap()).unwrap();
+            attach_zephyr_profile(&mut state, identity, &source).unwrap();
+            start_shared_pipeline(&mut state, pipeline_id).unwrap();
+        }
+        let mut sender = TcpStream::connect((Ipv4Addr::LOCALHOST, receive_port)).await.unwrap();
+        let encoder = parse_pipeline(
+            "audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+             voaacenc ! aacparse ! audio/mpeg,mpegversion=4,stream-format=adts ! \
+             appsink name=encoded sync=false",
+        ).unwrap();
+        let encoded = encoder.by_name("encoded").unwrap().downcast::<AppSink>().unwrap();
+        transition_pipeline(&encoder, gst::State::Playing, "test_start_failed").unwrap();
+        let mut received_nonzero_pcm = false;
+        let mut datagram = [0u8; 2048];
+        for _ in 0..200 {
+            let sample = encoded.try_pull_sample(gst::ClockTime::from_seconds(2)).expect("AAC encoder produces ADTS");
+            let buffer = sample.buffer().unwrap();
+            let bytes = buffer.map_readable().unwrap();
+            let midpoint = bytes.len() / 2;
+            sender.write_all(&bytes.as_slice()[..midpoint]).await.unwrap();
+            sender.write_all(&bytes.as_slice()[midpoint..]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            while let Ok(size) = output.recv(&mut datagram) {
+                let header = arc_domain::parse_rtp(&datagram[..size]).unwrap();
+                if header.payload_type == 96 && datagram[header.payload_offset..header.payload_end].iter().any(|byte| *byte != 0) {
+                    received_nonzero_pcm = true;
+                    break;
+                }
+            }
+            if received_nonzero_pcm { break; }
+        }
+        transition_pipeline(&encoder, gst::State::Null, "test_stop_failed").unwrap();
+        {
+            let mut state = media.lock_pipelines().unwrap();
+            let mut managed = state.pipelines.remove(&pipeline_id).unwrap();
+            detach_shared_branch(&mut state, pipeline_id, &mut managed).unwrap();
+            prune_source_group(&mut state, identity).unwrap();
+        }
+        assert!(received_nonzero_pcm, "Zephyr TCP output contained no nonzero PCM");
     }
 
     #[test]
@@ -2026,6 +3544,8 @@ mod tests {
             gpio_payload_type: 25,
             audio_ssrc: 0x00518c3b,
             gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
             adts: arc_domain::AdtsProfile::default(),
             gpio: arc_domain::ZephyrGpioProfile::default(),
         };
@@ -2046,6 +3566,67 @@ mod tests {
         assert!(shared.contains("tee name=source_tee"));
         let branch = shared_branch_description(&source, &destination).unwrap();
         assert!(branch.contains("rtpL16pay pt=96"));
+    }
+
+    #[test]
+    fn zephyr_udp_audio_buffer_delays_decoded_output() {
+        gst::init().unwrap();
+        let encoder = parse_pipeline(
+            "audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+             voaacenc ! aacparse ! audio/mpeg,mpegversion=4,stream-format=adts ! \
+             appsink name=encoded sync=false async=false",
+        ).unwrap();
+        let encoded = encoder.by_name("encoded").unwrap().downcast::<AppSink>().unwrap();
+        transition_pipeline(&encoder, gst::State::Playing, "test_start_failed").unwrap();
+        let frames: Vec<Vec<u8>> = (0..12).map(|_| {
+            let sample = encoded.try_pull_sample(gst::ClockTime::from_seconds(2)).unwrap();
+            let bytes = sample.buffer().unwrap().map_readable().unwrap().as_slice().to_vec();
+            bytes
+        }).collect();
+        transition_pipeline(&encoder, gst::State::Null, "test_stop_failed").unwrap();
+
+        for delay_ms in [0, 500, 5_000] {
+            let source = SourceMediaProfile::ZephyrConnectRtp {
+                interface_id: "test".to_owned(),
+                bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 9150,
+                allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                allowed_source_port: 9151,
+                audio_payload_type: 99,
+                gpio_payload_type: 25,
+                audio_ssrc: 1,
+                gpio_ssrc: 2,
+                auto_relearn_identity: false,
+                audio_buffer_ms: delay_ms,
+                adts: arc_domain::AdtsProfile::default(),
+                gpio: arc_domain::ZephyrGpioProfile::default(),
+            };
+            let pipeline = parse_pipeline(&format!(
+                "{} ! appsink name=output sync=false async=false",
+                zephyr_audio_source_description(&source).unwrap()
+            )).unwrap();
+            let appsrc = pipeline.by_name("zephyr_appsrc").unwrap().downcast::<AppSrc>().unwrap();
+            let output = pipeline.by_name("output").unwrap().downcast::<AppSink>().unwrap();
+            transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+            let started = Instant::now();
+            for frame in &frames {
+                appsrc.push_buffer(gst::Buffer::from_mut_slice(frame.clone())).unwrap();
+            }
+            let sample = output.try_pull_sample(gst::ClockTime::from_seconds(7))
+                .expect("decoded output arrives");
+            let elapsed = started.elapsed();
+            assert!(sample.buffer().unwrap().size() > 0);
+            if delay_ms == 0 {
+                assert!(elapsed < Duration::from_millis(350), "zero delay took {elapsed:?}");
+            } else if delay_ms == 500 {
+                assert!(elapsed >= Duration::from_millis(425), "500 ms delay took {elapsed:?}");
+                assert!(elapsed < Duration::from_millis(1_500), "500 ms delay took {elapsed:?}");
+            } else {
+                assert!(elapsed >= Duration::from_millis(4_925), "5000 ms delay took {elapsed:?}");
+                assert!(elapsed < Duration::from_millis(6_500), "5000 ms delay took {elapsed:?}");
+            }
+            transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+        }
     }
 
     #[test]
@@ -2079,9 +3660,76 @@ mod tests {
                 .all(|element| gst::ElementFactory::find(element).is_some())
         );
         assert_eq!(
+            capabilities.source_adapters.contains("zephyr_connect_rtp"),
+            [
+                "appsrc",
+                "aacparse",
+                "avdec_aac",
+                "audioconvert",
+                "audioresample",
+                "queue",
+                "identity"
+            ]
+            .into_iter()
+            .all(|element| gst::ElementFactory::find(element).is_some())
+        );
+        assert_eq!(
+            capabilities.codecs.contains("aac-lc"),
+            capabilities.source_adapters.contains("zephyr_connect_tcp")
+        );
+        assert_eq!(
+            capabilities.signal_parsers.contains("zephyr_gpio"),
+            capabilities.source_adapters.contains("zephyr_connect_rtp")
+        );
+        assert_eq!(
             capabilities.destination_adapters.contains("srt_mpeg_ts"),
             gst::ElementFactory::find("srtsink").is_some()
         );
+    }
+
+    #[test]
+    fn zephyr_worker_capabilities_satisfy_route_placement() {
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let source = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(),
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 9150,
+            allowed_source_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            allowed_source_port: 12345,
+            audio_payload_type: 99,
+            gpio_payload_type: 25,
+            audio_ssrc: 0x00518c3b,
+            gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
+            adts: arc_domain::AdtsProfile::default(),
+            gpio: arc_domain::ZephyrGpioProfile::default(),
+        };
+        let destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 5004,
+            payload_type: 96,
+        };
+        let requirements = estimate_pipeline_requirements(&source, &destination)
+            .unwrap()
+            .requirements;
+        let worker = arc_domain::Worker {
+            id: Uuid::new_v4(),
+            stable_name: "test".to_owned(),
+            version: "test".to_owned(),
+            state: arc_domain::WorkerState::Accepting,
+            capabilities: media.worker_capabilities(false),
+            capacity: arc_domain::WorkerCapacity {
+                total_capacity_units: 2,
+                assigned_capacity_units: 0,
+                cpu_utilization_ratio: None,
+                memory_utilization_ratio: None,
+                ingress_bits_per_second: None,
+                egress_bits_per_second: None,
+            },
+            last_heartbeat: Utc::now(),
+        };
+        assert_eq!(worker.placement_rejection(&requirements), None);
     }
 
     fn srt_receiver(port: u16) -> (gst::Pipeline, AppSink) {

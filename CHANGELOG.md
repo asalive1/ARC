@@ -3,14 +3,87 @@
 ## Unreleased
 
 ### Changed
-- Added Zephyr reconnect GPIO baseline recovery and a machine-readable
-  five-channel synthetic soak report. Domain suite now has 33 tests and
-  GStreamer suite has 30 tests; live sender, output and native plugin evidence
-  remain external.
+- Marked recovered Zephyr UDP audio frames discontinuous after packet gaps,
+  reassembly errors, timeouts and identity changes in the undeployed candidate.
+- Added an undeployed configurable 0-5000 ms Zephyr UDP decoded-audio delay,
+  defaulting to 500 ms. TCP is unchanged; GPIO is not yet audio-synchronized.
+- Preserved provisional RTP timestamps on reassembled Zephyr UDP AAC frames
+  through the internal receiver queue. This is not decoded-playout scheduling
+  and is not deployed.
+- Added opt-in Zephyr GPIO fixed-field and group-offset validation plus
+  rejected-packet diagnostics in the source-tree candidate; actual provider
+  values remain unverified and the candidate is not deployed.
+- Added configurable stable-state debounce for software GPIO mappings in the
+  source-tree candidate. It is not yet deployed or synchronized to audio.
+- Measured completed Zephyr GPIO input pulse durations in the source-tree
+  candidate using monotonic packet receive times; this is not yet deployed
+  and does not measure output timing or audio alignment.
+- Deployed opt-in software-only GPIO mappings and bounded in-memory action
+  diagnostics for Zephyr UDP inputs. Actions are unsynchronized and do not
+  control physical equipment; live validation remains open.
+- Added a five-channel synthetic AAC/GPIO/RTP soak harness and eight-second
+  smoke test. An isolated one-hour loopback run passed; live-sender,
+  control-plane and GPIO execution timing acceptance remain open.
+- Deployed GPIO diagnostics preserve sender/RTP provenance, bounded raw
+  payload bytes and a shared packet receive time; live validation remains open.
+- Deployed a read-only, bounded Zephyr UDP GPIO monitor with source revision
+  and worker session checks; live validation remains open.
+- Deployed configurable ten-second Zephyr ADTS bitrate
+  warning/recovery logging for UDP and TCP, preserving legacy profile defaults.
+- Deployed receiver-queue audio drop discontinuity propagation to the Zephyr
+  decoder, including recovery after TCP reconnect.
+- Enabled Zephyr media and simulator regression tests in CI using distribution
+  plugins for testing only.
+- Deployed a bounded Zephyr appsrc queue; overload drops complete new frames
+  with warnings and marks the first recovered frame discontinuous.
+- Deployed UDP GPIO heartbeat warning and stale deadlines, with ordered
+  unknown-state discontinuities and rebaselining. The read-only monitor
+  reports these states; physical GPIO execution remains unimplemented.
+- Added a scheduled, configurable five-channel UDP test sender for real ADTS
+  fixtures, with loopback tests for impairments and GPIO pulses. Sustained
+  decoded output and soak acceptance remain open.
+- The operator reported good audio from a live Zephyr TCP input on
+  2026-12-01; this does not constitute GPIO or soak acceptance.
+- Deployed isolation of GPIO queue overflow and consumer disconnection from Zephyr UDP
+  audio reception. Overflow atomically rejects a packet's transitions, reports
+  a discontinuity and disables GPIO delivery until restart; worker GPIO health
+  and execution remain incomplete.
+- A short isolated test verifies five concurrent Zephyr UDP AAC inputs produce
+  nonzero RTP L16 outputs; this is not a five-channel soak.
+- Deployed experimental Zephyr TCP/AAC audio input alongside UDP/RTP.
+  Isolated tests cover TCP framing, reconnect and AAC-to-RTP output; live TCP
+  routing was initially unverified; TCP GPIO and other codecs remain unverified.
+- Deployed worker-side Zephyr discovery with operator confirmation, conservative
+  automatic identity relearning and route/preview-start coordination to the
+  test host. Live Zephyr acceptance and the remaining Phase 3 GPIO and
+  simulator work are open.
+- Deployed experimental Zephyr audio input to the test host for live sender
+  testing. The UI discovers sender port and per-channel SSRCs after the
+  operator supplies the network addresses; GPIO actions and live sender
+  acceptance remain incomplete.
+- A full Zephyr audio delivery queue now drops new ADTS frames instead of
+  blocking UDP and GPIO reception. Drops are counted and queue overload and
+  recovery are logged; a disconnected audio consumer still fails the receiver.
+  GPIO health reporting and runtime metrics remain open.
+- Added a configurable UDP simulator sender and a short five-channel receiver
+  test exercising independently configured identities, packet loss, duplicates,
+  reordering, malformed packets and GPIO transitions. The sender preserves
+  24-bit GPIO masks. Sustained five-channel audio and soak validation remain open.
+- Zephyr shared sources now confirm UDP bind/startup, report receiver failures,
+  and retain ownership when shutdown cannot be confirmed. Tests cover bind
+  conflicts, queue-pressure cancellation, fan-out, restart and timeout retry.
+  Stale audio and GPIO sequences can re-establish after sender interruption.
+  Worker capability reporting now includes the AAC codec and GPIO parser
+  required to place a Zephyr-to-RTP route.
+- Added bounded Zephyr ADTS frame reassembly across RTP packets, with sequence
+  gap, timeout and overflow recovery, and duplicate GPIO sequence rejection.
+  An isolated test sends fragmented, encoded AAC over UDP and verifies nonzero
+  PCM in the RTP L16 output; live sender and deployed-route evidence remain open.
+- The five-channel impairment summary counts planned actions only; it is not
+  a simulator run or a soak result.
 - Added worker-managed Zephyr shared-source lifecycle with appsrc ADTS/AAC
-  delivery, exact-sender UDP receive, fan-out branches and clean last-route
-  shutdown. Synthetic lifecycle, 32 domain tests and 29 GStreamer tests pass;
-  live sender and native plugin acceptance remain open.
+  delivery, exact-sender UDP receive and fan-out branches. Deployed lifecycle
+  and real-sender verification remain open.
 - Added Phase 3 deterministic Zephyr simulator impairment scheduling for loss,
   duplicate, reorder, malformed packets and GPIO heartbeat gaps, plus debounce,
   pulse-duration and RTP-timing calculations.

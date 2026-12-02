@@ -1,6 +1,7 @@
 pub mod media;
 pub mod worker;
 pub mod zephyr;
+pub mod zephyr_identity;
 
 pub use media::{
     estimate_pipeline_requirements, plan_media_path, validate_destination_profile,
@@ -18,3 +19,4 @@ pub use zephyr::{
     ZephyrParseError, ZephyrTimingMode, ZephyrUdpProfile, parse_gpio_payload, parse_rtp, scan_adts,
     zephyr_gpio_dispatch_ms,
 };
+pub use zephyr_identity::{ZephyrIdentityError, ZephyrIdentityObserver, ZephyrStreamIdentity};

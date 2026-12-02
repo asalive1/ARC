@@ -2,22 +2,103 @@
 
 **Status:** Phase 1 implementation and the current Phase 2 routing scope are complete. External hardware, public-DNS/TLS, native-plugin, and release-artifact gates remain open and are not represented as passed. The Phase 2 routing scope is immediate/Take, explicit replacement, shared-source fan-out, and saved route presets/salvos; locks, concurrency, granular permissions, and user-facing undo/rollback remain explicitly deferred. Closeout verification passes 81 UI tests, 23 GStreamer tests, 16 default PostgreSQL/API tests, the fenced preview PostgreSQL test, Rust unit suites, production API/UI builds, and the live test-host health route. Remaining external gates include native hardware, final SRT receiver, public certificate issuance, ARM64/Windows smoke tests, package/license closure, and operator-approved release/tagging.
 
-Phase 3 has begun. The framework-neutral RTP/ADTS/GPIO parser foundations,
-persisted Zephyr source profile/API/UI fields, bounded exact-sender UDP
-receiver, and deterministic five-channel packet builders are implemented.
-They pass domain, GStreamer, UI, OpenAPI, and GitHub CI validation. Worker
-RTP/AAC graph descriptions and fan-out branches are implemented. Worker
-attachment/restart reconciliation, live AAC appsrc decode delivery,
-heartbeat debounce/pulse execution and timing alignment, simulator
-impairments, native plugin integration and live sender acceptance remain open.
-
-Phase 3 now also has deterministic loss, duplicate, reorder, malformed datagram,
-heartbeat-gap, debounce, pulse-duration and RTP-timing calculations. These are
-synthetic domain/test capabilities. The synthetic worker lifecycle now also
-attaches Zephyr appsrc ADTS/AAC graphs, receives exact-sender UDP packets,
-pushes frames into GStreamer and stops the receiver with the last route. Live
-sender, restart reconciliation, 60-minute soak, native plugin and real-output
-measurements remain external evidence.
+Phase 3 audio is experimental and is deployed to the test host for live sender
+testing; this is not Phase 3 acceptance. Source profile,
+UI/API fields, RTP parsing, exact-sender UDP reception, bounded cross-packet
+ADTS reassembly and appsrc graph attachment exist. An isolated test verifies
+encoded AAC fragmented over UDP produces nonzero RTP L16 PCM, and an isolated
+check of the packaged worker decoder produces nonzero RTP output. The operator
+reported that live Zephyr TCP input audio was good on 2026-12-01; this does not
+establish UDP, GPIO, timing or soak acceptance. Discovery and operator confirmation, bounded
+sender-IP identity relearning, and worker-side start coordination are deployed
+to the test host; live discovery and relearning remain unverified. A live TCP
+sample established raw AAC-LC ADTS audio framing; an audio-only TCP input is
+deployed for live audio testing. TCP GPIO and other codec formats remain
+unverified. Bind readiness, receiver failure propagation
+and confirmed socket shutdown/restart have focused isolated tests, including
+retention on unconfirmed shutdown; deployed Zephyr lifecycle evidence remains
+open. A UDP sender
+foundation and an isolated test exercise five receivers concurrently with
+independently configured RTP identities, sequence loss, duplicates, reordering,
+malformed packets and GPIO transitions. A separate short isolated test sends
+encoded AAC to five concurrent sources and verifies nonzero RTP L16 output
+from each. Unmapped GPIO transitions do not create output actions;
+heartbeat deadlines log warnings and send an unknown-state discontinuity on
+staleness. The deployed execution path does not implement debounce, pulse
+generation or audio-synchronized timing. A full audio queue drops new frames, counts drops and logs
+overload/recovery rather than blocking GPIO reception. The deployed GPIO queue
+change fails GPIO delivery closed on overflow, signals a discontinuity when the queue drains,
+and leaves audio running; the monitor reports the disabled state.
+The deployed worker bounds the downstream appsrc audio queue and logs dropped
+frames under sustained pressure; live metrics and Zephyr route validation
+after deployment remain open.
+The deployed worker propagates receiver-queue drop discontinuities to the
+decoder, including across TCP reconnects; live validation remains pending.
+Configurable rolling ADTS bitrate warning/recovery logs for UDP and TCP are
+deployed without stopping audio. They are not surfaced in operator health.
+The deployment also adds a read-only Zephyr UDP GPIO monitor for an
+actively edited source. It shows a baseline, five logical pin states, heartbeat
+warning/stale/disabled states and up to 32 recent diagnostic events, with
+explicit history truncation. Status is queried over the authenticated worker
+session and checked against the source revision; the endpoint does not execute
+actions and does not provide durable event history. Live
+validation is pending. Isolated tests cover the database-backed monitor endpoint,
+worker session replacement and GPIO queue overflow remaining disabled after
+sender identity relearning. The deployed worker preserves sender/RTP provenance
+and bounded GPIO payload bytes in diagnostic transitions.
+On 2026-12-01 the user deferred Device Server integration to the backlog so
+Phase 3 validation can proceed without it. This does not defer the remaining
+Zephyr audio and GPIO validation.
+The deployed worker adds an opt-in, per-source software-only output mapping
+for UDP GPIO transitions. It executes arrival-time actions without debounce or
+audio synchronization, retains at most 32 in-memory actions, and exposes no
+physical control. Baselines and discontinuities do not fabricate OFF actions;
+stale, overflow, and identity changes make software output states unknown and
+fence queued transitions. Focused isolated tests cover ON/OFF actions, baseline,
+stale recovery, overflow, identity fencing and API/UI presentation; live
+validation remains open.
+The current source-tree candidate measures completed input ON/OFF pulse
+durations using the monotonic packet receive clock. It discards incomplete
+pulses on staleness, overflow, identity change or restart and exposes completed
+durations in diagnostic and software action history. This candidate is not yet
+deployed. The source-tree candidate also adds configurable, per-input
+stable-state debounce for software mappings; short transients are suppressed,
+zero preserves immediate dispatch, and pending actions are fenced by GPIO
+epoch changes. Focused unit and loopback tests pass; it is not deployed.
+The source-tree candidate adds optional validation of GPIO bytes 1-7 and a
+configured group offset, with rejected-packet diagnostics and continued audio.
+All checks default to disabled pending confirmed provider values; the
+candidate is not deployed.
+An undeployed timing foundation preserves provisional per-frame RTP
+timestamps through AAC reassembly and the receiver queue, with focused tests
+for multiple frames, wraparound, fragmentation, loss and unknown timestamps.
+The first delivered frame after a UDP gap, reassembly error, timeout or
+identity change carries a decoder discontinuity marker, including when
+recovery spans fragments. It does not yet map those timestamps to decoded
+playout or dispatch GPIO.
+Pulse generation/retrigger policies, decoded-playout alignment,
+durable audit and the timing acceptance thresholds remain open.
+On 2026-12-01 the user selected immediate dispatch with recorded lateness as
+the default for late synchronized software GPIO transitions, and requested
+the configurable 500 ms default audio buffer for all Zephyr UDP sources.
+The source-tree candidate adds the configurable UDP decoded-audio delay
+(0-5000 ms, default 500) without changing TCP; it is not deployed and does not
+synchronize GPIO. A source-tree synchronized GPIO scheduler now supports arrival,
+RTP timestamp, decoded playout and configured offset modes with ±5000 ms safety
+bounds. It dispatches late events immediately and records clock health and
+lateness attributes. Live decoded-playout and native-output acceptance remain open.
+A scheduled UDP test sender uses the impairment planner and reports actual
+send counts; focused loopback tests exercise five channels. An isolated
+3,600-second five-channel synthetic AAC/GPIO/RTP loopback run passed with
+sustained nonzero output, 3,590 GPIO transitions per channel and no output
+RTP sequence gaps. It does not cover control-plane availability, live media,
+GPIO execution/alignment, input loss or nonfatal decoder errors; see
+[soak evidence](zc-adapter-design.md#required-fixtures-and-acceptance).
+Live UDP sender and output verification, the live 60-minute soak, GPIO timing
+and native plugin acceptance remain open.
+The GitHub Actions Rust job is configured to run the Zephyr media and
+simulator tests with distribution test plugins. This does not replace the full
+GStreamer suite, packaged-worker or live acceptance.
 
 The focused PostgreSQL test
 `route_batch_execution_dispatches_and_records_worker_acknowledgement` also
@@ -294,7 +375,7 @@ remain open.
 | 0 - Architecture and contracts | Approve architecture; decide blockers; define workspace/crate boundaries, PostgreSQL schema/migrations, OpenAPI skeleton, media/worker protocols, capability model, synthetic fixtures, CI and deployment scaffolding | Approved documents; versioned contracts; clean DB migration; test harness; runnable scaffold Compose topology; source dependency license inventory. Seven Rust tests, one SQLx/PostgreSQL 16 migration test, three UI tests/build, OpenAPI validation, schema/constraint checks, and npm audit pass. Platform/image license inventory, worker/telemetry deployment, approved Git remote confirmation, and exit review remain incomplete; Q8 and Q20 are resolved. |
 | 1 - Stateful audio slice | PostgreSQL; API/UI; source/destination lifecycle; SRT MPEG-TS, RTP L16/L24, and ALSA 48 kHz stereo L16 inputs; RTP L16/L24 and SRT outputs; one route; local worker registration, scheduler/assignment, health/events and restart recovery | The API, UI, PostgreSQL, worker, GStreamer, lifecycle, idempotency, reconciliation, session fencing, readiness, administrator bootstrap/recovery, Docker Compose file-backed secrets, worker-token reload/revalidation, optional ACME/WSS ingress, optional additive worker CA trust, OS-derived CPU/memory telemetry, and five-minute strict-FIFO capacity waits are implemented. API, UI and worker images build locally; Rust and UI unit tests pass; administrator bootstrap, CSRF, recovery, login and logout were exercised against an isolated PostgreSQL stack. The PostgreSQL test-fixture failures were fixed, all nine ignored API tests passed locally, and GitHub Actions run 45763988902 passed on commit 8d5c524. `deploy/validate-postgres-recovery.ps1` provides clean-migration, restart, dump and restore evidence, and `deploy/generate-rust-dependency-inventory.ps1` provides a locked Rust package inventory. Phase 1 exit remains blocked by external acceptance/release gates: live ALSA hardware, coordinated worker-secret rotation/revocation deployment testing, real-domain certificate issuance/renewal, the local synthetic resource/network/workload baseline, native Linux and Windows worker validation, GStreamer/package notice and license closure, exact release-image inventory, and approved Git remote/release workflow. Live ALSA and deployed media acceptance are intentionally sequenced after Phase 2 implementation. Multi-route/crosspoint UI is outside this phase. |
 | 2 - Routing expansion | Virtualized 64x64 matrix; fan-out; explicit replace; immediate/Take workflows; multi-route operations; route presets/salvos | The matrix separates latest desired and observed route state. Crosspoint Take uses durable `POST /routes/batch` operations; replacements prepare before Stop, perform a hard cut, and attempt restoration of the previous pinned route after failed Start. Each item has leases, stable pipeline/planning IDs, independent outcomes and restart recovery; desired changes are atomic, media switching is not. Shared-source groups have independent bounded destination branches, source-revision affinity, and capacity accounting of one source unit plus one unit per branch. GStreamer tests cover two outputs, stopping one branch without stopping its sibling, injected bus errors and real destination flow errors without source restart; real source errors still fail all branches. Native/deployment evidence remains open. `POST /routes/unroute` removes desired state and durably stops the destination assignment under destination serialization; it retains capacity until acknowledgement and reports `stop_unconfirmed` rather than claiming success when no assignment can confirm Stop. PostgreSQL-backed `/presets` CRUD supports 100 saved salvos of 1-64 distinct output actions with unique 1-100-character names. Strict execution validates the saved preset revision, exact source/destination/action set and destination revisions captured at selection; accepted execution retries remain idempotent after preset update/deletion. Already-running identical routes and known-idle saved removals are no-ops. Saved removals disconnect the output regardless of the saved visual input anchor and reuse generation-pinned, acknowledged Stop execution. The Salvo screen keeps dropdown, Take and Save above its matrix; clicks cycle blue Take, red Unroute, clear without switching media. Returning resets only the draft and dropdown, retaining in-flight operation/retry tracking. Eighteen API unit tests, thirteen isolated PostgreSQL API tests and fifty-three focused UI tests/build pass for this slice, including independent Stop acknowledgements for two outputs and mixed-action rollback/replay. Force awaits permission support. Operator locks, real-time multi-user synchronization, granular permissions and user-facing undo/rollback remain deferred. Phase 2 is not declared accepted until its remaining cleanup-failure, multi-instance execution/recovery and native/deployment gates are met |
-| 3 - Zephyr Connect | Same-port audio/GPIO demux; parser, bounded ADTS reassembly, AAC decode, baseline/state, API/UI profile, simulator and fixtures | Five-channel synthetic suite/soak; live sender; real output; timing evidence; mock plus native plugin path as available |
+| 3 - Zephyr Connect | Same-port audio/GPIO demux; parser, bounded ADTS reassembly, AAC decode, baseline/state, API/UI profile, simulator and fixtures | Five-channel synthetic suite/soak; live sender; real output; timing evidence. Device Server integration is deferred to the backlog by the user. |
 | 4 - Transport expansion | SRT MPEG-TS and UDP MPEG-TS inputs/outputs; selected HLS/Icecast; ALSA/WASAPI adapters | Capability-aware tests and Linux/Windows deployment documentation |
 | 5 - Signals and integrations | Normalized signal engine; SCTE-35/additional approved formats; mappings; GPO; Device Server mock/native plugin; automation command listener | Signal timing, plugin state/reconnect, permissions/audit, device acceptance |
 | 6 - Hardening | Backup/restore; security/permission and fault-injection suites; performance/soak; ARM64/Windows validation; operations/install docs | Full definition of done and acceptance report; unresolved gaps explicitly listed |

@@ -229,6 +229,67 @@ paths:
           $ref: "#/components/responses/ApiError"
         "500":
           $ref: "#/components/responses/ApiError"
+  /sources/zephyr-discovery:
+    post:
+      operationId: discoverZephyrIdentity
+      summary: Observe a Zephyr channel on the connected worker
+      description: >-
+        Listens for 10 seconds on the worker, without saving a source or executing
+        GPIO. A single connected worker supporting discovery is required. The
+        socket must not already be in use. Both valid AAC-LC audio and GPIO
+        must be observed from the supplied IP and one UDP source port; conflicting
+        identities fail discovery. IP filtering is not authentication. The
+        operator must confirm the returned values before saving the source.
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bindAddress, port, senderAddress]
+              properties:
+                bindAddress:
+                  type: string
+                  description: Local worker IP address or wildcard address.
+                port:
+                  type: integer
+                  minimum: 1
+                  maximum: 65535
+                senderAddress:
+                  type: string
+                  description: Specific Zephyr audio sender IP address.
+      responses:
+        "200":
+          description: Observed, not yet confirmed, stream identities.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sourcePort, audioSsrc, gpioSsrc]
+                properties:
+                  sourcePort:
+                    type: integer
+                    minimum: 1
+                    maximum: 65535
+                  audioSsrc:
+                    type: integer
+                    minimum: 0
+                    maximum: 4294967295
+                  gpioSsrc:
+                    type: integer
+                    minimum: 0
+                    maximum: 4294967295
+        "401":
+          $ref: "#/components/responses/AuthenticationError"
+        "403":
+          $ref: "#/components/responses/CsrfError"
+        "422":
+          $ref: "#/components/responses/ApiError"
+        "503":
+          $ref: "#/components/responses/ApiError"
   /sources/{sourceId}:
     delete:
       operationId: deleteSource
@@ -301,6 +362,140 @@ paths:
           $ref: "#/components/responses/ApiError"
         "500":
           $ref: "#/components/responses/ApiError"
+  /sources/{sourceId}/gpio-monitor:
+    get:
+      operationId: getSourceGpioMonitor
+      summary: Read the active Zephyr UDP GPIO diagnostic snapshot
+      description: >-
+        Read-only, bounded in-memory diagnostic data. A null snapshot means no
+        matching active UDP receiver. When enabled in the source profile,
+        software-only logical outputs and their bounded action history are
+        included; no physical equipment is controlled. One connected
+        monitoring-capable worker is currently required. History is not durable.
+      parameters:
+        - in: path
+          name: sourceId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Current source-revision snapshot or null when inactive.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot]
+                properties:
+                  snapshot:
+                    anyOf:
+                      - type: "null"
+                      - type: object
+                        required: [sourceId, sourceRevision, instanceId, state, logicalMask, lastReceivedAt, recentEvents, historyDropped]
+                        properties:
+                          sourceId: {type: string, format: uuid}
+                          sourceRevision: {type: integer, minimum: 1}
+                          instanceId: {type: string, format: uuid}
+                          state: {type: string, enum: [awaiting, healthy, warning, stale, disabled]}
+                          logicalMask: {type: [integer, "null"], minimum: 0, maximum: 31}
+                          lastReceivedAt: {type: [string, "null"], format: date-time}
+                          recentEvents:
+                            type: array
+                            maxItems: 32
+                            items:
+                              type: object
+                              required: [eventId, sourceId, eventType, logicalState, mediaTimestamp, receivedAt, attributes]
+                              properties:
+                                eventId: {type: string, format: uuid}
+                                sourceId: {type: string, format: uuid}
+                                eventType: {type: string}
+                                logicalState: {type: [boolean, "null"]}
+                                mediaTimestamp: {type: [integer, "null"]}
+                                receivedAt: {type: string, format: date-time}
+                                attributes:
+                                  type: object
+                                  description: >-
+                                    Zephyr transition attributes include the sender socket address,
+                                    RTP payload type, sequence and SSRC, polarity, and up to the
+                                    first 13 GPIO payload bytes. gpioPayloadTruncated indicates
+                                    whether additional bytes were omitted.
+                                  properties:
+                                    senderAddress: {type: string}
+                                    rtpPayloadType: {type: integer, minimum: 0, maximum: 127}
+                                    rtpSequence: {type: integer, minimum: 0, maximum: 65535}
+                                    rtpSsrc: {type: integer, minimum: 0, maximum: 4294967295}
+                                    activeLow: {type: boolean}
+                                    observedPulseDurationMs:
+                                      type: [integer, "null"]
+                                      minimum: 0
+                                      description: Monotonic receive-time duration of a completed input ON/OFF pair, if both transitions were observed since the last discontinuity.
+                                    gpioPayload:
+                                      type: array
+                                      maxItems: 13
+                                      items: {type: integer, minimum: 0, maximum: 255}
+                                    gpioPayloadTruncated: {type: boolean}
+                          historyDropped: {type: integer, minimum: 0}
+                          lastPacketFields:
+                            anyOf:
+                              - type: "null"
+                              - type: object
+                                required: [receivedAt, field0, providerFields, expectedProviderFields, groupFieldOffset, opaque89, lengthValid]
+                                properties:
+                                  receivedAt: {type: string, format: date-time}
+                                  field0: {type: integer, minimum: 0, maximum: 255}
+                                  providerFields:
+                                    type: array
+                                    minItems: 7
+                                    maxItems: 7
+                                    items: {type: integer, minimum: 0, maximum: 255}
+                                  expectedProviderFields:
+                                    type: array
+                                    minItems: 7
+                                    maxItems: 7
+                                    items: {type: [integer, "null"], minimum: 0, maximum: 255}
+                                  groupFieldOffset: {type: [integer, "null"], minimum: 1, maximum: 7}
+                                  opaque89: {type: integer, minimum: 0, maximum: 65535}
+                                  lengthValid: {type: boolean}
+                          softwareOutputs:
+                            anyOf:
+                              - type: "null"
+                              - type: object
+                                required: [mapping, states, recentActions, historyDropped]
+                                properties:
+                                  mapping:
+                                    type: array
+                                    minItems: 5
+                                    maxItems: 5
+                                    items: {type: [integer, "null"], minimum: 0, maximum: 4}
+                                  states:
+                                    type: array
+                                    minItems: 5
+                                    maxItems: 5
+                                    items: {type: [boolean, "null"]}
+                                  recentActions:
+                                    type: array
+                                    maxItems: 32
+                                    items:
+                                      type: object
+                                      required: [sourceEventId, inputPin, outputPin, logicalState, receivedAt, appliedAt]
+                                      properties:
+                                        sourceEventId: {type: string, format: uuid}
+                                        inputPin: {type: integer, minimum: 0, maximum: 4}
+                                        outputPin: {type: integer, minimum: 0, maximum: 4}
+                                        logicalState: {type: boolean}
+                                        receivedAt: {type: string, format: date-time}
+                                        appliedAt: {type: string, format: date-time}
+                                        observedPulseDurationMs: {type: [integer, "null"], minimum: 0}
+                                  historyDropped: {type: integer, minimum: 0}
+        "401":
+          $ref: "#/components/responses/AuthenticationError"
+        "404":
+          description: The source does not exist.
+        "409":
+          description: The source revision changed during the query.
+        "503":
+          description: Worker status is unavailable or the worker rejected the query.
   /sources/{sourceId}/preview:
     get:
       operationId: previewSource
@@ -1384,6 +1579,48 @@ components:
               minimum: 96
               maximum: 127
         - type: object
+          required: [kind, interfaceId, bindAddress, port, allowedSourceAddress, adts]
+          properties:
+            kind:
+              type: string
+              const: zephyr_connect_tcp
+            interfaceId:
+              type: string
+              minLength: 1
+            bindAddress:
+              type: string
+            port:
+              type: integer
+              minimum: 1
+              maximum: 65535
+            allowedSourceAddress:
+              type: string
+            adts:
+              type: object
+              required: [expectedSampleRateHz, expectedChannels, maxReassemblyBytes]
+              properties:
+                expectedSampleRateHz:
+                  type: integer
+                  const: 48000
+                expectedChannels:
+                  type: integer
+                  const: 2
+                maxReassemblyBytes:
+                  type: integer
+                  minimum: 7
+                  maximum: 65536
+                bitrateWarningMinKbps:
+                  type: integer
+                  minimum: 1
+                  maximum: 1000000
+                  default: 96
+                  description: Must not exceed bitrateWarningMaxKbps.
+                bitrateWarningMaxKbps:
+                  type: integer
+                  minimum: 1
+                  maximum: 1000000
+                  default: 160
+        - type: object
           required: [kind, interfaceId, bindAddress, port, allowedSourceAddress, allowedSourcePort, audioPayloadType, gpioPayloadType, audioSsrc, gpioSsrc, adts, gpio]
           properties:
             kind:
@@ -1418,6 +1655,21 @@ components:
               type: integer
               minimum: 0
               maximum: 4294967295
+            autoRelearnIdentity:
+              type: boolean
+              default: false
+              description: >-
+                Enable bounded automatic relearning from the configured sender IP.
+                Older and manually configured profiles default to exact identities.
+                IP filtering is not authentication.
+            audioBufferMs:
+              type: integer
+              minimum: 0
+              maximum: 5000
+              default: 500
+              description: >-
+                UDP decoded-audio clock delay in milliseconds. Software GPIO
+                actions currently use arrival timing and are not synchronized.
             adts:
               type: object
               required: [expectedSampleRateHz, expectedChannels, maxReassemblyBytes]
@@ -1431,6 +1683,18 @@ components:
                 maxReassemblyBytes:
                   type: integer
                   minimum: 7
+                  maximum: 65536
+                bitrateWarningMinKbps:
+                  type: integer
+                  minimum: 1
+                  maximum: 1000000
+                  default: 96
+                  description: Must not exceed bitrateWarningMaxKbps.
+                bitrateWarningMaxKbps:
+                  type: integer
+                  minimum: 1
+                  maximum: 1000000
+                  default: 160
             gpio:
               type: object
               required: [payloadLength, maskOffset, enabledMask, activeLow, heartbeatWarningMs, heartbeatStaleMs, transitionDebounceMs, timingMode, timingOffsetMs]
@@ -1446,6 +1710,17 @@ components:
                   const: 31
                 activeLow:
                   type: boolean
+                expectedProviderFields:
+                  description: Optional expected byte values at GPIO payload offsets 1 through 7; null leaves an offset unchecked.
+                  type: array
+                  minItems: 7
+                  maxItems: 7
+                  items: {type: [integer, "null"], minimum: 0, maximum: 255}
+                groupFieldOffset:
+                  description: Optional group byte offset in 1 through 7; the corresponding expected provider field must be configured.
+                  type: [integer, "null"]
+                  minimum: 1
+                  maximum: 7
                 heartbeatWarningMs:
                   type: integer
                   minimum: 1
@@ -1455,6 +1730,9 @@ components:
                   minimum: 1
                   default: 15000
                 transitionDebounceMs:
+                  description: >-
+                    For software outputs, require each input transition to remain
+                    stable for this many milliseconds; zero executes immediately.
                   type: integer
                   minimum: 0
                   default: 0
@@ -1464,6 +1742,19 @@ components:
                   default: decoded_playout
                 timingOffsetMs:
                   type: integer
+                  minimum: -5000
+                  maximum: 5000
+                softwareOutputPins:
+                  description: >-
+                    Optional five-element input-to-software-output mapping.
+                    Entries are zero-based output pins or null; at least one
+                    mapping is required and outputs must be unique. Software
+                    actions require arrival timing with zero offset.
+                    They are not synchronized to audio or physical equipment.
+                  type: [array, "null"]
+                  minItems: 5
+                  maxItems: 5
+                  items: {type: [integer, "null"], minimum: 0, maximum: 4}
     DestinationMediaProfile:
       description: RTP L24 uses 48 kHz stereo linear PCM and an endpoint-local dynamic payload type.
       oneOf:
@@ -1529,7 +1820,7 @@ components:
         mediaPath:
           type: string
           enum:
-            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts]
+            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l16]
         estimate:
           $ref: "#/components/schemas/RouteResourceEstimate"
     PlanRouteAssignmentRequest:
@@ -1568,7 +1859,7 @@ components:
         mediaPath:
           type: string
           enum:
-            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts]
+            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l16]
         estimate:
           $ref: "#/components/schemas/RouteResourceEstimate"
         assignment:

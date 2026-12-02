@@ -8,14 +8,18 @@ use std::future::Future;
 
 mod control_client;
 mod preview;
+mod zephyr_discovery;
 #[cfg(target_os = "linux")]
 mod process_fence;
 pub use control_client::{
     execute_pipeline_command, PreviewSessionFinalizer, WorkerCommand, WorkerControlClient,
     WorkerControlClientConfig, WorkerPreviewControl, WorkerPreviewEventKind, WorkerPreviewFinished,
+    WorkerZephyrDiscovery, WorkerZephyrDiscoveryFinished, WorkerZephyrDiscoveryKind,
+    WorkerGpioMonitor, WorkerGpioMonitorFinished, WorkerGpioMonitorKind,
     MAX_PREVIEW_ERROR_CODE_BYTES, MAX_PREVIEW_ERROR_MESSAGE_BYTES,
 };
 pub use preview::{relay_preview, send_preview_over_websocket, PreviewEnd, PreviewRelayReport};
+pub use zephyr_discovery::{discover_zephyr, ZephyrDiscoveredIdentity};
 #[cfg(target_os = "linux")]
 pub use process_fence::{ProcessFenceIdentity, WorkerProcessFence};
 

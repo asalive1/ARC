@@ -44,6 +44,20 @@ export type SourceMediaProfile =
       payloadType: number;
     }
   | {
+      kind: "zephyr_connect_tcp";
+      interfaceId: string;
+      bindAddress: string;
+      port: number;
+      allowedSourceAddress: string;
+      adts: {
+        expectedSampleRateHz: number;
+        expectedChannels: number;
+        maxReassemblyBytes: number;
+        bitrateWarningMinKbps?: number;
+        bitrateWarningMaxKbps?: number;
+      };
+    }
+  | {
       kind: "zephyr_connect_rtp";
       interfaceId: string;
       bindAddress: string;
@@ -54,21 +68,28 @@ export type SourceMediaProfile =
       gpioPayloadType: number;
       audioSsrc: number;
       gpioSsrc: number;
+      autoRelearnIdentity?: boolean;
+      audioBufferMs?: number;
       adts: {
         expectedSampleRateHz: number;
         expectedChannels: number;
         maxReassemblyBytes: number;
+        bitrateWarningMinKbps?: number;
+        bitrateWarningMaxKbps?: number;
       };
       gpio: {
         payloadLength: number;
         maskOffset: number;
         enabledMask: number;
         activeLow: boolean;
+        expectedProviderFields?: (number | null)[];
+        groupFieldOffset?: number | null;
         heartbeatWarningMs: number;
         heartbeatStaleMs: number;
         transitionDebounceMs: number;
         timingMode: "arrival" | "rtp_timestamp" | "decoded_playout" | "configured_offset";
         timingOffsetMs: number;
+        softwareOutputPins?: (number | null)[] | null;
       };
     };
 
@@ -107,7 +128,9 @@ export interface RoutePlan {
     | "rtp_l16_to_rtp_l16"
     | "rtp_l24_to_rtp_l24"
     | "rtp_mp2t_to_srt_mpeg_ts"
-    | "srt_mpeg_ts_to_srt_mpeg_ts";
+    | "srt_mpeg_ts_to_srt_mpeg_ts"
+    | "zephyr_connect_rtp_to_rtp_l16"
+    | "zephyr_connect_tcp_to_rtp_l16";
   estimate?: {
     capacityUnits: number;
     ingressPayloadBitsPerSecond: number | null;
@@ -506,6 +529,79 @@ export function fetchSources(
   fetcher: typeof fetch = globalThis.fetch,
 ): Promise<SourceRecord[]> {
   return requestJson("/sources", undefined, baseUrl, fetcher);
+}
+
+export interface ZephyrDiscoveredIdentity {
+  sourcePort: number;
+  audioSsrc: number;
+  gpioSsrc: number;
+}
+
+export interface GpioMonitorSnapshot {
+  sourceId: string;
+  sourceRevision: number;
+  instanceId: string;
+  state: "awaiting" | "healthy" | "warning" | "stale" | "disabled";
+  logicalMask: number | null;
+  lastReceivedAt: string | null;
+  recentEvents: {
+    eventId: string;
+    eventType: string;
+    logicalState: boolean | null;
+    receivedAt: string;
+    attributes: { pin?: number; reason?: string; observedPulseDurationMs?: number | null };
+  }[];
+  historyDropped: number;
+  lastPacketFields?: {
+    receivedAt: string;
+    field0: number;
+    providerFields: number[];
+    expectedProviderFields: (number | null)[];
+    groupFieldOffset: number | null;
+    opaque89: number;
+    lengthValid: boolean;
+  } | null;
+  softwareOutputs?: {
+    mapping: (number | null)[];
+    states: (boolean | null)[];
+    recentActions: {
+      sourceEventId: string;
+      inputPin: number;
+      outputPin: number;
+      logicalState: boolean;
+      receivedAt: string;
+      appliedAt: string;
+      observedPulseDurationMs?: number | null;
+    }[];
+    historyDropped: number;
+  } | null;
+}
+
+export function fetchGpioMonitor(
+  sourceId: string,
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<{ snapshot: GpioMonitorSnapshot | null }> {
+  return requestJson(`/sources/${encodeURIComponent(sourceId)}/gpio-monitor`, undefined, baseUrl, fetcher);
+}
+
+export function discoverZephyr(
+  bindAddress: string,
+  port: number,
+  senderAddress: string,
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<ZephyrDiscoveredIdentity> {
+  return requestJson(
+    "/sources/zephyr-discovery",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bindAddress, port, senderAddress }),
+    },
+    baseUrl,
+    fetcher,
+  );
 }
 
 export function createSource(
@@ -985,7 +1081,9 @@ function isMediaPath(value: unknown): value is RoutePlan["mediaPath"] {
     value === "rtp_l16_to_rtp_l16" ||
     value === "rtp_l24_to_rtp_l24" ||
     value === "rtp_mp2t_to_srt_mpeg_ts" ||
-    value === "srt_mpeg_ts_to_srt_mpeg_ts"
+    value === "srt_mpeg_ts_to_srt_mpeg_ts" ||
+    value === "zephyr_connect_rtp_to_rtp_l16" ||
+    value === "zephyr_connect_tcp_to_rtp_l16"
   );
 }
 

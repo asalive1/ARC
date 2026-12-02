@@ -50,7 +50,9 @@ import {
   createSource as createSourceRequest,
   deleteSource,
   deleteDestination,
+  discoverZephyr,
   fetchDestinations,
+  fetchGpioMonitor,
   fetchReadiness,
   fetchPipelineAssignment,
   fetchCapacityRequest,
@@ -70,15 +72,113 @@ import {
   validateSource,
   type DestinationMediaProfile,
   type DestinationRecord,
+  type GpioMonitorSnapshot,
   type PlanRouteAssignmentInput,
   type RouteRecord,
   type RoutePlan,
   type SourceMediaProfile,
   type SourceRecord,
+  type ZephyrDiscoveredIdentity,
 } from "./api";
 
 const apiBaseUrl = import.meta.env.VITE_ARC_API_BASE_URL ?? "";
 const capacityAttemptStorageKey = "arc-capacity-attempt";
+
+export function GpioMonitorPanel({ snapshot }: { snapshot: GpioMonitorSnapshot | null }) {
+  if (!snapshot) {
+    return <Typography>No active Zephyr UDP receiver for this source.</Typography>;
+  }
+  const packetFields = snapshot.lastPacketFields;
+  return (
+    <Stack spacing={1}>
+      <Typography>GPIO status: {snapshot.state}</Typography>
+      <Typography variant="body2">
+        Input diagnostics do not control physical outputs.
+      </Typography>
+      <Stack direction="row" spacing={1} flexWrap="wrap">
+        {[0, 1, 2, 3, 4].map((pin) => (
+          <Chip key={pin} label={`Pin ${pin + 1}: ${
+            snapshot.logicalMask === null ? "unknown" : (snapshot.logicalMask & (1 << pin)) !== 0 ? "on" : "off"
+          }`} />
+        ))}
+      </Stack>
+      {snapshot.lastReceivedAt && <Typography variant="body2">Last GPIO packet: {new Date(snapshot.lastReceivedAt).toLocaleString()}</Typography>}
+      {packetFields && (
+        <Typography variant="body2">
+          Latest observed packet fields: {packetFields.providerFields.map((value, index) => {
+            const expected = packetFields.expectedProviderFields[index];
+            const group = packetFields.groupFieldOffset === index + 1 ? " (group)" : "";
+            return `${index + 1}: ${value}${group} (${expected == null ? "unchecked" : value === expected ? "match" : `expected ${expected}`})`;
+          }).join(", ")}. Byte 0: {packetFields.field0}; opaque bytes 8–9: {packetFields.opaque89};
+          length {packetFields.lengthValid ? "valid" : "invalid"}.
+        </Typography>
+      )}
+      {snapshot.historyDropped > 0 && <Typography variant="body2">Older diagnostic events discarded: {snapshot.historyDropped}</Typography>}
+      {snapshot.recentEvents.slice(-5).reverse().map((event) => (
+        <Typography variant="body2" key={event.eventId}>
+          {new Date(event.receivedAt).toLocaleString()}: {event.eventType === "zephyr_gpio_transition"
+            ? `Pin ${event.attributes.pin === undefined ? "unknown" : event.attributes.pin + 1} ${event.logicalState === null ? "unknown" : event.logicalState ? "on" : "off"}`
+            : event.eventType === "zephyr_gpio_rejected"
+              ? `packet rejected (${event.attributes.reason ?? "invalid payload"})`
+              : `state unknown (${event.attributes.reason ?? "discontinuity"})`}
+          {event.attributes.observedPulseDurationMs != null && ` (observed input pulse: ${event.attributes.observedPulseDurationMs} ms)`}
+        </Typography>
+      ))}
+      {snapshot.softwareOutputs && (
+        <>
+          <Typography variant="subtitle1">Software-only logical outputs</Typography>
+          <Typography variant="body2">
+            Immediate, unsynchronized test actions only. No physical equipment is controlled.
+          </Typography>
+          <Stack direction="row" spacing={1} flexWrap="wrap">
+            {snapshot.softwareOutputs.states.map((state, pin) => (
+              <Chip key={pin} label={`Software output ${pin + 1}: ${
+                state === null ? "unknown" : state ? "on" : "off"
+              }`} />
+            ))}
+          </Stack>
+          {snapshot.softwareOutputs.historyDropped > 0 && (
+            <Typography variant="body2">Older software actions discarded: {snapshot.softwareOutputs.historyDropped}</Typography>
+          )}
+          {snapshot.softwareOutputs.recentActions.slice(-5).reverse().map((action) => (
+            <Typography variant="body2" key={action.sourceEventId}>
+              {new Date(action.appliedAt).toLocaleString()}: input {action.inputPin + 1} → software output {action.outputPin + 1} {action.logicalState ? "on" : "off"}
+              {action.observedPulseDurationMs != null && ` (observed input pulse: ${action.observedPulseDurationMs} ms)`}
+            </Typography>
+          ))}
+        </>
+      )}
+    </Stack>
+  );
+}
+
+export function zephyrIdentityConfirmed(
+  port: string,
+  audioSsrc: string,
+  gpioSsrc: string,
+  unconfirmed?: ZephyrDiscoveredIdentity,
+): boolean {
+  return !!port && !!audioSsrc && !!gpioSsrc && !unconfirmed &&
+    Number.isInteger(Number(port)) && Number(port) >= 1 && Number(port) <= 65535 &&
+    [audioSsrc, gpioSsrc].every((value) =>
+      Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 4294967295,
+    );
+}
+
+export function validSoftwareGpioDebounce(value: string): boolean {
+  return /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
+export function validZephyrAudioBuffer(value: string): boolean {
+  return /^\d+$/.test(value) && Number(value) <= 5000;
+}
+
+export function validGpioProviderFields(fields: string[], groupOffset: string): boolean {
+  if (fields.length !== 7 || !fields.every((field) =>
+    field === "" || (/^\d+$/.test(field) && Number(field) <= 255))) return false;
+  if (groupOffset === "") return true;
+  return /^[1-7]$/.test(groupOffset) && fields[Number(groupOffset) - 1] !== "";
+}
 
 function storedCapacityAttempt(): PlanRouteAssignmentInput | undefined {
   try {
@@ -493,6 +593,17 @@ function WorkspaceApp({
   const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
   const [sourceName, setSourceName] = useState("");
   const [editingSourceId, setEditingSourceId] = useState<string>();
+  const [sourceAdts, setSourceAdts] = useState<
+    Extract<SourceMediaProfile, { kind: "zephyr_connect_tcp" }>["adts"] | undefined
+  >();
+  const [sourceGpio, setSourceGpio] = useState<
+    Extract<SourceMediaProfile, { kind: "zephyr_connect_rtp" }>["gpio"] | undefined
+  >();
+  const [sourceSoftwarePins, setSourceSoftwarePins] = useState<(number | null)[]>([null, null, null, null, null]);
+  const [sourceDebounceMs, setSourceDebounceMs] = useState("0");
+  const [sourceAudioBufferMs, setSourceAudioBufferMs] = useState("500");
+  const [sourceProviderFields, setSourceProviderFields] = useState<string[]>(Array(7).fill(""));
+  const [sourceGroupOffset, setSourceGroupOffset] = useState("");
   const [sourceKind, setSourceKind] =
     useState<SourceMediaProfile["kind"]>("srt_mpeg_ts");
   const [sourceDevice, setSourceDevice] = useState("hw:1,0");
@@ -501,10 +612,11 @@ function WorkspaceApp({
   const [sourcePort, setSourcePort] = useState("5000");
   const [sourcePayloadType, setSourcePayloadType] = useState("96");
   const [sourceInterfaceId, setSourceInterfaceId] = useState("");
-  const [sourceAllowedAddress, setSourceAllowedAddress] = useState("99.49.96.47");
-  const [sourceAllowedPort, setSourceAllowedPort] = useState("55097");
-  const [sourceAudioSsrc, setSourceAudioSsrc] = useState("5311547");
-  const [sourceGpioSsrc, setSourceGpioSsrc] = useState("5730336");
+  const [sourceAllowedAddress, setSourceAllowedAddress] = useState("");
+  const [sourceAllowedPort, setSourceAllowedPort] = useState("");
+  const [sourceAudioSsrc, setSourceAudioSsrc] = useState("");
+  const [sourceGpioSsrc, setSourceGpioSsrc] = useState("");
+  const [sourceAutoRelearn, setSourceAutoRelearn] = useState(false);
   const [sourceMode, setSourceMode] = useState<"caller" | "listener">(
     "caller",
   );
@@ -578,6 +690,19 @@ function WorkspaceApp({
     queryKey: ["sources"],
     queryFn: () => fetchSources(apiBaseUrl),
   });
+  const gpioSource = sources.data?.find(
+    (source) => source.id === editingSourceId && source.configuration.kind === "zephyr_connect_rtp",
+  );
+  const gpioMonitor = useQuery({
+    queryKey: ["gpio-monitor", gpioSource?.id, gpioSource?.currentRevision],
+    queryFn: () => {
+      if (!gpioSource) throw new Error("No Zephyr UDP source selected");
+      return fetchGpioMonitor(gpioSource.id, apiBaseUrl);
+    },
+    enabled: section === "inputs" && Boolean(gpioSource),
+    refetchInterval: 2000,
+    retry: false,
+  });
   const destinations = useQuery({
     queryKey: ["destinations"],
     queryFn: () => fetchDestinations(apiBaseUrl),
@@ -592,7 +717,7 @@ function WorkspaceApp({
       profile: SourceMediaProfile;
     }) => createSourceRequest(input.friendlyName, input.profile, apiBaseUrl),
     onSuccess: async () => {
-      setSourceName("");
+      resetSourceForm();
       await queryClient.invalidateQueries({ queryKey: ["sources"] });
     },
   });
@@ -646,6 +771,10 @@ function WorkspaceApp({
     onSuccess: async () =>
       queryClient.invalidateQueries({ queryKey: ["sources"] }),
   });
+  const zephyrDiscovery = useMutation({
+    mutationFn: (input: { bindAddress: string; port: number; senderAddress: string }) =>
+      discoverZephyr(input.bindAddress, input.port, input.senderAddress, apiBaseUrl),
+  });
   const destinationValidation = useMutation({
     mutationFn: (id: string) => validateDestination(id, apiBaseUrl),
     onSuccess: async () =>
@@ -670,6 +799,7 @@ function WorkspaceApp({
     ) ?? destinations.data?.[0];
 
   function beginEdit(record: SourceRecord | DestinationRecord) {
+    zephyrDiscovery.reset();
     createSource.reset();
     createDestination.reset();
     updateSource.reset();
@@ -677,6 +807,13 @@ function WorkspaceApp({
 
     if ("sourceType" in record) {
       setEditingSourceId(record.id);
+      setSourceAdts(undefined);
+      setSourceGpio(undefined);
+      setSourceSoftwarePins([null, null, null, null, null]);
+      setSourceDebounceMs("0");
+      setSourceAudioBufferMs("500");
+      setSourceProviderFields(Array(7).fill(""));
+      setSourceGroupOffset("");
       setSourceName(record.friendlyName);
       setSourceKind(record.configuration.kind);
       if (record.configuration.kind === "alsa_l16") {
@@ -693,6 +830,10 @@ function WorkspaceApp({
           record.configuration.kind === "rtp_l24"
         ) {
           setSourcePayloadType(String(record.configuration.payloadType));
+        } else if (record.configuration.kind === "zephyr_connect_tcp") {
+          setSourceInterfaceId(record.configuration.interfaceId);
+          setSourceAllowedAddress(record.configuration.allowedSourceAddress);
+          setSourceAdts(record.configuration.adts);
         } else if (record.configuration.kind === "zephyr_connect_rtp") {
           setSourceInterfaceId(record.configuration.interfaceId);
           setSourceBindAddress(record.configuration.bindAddress);
@@ -701,6 +842,15 @@ function WorkspaceApp({
           setSourceAllowedPort(String(record.configuration.allowedSourcePort));
           setSourceAudioSsrc(String(record.configuration.audioSsrc));
           setSourceGpioSsrc(String(record.configuration.gpioSsrc));
+          setSourceAutoRelearn(record.configuration.autoRelearnIdentity ?? false);
+          setSourceAdts(record.configuration.adts);
+          setSourceGpio(record.configuration.gpio);
+          setSourceSoftwarePins(record.configuration.gpio.softwareOutputPins ?? [null, null, null, null, null]);
+          setSourceDebounceMs(String(record.configuration.gpio.transitionDebounceMs));
+          setSourceAudioBufferMs(String(record.configuration.audioBufferMs ?? 500));
+          setSourceProviderFields((record.configuration.gpio.expectedProviderFields ?? Array(7).fill(null))
+            .map((value) => value === null ? "" : String(value)));
+          setSourceGroupOffset(record.configuration.gpio.groupFieldOffset == null ? "" : String(record.configuration.gpio.groupFieldOffset));
         }
       }
       return;
@@ -726,7 +876,15 @@ function WorkspaceApp({
   }
 
   function resetSourceForm() {
+    zephyrDiscovery.reset();
     setEditingSourceId(undefined);
+    setSourceAdts(undefined);
+    setSourceGpio(undefined);
+    setSourceSoftwarePins([null, null, null, null, null]);
+    setSourceDebounceMs("0");
+    setSourceAudioBufferMs("500");
+    setSourceProviderFields(Array(7).fill(""));
+    setSourceGroupOffset("");
     setSourceName("");
     setSourceKind("srt_mpeg_ts");
     setSourceDevice("hw:1,0");
@@ -735,10 +893,11 @@ function WorkspaceApp({
     setSourcePort("5000");
     setSourcePayloadType("96");
     setSourceInterfaceId("");
-    setSourceAllowedAddress("99.49.96.47");
-    setSourceAllowedPort("55097");
-    setSourceAudioSsrc("5311547");
-    setSourceGpioSsrc("5730336");
+    setSourceAllowedAddress("");
+    setSourceAllowedPort("");
+    setSourceAudioSsrc("");
+    setSourceGpioSsrc("");
+    setSourceAutoRelearn(false);
     setSourceMode("caller");
   }
 
@@ -760,6 +919,23 @@ function WorkspaceApp({
 
   function submitSource(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (sourceKind === "zephyr_connect_rtp" && !zephyrIdentityConfirmed(
+      sourceAllowedPort, sourceAudioSsrc, sourceGpioSsrc, zephyrDiscovery.data,
+    )) {
+      return;
+    }
+    if (sourceKind === "zephyr_connect_rtp" &&
+        sourceSoftwarePins.some((pin) => pin !== null) &&
+        !validSoftwareGpioDebounce(sourceDebounceMs)) {
+      return;
+    }
+    if (sourceKind === "zephyr_connect_rtp" &&
+        !validGpioProviderFields(sourceProviderFields, sourceGroupOffset)) {
+      return;
+    }
+    if (sourceKind === "zephyr_connect_rtp" && !validZephyrAudioBuffer(sourceAudioBufferMs)) {
+      return;
+    }
     const profile: SourceMediaProfile = (() => {
       if (sourceKind === "alsa_l16") {
         return { kind: "alsa_l16", device: sourceDevice };
@@ -788,6 +964,20 @@ function WorkspaceApp({
           payloadType: Number(sourcePayloadType),
         };
       }
+      if (sourceKind === "zephyr_connect_tcp") {
+        return {
+          kind: "zephyr_connect_tcp",
+          interfaceId: sourceInterfaceId,
+          bindAddress: sourceBindAddress,
+          port: Number(sourcePort),
+          allowedSourceAddress: sourceAllowedAddress,
+          adts: sourceAdts ?? {
+            expectedSampleRateHz: 48000,
+            expectedChannels: 2,
+            maxReassemblyBytes: 65536,
+          },
+        };
+      }
       if (sourceKind === "zephyr_connect_rtp") {
         return {
           kind: "zephyr_connect_rtp",
@@ -800,7 +990,9 @@ function WorkspaceApp({
           gpioPayloadType: 25,
           audioSsrc: Number(sourceAudioSsrc),
           gpioSsrc: Number(sourceGpioSsrc),
-          adts: {
+          autoRelearnIdentity: sourceAutoRelearn,
+          audioBufferMs: Number(sourceAudioBufferMs),
+          adts: sourceAdts ?? {
             expectedSampleRateHz: 48000,
             expectedChannels: 2,
             maxReassemblyBytes: 65536,
@@ -815,6 +1007,18 @@ function WorkspaceApp({
             transitionDebounceMs: 0,
             timingMode: "decoded_playout",
             timingOffsetMs: 0,
+            ...sourceGpio,
+            expectedProviderFields: sourceProviderFields.map((value) => value === "" ? null : Number(value)),
+            groupFieldOffset: sourceGroupOffset === "" ? null : Number(sourceGroupOffset),
+            softwareOutputPins: sourceSoftwarePins.some((pin) => pin !== null) ? sourceSoftwarePins : null,
+            ...(sourceSoftwarePins.some((pin) => pin !== null)
+              ? {
+                  timingMode: (sourceGpio?.timingMode ?? "decoded_playout") as
+                    "arrival" | "rtp_timestamp" | "decoded_playout" | "configured_offset",
+                  timingOffsetMs: sourceGpio?.timingOffsetMs ?? 0,
+                  transitionDebounceMs: Number(sourceDebounceMs),
+                }
+              : {}),
           },
         };
       }
@@ -1078,6 +1282,7 @@ function WorkspaceApp({
               </Box>
 
               {section === "inputs" && (
+                <>
                 <ResourceWorkspace
                   kind="input"
                   loading={sources.isLoading}
@@ -1117,31 +1322,134 @@ function WorkspaceApp({
                   name={sourceName}
                   onNameChange={setSourceName}
                   profileKind={sourceKind}
-                  onProfileKindChange={(kind) => setSourceKind(kind)}
+                  onProfileKindChange={(kind) => {
+                    if (kind !== sourceKind) {
+                      setSourceInterfaceId("");
+                      setSourceAllowedAddress("");
+                      setSourceAllowedPort("");
+                      setSourceAudioSsrc("");
+                      setSourceGpioSsrc("");
+                      setSourceAutoRelearn(false);
+                      setSourceGpio(undefined);
+                      setSourceSoftwarePins([null, null, null, null, null]);
+                      setSourceDebounceMs("0");
+                      setSourceAudioBufferMs("500");
+                      setSourceProviderFields(Array(7).fill(""));
+                      setSourceGroupOffset("");
+                      zephyrDiscovery.reset();
+                    }
+                    setSourceKind(kind);
+                  }}
                   sourceDevice={sourceDevice}
                   onSourceDeviceChange={setSourceDevice}
                   sourceHost={sourceHost}
                   onSourceHostChange={setSourceHost}
                   sourceBindAddress={sourceBindAddress}
-                  onSourceBindAddressChange={setSourceBindAddress}
+                  onSourceBindAddressChange={(value) => {
+                    setSourceBindAddress(value);
+                    if (sourceKind === "zephyr_connect_rtp") {
+                      setSourceAllowedPort("");
+                      setSourceAudioSsrc("");
+                      setSourceGpioSsrc("");
+                      setSourceAutoRelearn(false);
+                      zephyrDiscovery.reset();
+                    }
+                  }}
                   sourcePort={sourcePort}
-                  onSourcePortChange={setSourcePort}
+                  onSourcePortChange={(value) => {
+                    setSourcePort(value);
+                    if (sourceKind === "zephyr_connect_rtp") {
+                      setSourceAllowedPort("");
+                      setSourceAudioSsrc("");
+                      setSourceGpioSsrc("");
+                      setSourceAutoRelearn(false);
+                      zephyrDiscovery.reset();
+                    }
+                  }}
                   sourcePayloadType={sourcePayloadType}
                   onSourcePayloadTypeChange={setSourcePayloadType}
                   sourceInterfaceId={sourceInterfaceId}
-                  onSourceInterfaceIdChange={setSourceInterfaceId}
+                  onSourceInterfaceIdChange={(value) => {
+                    setSourceInterfaceId(value);
+                    setSourceAllowedPort("");
+                    setSourceAudioSsrc("");
+                    setSourceGpioSsrc("");
+                    setSourceAutoRelearn(false);
+                    zephyrDiscovery.reset();
+                  }}
                   sourceAllowedAddress={sourceAllowedAddress}
-                  onSourceAllowedAddressChange={setSourceAllowedAddress}
+                  onSourceAllowedAddressChange={(value) => {
+                    setSourceAllowedAddress(value);
+                    setSourceAllowedPort("");
+                    setSourceAudioSsrc("");
+                    setSourceGpioSsrc("");
+                    setSourceAutoRelearn(false);
+                    zephyrDiscovery.reset();
+                  }}
                   sourceAllowedPort={sourceAllowedPort}
-                  onSourceAllowedPortChange={setSourceAllowedPort}
+                  onSourceAllowedPortChange={(value) => {
+                    setSourceAllowedPort(value);
+                    setSourceAutoRelearn(false);
+                    zephyrDiscovery.reset();
+                  }}
                   sourceAudioSsrc={sourceAudioSsrc}
-                  onSourceAudioSsrcChange={setSourceAudioSsrc}
+                  onSourceAudioSsrcChange={(value) => {
+                    setSourceAudioSsrc(value);
+                    setSourceAutoRelearn(false);
+                    zephyrDiscovery.reset();
+                  }}
                   sourceGpioSsrc={sourceGpioSsrc}
-                  onSourceGpioSsrcChange={setSourceGpioSsrc}
+                  sourceAutoRelearn={sourceAutoRelearn}
+                  sourceSoftwarePins={sourceSoftwarePins}
+                  onSourceSoftwarePinsChange={setSourceSoftwarePins}
+                  sourceDebounceMs={sourceDebounceMs}
+                  onSourceDebounceMsChange={setSourceDebounceMs}
+                  sourceAudioBufferMs={sourceAudioBufferMs}
+                  onSourceAudioBufferMsChange={setSourceAudioBufferMs}
+                  sourceProviderFields={sourceProviderFields}
+                  onSourceProviderFieldsChange={setSourceProviderFields}
+                  sourceGroupOffset={sourceGroupOffset}
+                  onSourceGroupOffsetChange={setSourceGroupOffset}
+                  onSourceGpioSsrcChange={(value) => {
+                    setSourceGpioSsrc(value);
+                    setSourceAutoRelearn(false);
+                    zephyrDiscovery.reset();
+                  }}
+                  discovery={zephyrDiscovery.data}
+                  discoveryError={zephyrDiscovery.error?.message ?? ""}
+                  discovering={zephyrDiscovery.isPending}
+                  onDiscover={() => zephyrDiscovery.mutate({
+                    bindAddress: sourceBindAddress,
+                    port: Number(sourcePort),
+                    senderAddress: sourceAllowedAddress,
+                  })}
+                  onConfirmDiscovery={() => {
+                    const identity = zephyrDiscovery.data;
+                    if (!identity) return;
+                    setSourceAllowedPort(String(identity.sourcePort));
+                    setSourceAudioSsrc(String(identity.audioSsrc));
+                    setSourceGpioSsrc(String(identity.gpioSsrc));
+                    setSourceAutoRelearn(true);
+                    zephyrDiscovery.reset();
+                  }}
+                  onDismissDiscovery={() => zephyrDiscovery.reset()}
                   sourceMode={sourceMode}
                   onSourceModeChange={setSourceMode}
                   saving={createSource.isPending || updateSource.isPending}
                 />
+                {gpioSource && (
+                  <Paper sx={{ p: 2, mt: 2 }}>
+                    <Typography variant="h6">Zephyr GPIO monitor</Typography>
+                    {gpioMonitor.isError ? (
+                      <Alert severity="warning">GPIO status unavailable: {gpioMonitor.error.message}</Alert>
+                    ) : gpioMonitor.data ? (
+                      <GpioMonitorPanel snapshot={gpioMonitor.data.snapshot} />
+                    ) : (
+                      <Typography>Loading GPIO status...</Typography>
+                    )}
+                  </Paper>
+                )}
+                </>
               )}
 
               {section === "outputs" && (
@@ -2033,7 +2341,24 @@ type ResourceWorkspaceProps =
       sourceAudioSsrc: string;
       onSourceAudioSsrcChange: (value: string) => void;
       sourceGpioSsrc: string;
+      sourceAutoRelearn: boolean;
+      sourceSoftwarePins: (number | null)[];
+      onSourceSoftwarePinsChange: (value: (number | null)[]) => void;
+      sourceDebounceMs: string;
+      onSourceDebounceMsChange: (value: string) => void;
+      sourceAudioBufferMs: string;
+      onSourceAudioBufferMsChange: (value: string) => void;
+      sourceProviderFields: string[];
+      onSourceProviderFieldsChange: (value: string[]) => void;
+      sourceGroupOffset: string;
+      onSourceGroupOffsetChange: (value: string) => void;
       onSourceGpioSsrcChange: (value: string) => void;
+      discovery?: ZephyrDiscoveredIdentity;
+      discoveryError: string;
+      discovering: boolean;
+      onDiscover: () => void;
+      onConfirmDiscovery: () => void;
+      onDismissDiscovery: () => void;
       sourceMode: "caller" | "listener";
       onSourceModeChange: (value: "caller" | "listener") => void;
       saving: boolean;
@@ -2079,7 +2404,8 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
       props.onCancelEdit();
     },
   });
-  const busy = props.saving || remove.isPending || !!props.validatingId;
+  const busy = props.saving || remove.isPending || !!props.validatingId ||
+    (props.kind === "input" && props.discovering);
   const arrow = <span aria-hidden="true">&#9662;</span>;
   const editor = (readOnly: boolean) => (
     <Stack component="form" spacing={2} onSubmit={props.onSubmit}>
@@ -2106,7 +2432,14 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
         <Alert severity="error">{label} could not be saved: {props.saveError}</Alert>
       )}
       <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-        <Button type="submit" variant="contained" disabled={readOnly || busy}>
+        <Button type="submit" variant="contained" disabled={readOnly || busy ||
+          (props.kind === "input" && props.profileKind === "zephyr_connect_rtp" &&
+            (!zephyrIdentityConfirmed(props.sourceAllowedPort, props.sourceAudioSsrc,
+              props.sourceGpioSsrc, props.discovery) ||
+              !validGpioProviderFields(props.sourceProviderFields, props.sourceGroupOffset) ||
+              !validZephyrAudioBuffer(props.sourceAudioBufferMs) ||
+              (props.sourceSoftwarePins.some((pin) => pin !== null) &&
+                !validSoftwareGpioDebounce(props.sourceDebounceMs))))}>
           {props.saving ? "Saving..." : props.editingId
             ? `Save ${props.kind} changes` : `Create ${props.kind} draft`}
         </Button>
@@ -2268,7 +2601,8 @@ function SourceFields(
         <MenuItem value="rtp_l16">RTP L16</MenuItem>
         <MenuItem value="rtp_l24">RTP L24</MenuItem>
         <MenuItem value="alsa_l16">ALSA</MenuItem>
-        <MenuItem value="zephyr_connect_rtp">Zephyr Connect RTP</MenuItem>
+        <MenuItem value="zephyr_connect_rtp">Zephyr Connect (UDP/RTP)</MenuItem>
+        <MenuItem value="zephyr_connect_tcp">Zephyr Connect (TCP/AAC)</MenuItem>
         {props.profileKind === "rtp_mp2t" && (
           <MenuItem value="rtp_mp2t">Legacy RTP MPEG-TS</MenuItem>
         )}
@@ -2316,7 +2650,7 @@ function SourceFields(
             required
           />
           <TextField
-            label={props.profileKind === "srt_mpeg_ts" ? "SRT port" : "UDP port"}
+            label={props.profileKind === "srt_mpeg_ts" ? "SRT port" : props.profileKind === "zephyr_connect_tcp" ? "TCP port" : "UDP port"}
             disabled={props.disabled}
             type="number"
             value={props.sourcePort}
@@ -2338,8 +2672,26 @@ function SourceFields(
               required
             />
           )}
+          {props.profileKind === "zephyr_connect_tcp" && (
+            <>
+              <TextField label="Stable interface ID" disabled={props.disabled}
+                value={props.sourceInterfaceId} onChange={(event) => props.onSourceInterfaceIdChange(event.target.value)} required />
+              <TextField label="Allowed sender IP" disabled={props.disabled}
+                value={props.sourceAllowedAddress} onChange={(event) => props.onSourceAllowedAddressChange(event.target.value)} required />
+              <Typography variant="caption" color="text.secondary">
+                TCP accepts 48 kHz stereo AAC-LC audio. GPIO is not supported on TCP.
+                IP filtering is not authentication.
+              </Typography>
+            </>
+          )}
           {props.profileKind === "zephyr_connect_rtp" && (
             <>
+              <TextField label="UDP audio buffer (ms)" type="number" disabled={props.disabled}
+                value={props.sourceAudioBufferMs}
+                onChange={(event) => props.onSourceAudioBufferMsChange(event.target.value)}
+                inputProps={{ min: 0, max: 5000, step: 1 }}
+                error={!validZephyrAudioBuffer(props.sourceAudioBufferMs)}
+                helperText="0-5000 ms; default 500 ms. GPIO output is not yet audio-synchronized." required />
               <TextField
                 label="Stable interface ID"
                 disabled={props.disabled}
@@ -2358,42 +2710,120 @@ function SourceFields(
                 }
                 required
               />
-              <TextField
-                label="Allowed sender UDP port"
-                disabled={props.disabled}
-                type="number"
-                value={props.sourceAllowedPort}
-                onChange={(event) =>
-                  props.onSourceAllowedPortChange(event.target.value)
-                }
-                inputProps={{ min: 1, max: 65535 }}
-                required
-              />
-              <TextField
-                label="Audio RTP SSRC"
-                disabled={props.disabled}
-                type="number"
-                value={props.sourceAudioSsrc}
-                onChange={(event) =>
-                  props.onSourceAudioSsrcChange(event.target.value)
-                }
-                inputProps={{ min: 0, max: 4294967295 }}
-                required
-              />
-              <TextField
-                label="GPIO RTP SSRC"
-                disabled={props.disabled}
-                type="number"
-                value={props.sourceGpioSsrc}
-                onChange={(event) =>
-                  props.onSourceGpioSsrcChange(event.target.value)
-                }
-                inputProps={{ min: 0, max: 4294967295 }}
-                required
-              />
+              <Button type="button" variant="outlined" onClick={props.onDiscover}
+                disabled={props.disabled || !props.sourceBindAddress || !props.sourceAllowedAddress ||
+                  !Number.isInteger(Number(props.sourcePort)) ||
+                  Number(props.sourcePort) < 1 || Number(props.sourcePort) > 65535}>
+                {props.discovering ? "Listening for Zephyr..." : "Discover Zephyr stream"}
+              </Button>
+              {props.discoveryError && <Alert severity="error">{props.discoveryError}</Alert>}
+              {props.discovery && (
+                <Alert severity="info">
+                  Observed sender port {props.discovery.sourcePort}, audio SSRC {props.discovery.audioSsrc},
+                  GPIO SSRC {props.discovery.gpioSsrc}. Confirm these belong to this channel.
+                  <Button type="button" disabled={props.disabled} onClick={props.onConfirmDiscovery}>
+                    Confirm observed stream
+                  </Button>
+                  {zephyrIdentityConfirmed(props.sourceAllowedPort, props.sourceAudioSsrc, props.sourceGpioSsrc) && (
+                    <Button type="button" disabled={props.disabled} onClick={props.onDismissDiscovery}>
+                      Keep current identity
+                    </Button>
+                  )}
+                </Alert>
+              )}
+              <Accordion disableGutters>
+                <AccordionSummary expandIcon={<span aria-hidden="true">&#9662;</span>}
+                  disabled={props.disabled}>Advanced: enter identities manually</AccordionSummary>
+                <AccordionDetails>
+                  <Stack spacing={2}>
+                    <TextField label="Allowed sender UDP port" type="number" disabled={props.disabled}
+                      value={props.sourceAllowedPort}
+                      onChange={(event) => props.onSourceAllowedPortChange(event.target.value)}
+                      inputProps={{ min: 1, max: 65535 }} />
+                    <TextField label="Audio RTP SSRC" type="number" disabled={props.disabled}
+                      value={props.sourceAudioSsrc}
+                      onChange={(event) => props.onSourceAudioSsrcChange(event.target.value)}
+                      helperText="Decimal value" inputProps={{ min: 0, max: 4294967295 }} />
+                    <TextField label="GPIO RTP SSRC" type="number" disabled={props.disabled}
+                      value={props.sourceGpioSsrc}
+                      onChange={(event) => props.onSourceGpioSsrcChange(event.target.value)}
+                      helperText="Decimal value" inputProps={{ min: 0, max: 4294967295 }} />
+                  </Stack>
+                </AccordionDetails>
+              </Accordion>
+              {props.sourceAllowedPort && (
+                <Alert severity="success">
+                  Configured sender port {props.sourceAllowedPort}, audio SSRC {props.sourceAudioSsrc},
+                  GPIO SSRC {props.sourceGpioSsrc}.
+                  {props.sourceAutoRelearn
+                    ? " Automatic relearning is enabled for this sender IP."
+                    : " Manual identities remain fixed until rediscovered."}
+                </Alert>
+              )}
               <Typography variant="caption" color="text.secondary">
-                Fixed POC profile: RTP PT 99 audio, PT 25 GPIO, 48 kHz stereo AAC-LC ADTS, active-low 13-byte GPIO mask.
+                Discovery listens for 10 seconds on the worker. Stop routes using this UDP port first.
+                Confirmed discoveries can relearn changed identities from the same sender IP.
+                IP filtering is not authentication.
               </Typography>
+              <Typography variant="subtitle1">GPIO provider field validation</Typography>
+              <Typography variant="caption" color="text.secondary">
+                Optional expected decimal bytes at offsets 1–7. Leave unknown fields blank.
+                Select a group offset only when its byte and expected value are known;
+                unmatched packets are rejected without interrupting audio.
+              </Typography>
+              <TextField select label="GPIO group field offset" disabled={props.disabled}
+                value={props.sourceGroupOffset}
+                onChange={(event) => props.onSourceGroupOffsetChange(event.target.value)}
+                error={!validGpioProviderFields(props.sourceProviderFields, props.sourceGroupOffset)}
+                helperText="A selected group field must also have an expected value.">
+                <MenuItem value="">Unknown / unchecked</MenuItem>
+                {[1, 2, 3, 4, 5, 6, 7].map((offset) => (
+                  <MenuItem key={offset} value={String(offset)}>Offset {offset}</MenuItem>
+                ))}
+              </TextField>
+              <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                {props.sourceProviderFields.map((value, index) => (
+                  <TextField key={index} label={`Expected field ${index + 1}`} type="number"
+                    disabled={props.disabled} value={value}
+                    inputProps={{ min: 0, max: 255, step: 1 }}
+                    error={value !== "" && !validGpioProviderFields([value, "", "", "", "", "", ""], "")}
+                    onChange={(event) => {
+                      const fields = [...props.sourceProviderFields];
+                      fields[index] = event.target.value;
+                      props.onSourceProviderFieldsChange(fields);
+                    }} />
+                ))}
+              </Stack>
+              <Typography variant="subtitle1">Software-only GPIO test outputs</Typography>
+              <Typography variant="caption" color="text.secondary">
+                Optional, per-source logical outputs only; no physical control. Mapped transitions
+                use arrival timing with no offset and are not synchronized to audio. Configured
+                debounce suppresses transitions that do not remain stable. Each output may be mapped once.
+              </Typography>
+              <TextField label="Software GPIO debounce (ms)" type="number" disabled={props.disabled}
+                value={props.sourceDebounceMs}
+                onChange={(event) => props.onSourceDebounceMsChange(event.target.value)}
+                inputProps={{ min: 0, step: 1 }}
+                error={!validSoftwareGpioDebounce(props.sourceDebounceMs)}
+                helperText="A state must remain stable for this time; 0 executes immediately." />
+              {props.sourceSoftwarePins.map((output, input) => (
+                <TextField key={input} select label={`Input pin ${input + 1} software output`}
+                  disabled={props.disabled}
+                  value={output === null ? "" : String(output)}
+                  onChange={(event) => {
+                    const pins = [...props.sourceSoftwarePins];
+                    pins[input] = event.target.value === "" ? null : Number(event.target.value);
+                    props.onSourceSoftwarePinsChange(pins);
+                  }}>
+                  <MenuItem value="">Disabled</MenuItem>
+                  {[0, 1, 2, 3, 4].map((pin) => (
+                    <MenuItem key={pin} value={String(pin)}
+                      disabled={pin !== output && props.sourceSoftwarePins.includes(pin)}>
+                      Software output {pin + 1}
+                    </MenuItem>
+                  ))}
+                </TextField>
+              ))}
             </>
           )}
           {props.profileKind === "srt_mpeg_ts" && (

@@ -4,12 +4,14 @@ use std::{
     time::Duration,
 };
 
-use arc_application::{AssignmentGenerationStore, PortError, PortResult, WorkerAuthenticator};
+use arc_application::{AssignmentGenerationStore, GpioMonitorSnapshot, GpioMonitorState, PipelineSourceIdentity, PortError, PortResult, WorkerAuthenticator};
 use arc_shared::{WorkerCommandAcknowledgement, WorkerCommandEnvelope, WorkerCommandOutcome};
 use arc_worker::{
     dispatch_if_fresh, CommandDispatchResult, WorkerPreviewControl, WorkerPreviewEventKind,
-    WorkerPreviewFinished, MAX_PREVIEW_ERROR_CODE_BYTES, MAX_PREVIEW_ERROR_MESSAGE_BYTES,
-    WORKER_PROTOCOL_VERSION,
+    WorkerPreviewFinished, WorkerZephyrDiscovery, WorkerZephyrDiscoveryFinished,
+    WorkerZephyrDiscoveryKind, ZephyrDiscoveredIdentity, MAX_PREVIEW_ERROR_CODE_BYTES,
+    WorkerGpioMonitor, WorkerGpioMonitorFinished, WorkerGpioMonitorKind,
+    MAX_PREVIEW_ERROR_MESSAGE_BYTES, WORKER_PROTOCOL_VERSION,
 };
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket};
 use serde::Serialize;
@@ -30,6 +32,8 @@ pub struct WorkerCommandDispatcher {
 
 struct ActiveSession {
     session_id: Uuid,
+    zephyr_discovery: bool,
+    gpio_monitor: bool,
     commands: mpsc::Sender<PendingCommand>,
     cancel: watch::Sender<bool>,
 }
@@ -54,6 +58,17 @@ enum PendingCommand {
     },
     PreviewStop {
         message: String,
+    },
+    ZephyrDiscovery {
+        discovery_id: Uuid,
+        message: String,
+        completion: oneshot::Sender<PortResult<WorkerZephyrDiscoveryFinished>>,
+    },
+    GpioMonitor {
+        query_id: Uuid,
+        identity: PipelineSourceIdentity,
+        message: String,
+        completion: oneshot::Sender<PortResult<Option<GpioMonitorSnapshot>>>,
     },
 }
 
@@ -172,6 +187,8 @@ impl WorkerCommandDispatcher {
         &self,
         worker_id: Uuid,
         process_incarnation: Option<Uuid>,
+        zephyr_discovery: bool,
+        gpio_monitor: bool,
     ) -> PortResult<WorkerControlSession> {
         let session_id = Uuid::new_v4();
         if let Some(pool) = &self.lease_pool {
@@ -200,6 +217,8 @@ impl WorkerCommandDispatcher {
             worker_id,
             ActiveSession {
                 session_id,
+                zephyr_discovery,
+                gpio_monitor,
                 commands: command_sender,
                 cancel,
             },
@@ -225,6 +244,10 @@ impl WorkerCommandDispatcher {
         let worker_id = session.worker_id;
         let mut pending = HashMap::new();
         let mut previews: HashMap<Uuid, oneshot::Sender<PortResult<WorkerPreviewFinished>>> =
+            HashMap::new();
+        let mut discoveries: HashMap<Uuid, oneshot::Sender<PortResult<WorkerZephyrDiscoveryFinished>>> =
+            HashMap::new();
+        let mut gpio_queries: HashMap<Uuid, (PipelineSourceIdentity, oneshot::Sender<PortResult<Option<GpioMonitorSnapshot>>>)> =
             HashMap::new();
         let mut credential_check = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(1),
@@ -262,6 +285,22 @@ impl WorkerCommandDispatcher {
                             message
                         }
                         PendingCommand::PreviewStop { message } => message,
+                        PendingCommand::ZephyrDiscovery { discovery_id, message, completion } => {
+                            if discoveries.contains_key(&discovery_id) {
+                                let _ = completion.send(Err(session_error("duplicate_discovery", "discovery identity is already active")));
+                                continue;
+                            }
+                            discoveries.insert(discovery_id, completion);
+                            message
+                        },
+                        PendingCommand::GpioMonitor { query_id, identity, message, completion } => {
+                            if gpio_queries.contains_key(&query_id) {
+                                let _ = completion.send(Err(session_error("duplicate_gpio_query", "GPIO query identity is already active")));
+                                continue;
+                            }
+                            gpio_queries.insert(query_id, (identity, completion));
+                            message
+                        },
                     };
                     if let Err(error) = socket.send(Message::Text(message.into())).await {
                         tracing::debug!(%worker_id, %error, "failed to send worker command");
@@ -279,6 +318,46 @@ impl WorkerCommandDispatcher {
                         Some(Ok(Message::Pong(_))) => {}
                         Some(Ok(Message::Close(_))) | None => break None,
                         Some(Ok(Message::Text(text))) => {
+                            if let Ok(event) = serde_json::from_str::<WorkerGpioMonitorFinished>(text.as_str()) {
+                                if event.kind != WorkerGpioMonitorKind::GpioMonitorFinished
+                                    || event.protocol_version != WORKER_PROTOCOL_VERSION
+                                    || event.worker_id != worker_id || event.query_id.is_nil()
+                                    || event.error_code.as_ref().is_some_and(|s| s.is_empty() || s.len() > MAX_PREVIEW_ERROR_CODE_BYTES)
+                                    || event.error_message.as_ref().is_some_and(|s| s.is_empty() || s.len() > MAX_PREVIEW_ERROR_MESSAGE_BYTES)
+                                    || event.error_code.is_some() != event.error_message.is_some()
+                                    || (event.error_code.is_some() && event.snapshot.is_some())
+                                {
+                                    break Some("invalid worker GPIO status event");
+                                }
+                                if let Some((identity, completion)) = gpio_queries.remove(&event.query_id) {
+                                    if event.identity != identity || event.snapshot.as_ref().is_some_and(|snapshot| !Self::valid_gpio_snapshot(snapshot, identity)) {
+                                        break Some("invalid worker GPIO status identity");
+                                    }
+                                    let result = match (event.error_code, event.error_message) {
+                                        (Some(code), Some(message)) => Err(session_error("gpio_monitor_failed", format!("{code}: {message}"))),
+                                        _ => Ok(event.snapshot),
+                                    };
+                                    let _ = completion.send(result);
+                                }
+                                continue;
+                            }
+                            if let Ok(event) = serde_json::from_str::<WorkerZephyrDiscoveryFinished>(text.as_str()) {
+                                if event.kind != WorkerZephyrDiscoveryKind::ZephyrDiscoveryFinished
+                                    || event.protocol_version != WORKER_PROTOCOL_VERSION
+                                    || event.worker_id != worker_id || event.discovery_id.is_nil()
+                                    || event.identity.as_ref().is_some_and(|identity| identity.source_port == 0)
+                                    || event.error_code.as_ref().is_some_and(|s| s.is_empty() || s.len() > MAX_PREVIEW_ERROR_CODE_BYTES)
+                                    || event.error_message.as_ref().is_some_and(|s| s.is_empty() || s.len() > MAX_PREVIEW_ERROR_MESSAGE_BYTES)
+                                    || event.error_code.is_some() != event.error_message.is_some()
+                                    || event.identity.is_some() == event.error_code.is_some()
+                                {
+                                    break Some("invalid worker Zephyr discovery event");
+                                }
+                                if let Some(completion) = discoveries.remove(&event.discovery_id) {
+                                    let _ = completion.send(Ok(event));
+                                }
+                                continue;
+                            }
                             if let Ok(event) = serde_json::from_str::<WorkerPreviewFinished>(text.as_str()) {
                                 if event.kind != WorkerPreviewEventKind::PreviewFinished
                                     || event.protocol_version != WORKER_PROTOCOL_VERSION
@@ -354,7 +433,171 @@ impl WorkerCommandDispatcher {
                 "worker control session ended before preview completion",
             )));
         }
+        for (_, completion) in discoveries {
+            let _ = completion.send(Err(session_error(
+                "worker_session_ended",
+                "worker control session ended before Zephyr discovery completed",
+            )));
+        }
+        for (_, (_, completion)) in gpio_queries {
+            let _ = completion.send(Err(session_error("worker_session_ended", "worker control session ended before GPIO status completed")));
+        }
         self.unregister_session(worker_id, session.session_id).await;
+    }
+
+    pub(crate) async fn gpio_monitor(&self, identity: PipelineSourceIdentity) -> PortResult<Option<GpioMonitorSnapshot>> {
+        let (worker_id, session_id, commands) = {
+            let sessions = self.sessions.lock().await;
+            if sessions.len() != 1 {
+                return Err(session_error("gpio_monitor_worker_unavailable", "GPIO monitoring requires exactly one connected worker"));
+            }
+            let (worker_id, session) = sessions.iter().next().expect("one session");
+            if !session.gpio_monitor {
+                return Err(session_error("gpio_monitor_worker_unsupported", "The connected worker does not support GPIO monitoring"));
+            }
+            (*worker_id, session.session_id, session.commands.clone())
+        };
+        if !self.is_current_session(worker_id, session_id).await? {
+            return Err(session_error("worker_session_replaced", "worker control session was replaced"));
+        }
+        let query_id = Uuid::new_v4();
+        let query = WorkerGpioMonitor {
+            kind: WorkerGpioMonitorKind::GpioMonitor,
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            worker_id,
+            query_id,
+            identity,
+        };
+        let message = serde_json::to_string(&query)
+            .map_err(|error| session_error("invalid_gpio_monitor_command", error.to_string()))?;
+        let (completion, completed) = oneshot::channel();
+        commands.try_send(PendingCommand::GpioMonitor { query_id, identity, message, completion })
+            .map_err(command_queue_error)?;
+        let result = tokio::time::timeout(Duration::from_secs(5), completed).await
+            .map_err(|_| session_error("gpio_monitor_timeout", "worker GPIO status did not complete in time"))?
+            .map_err(|_| session_error("worker_session_ended", "worker GPIO status was interrupted"))??;
+        if !self.is_current_session(worker_id, session_id).await? {
+            return Err(session_error("worker_session_replaced", "worker control session was replaced during GPIO status"));
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn discover_zephyr(
+        &self,
+        bind_address: std::net::IpAddr,
+        port: u16,
+        sender_address: std::net::IpAddr,
+    ) -> PortResult<ZephyrDiscoveredIdentity> {
+        let (worker_id, session_id, commands) = {
+            let sessions = self.sessions.lock().await;
+            if sessions.len() != 1 {
+                return Err(session_error(
+                    "zephyr_discovery_worker_unavailable",
+                    "Discovery requires exactly one connected worker; select a worker when multi-worker discovery is supported",
+                ));
+            }
+            let (worker_id, session) = sessions.iter().next().expect("one session");
+            if !session.zephyr_discovery {
+                return Err(session_error(
+                    "zephyr_discovery_worker_unsupported",
+                    "The connected worker does not support Zephyr discovery",
+                ));
+            }
+            (*worker_id, session.session_id, session.commands.clone())
+        };
+        if !self.is_current_session(worker_id, session_id).await? {
+            return Err(session_error(
+                "worker_session_replaced",
+                "worker control session was replaced",
+            ));
+        }
+        let discovery_id = Uuid::new_v4();
+        let control = WorkerZephyrDiscovery {
+            kind: WorkerZephyrDiscoveryKind::ZephyrDiscover,
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            worker_id,
+            discovery_id,
+            bind_address,
+            port,
+            sender_address,
+        };
+        let message = serde_json::to_string(&control)
+            .map_err(|error| session_error("invalid_zephyr_discovery_command", error.to_string()))?;
+        let (completion, completed) = oneshot::channel();
+        commands
+            .try_send(PendingCommand::ZephyrDiscovery {
+                discovery_id,
+                message,
+                completion,
+            })
+            .map_err(command_queue_error)?;
+        let event = tokio::time::timeout(Duration::from_secs(15), completed)
+            .await
+            .map_err(|_| {
+                session_error(
+                    "zephyr_discovery_timeout",
+                    "worker discovery did not complete in time",
+                )
+            })?
+            .map_err(|_| session_error("worker_session_ended", "worker discovery was interrupted"))??;
+        if !self.is_current_session(worker_id, session_id).await? {
+            return Err(session_error(
+                "worker_session_replaced",
+                "worker control session was replaced during discovery",
+            ));
+        }
+        match (event.identity, event.error_code, event.error_message) {
+            (Some(identity), None, None) => Ok(identity),
+            (None, Some(code), Some(message)) => Err(session_error(
+                "zephyr_discovery_failed",
+                format!("{code}: {message}"),
+            )),
+            _ => Err(session_error(
+                "invalid_zephyr_discovery_result",
+                "worker discovery result was invalid",
+            )),
+        }
+    }
+
+    fn valid_gpio_snapshot(snapshot: &GpioMonitorSnapshot, identity: PipelineSourceIdentity) -> bool {
+        snapshot.source_id == identity.source_id
+            && snapshot.source_revision == identity.source_revision
+            && !snapshot.instance_id.is_nil()
+            && snapshot.recent_events.len() <= 32
+            && snapshot.logical_mask.is_none_or(|mask| mask <= 0x1f)
+            && match snapshot.state {
+                GpioMonitorState::Healthy => snapshot.logical_mask.is_some() && snapshot.last_received_at.is_some(),
+                GpioMonitorState::Warning => snapshot.logical_mask.is_none() || snapshot.last_received_at.is_some(),
+                GpioMonitorState::Awaiting | GpioMonitorState::Stale | GpioMonitorState::Disabled => snapshot.logical_mask.is_none(),
+            }
+            && snapshot.recent_events.iter().all(|event| event.source_id == identity.source_id)
+            && snapshot.last_packet_fields.as_ref().is_none_or(|fields| {
+                fields.group_field_offset.is_none_or(|offset| {
+                    (1..=7).contains(&offset)
+                        && fields.expected_provider_fields[usize::from(offset - 1)].is_some()
+                })
+            })
+            && snapshot.software_outputs.as_ref().is_none_or(|outputs| {
+                let mut used = 0u8;
+                let valid_mapping = outputs.mapping.into_iter().flatten().all(|pin| {
+                    if pin >= 5 || used & (1 << pin) != 0 {
+                        return false;
+                    }
+                    used |= 1 << pin;
+                    true
+                });
+                valid_mapping && used != 0
+                    && outputs.states.iter().enumerate().all(|(pin, state)| {
+                        state.is_none() || used & (1 << pin) != 0
+                    })
+                    && outputs.recent_actions.len() <= 32
+                    && outputs.recent_actions.iter().all(|action| {
+                        !action.source_event_id.is_nil()
+                            && action.input_pin < 5
+                            && outputs.mapping[usize::from(action.input_pin)] == Some(action.output_pin)
+                            && (!action.logical_state || action.observed_pulse_duration_ms.is_none())
+                    })
+            })
     }
 
     pub(crate) async fn discard_session(&self, session: WorkerControlSession) {

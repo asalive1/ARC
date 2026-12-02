@@ -162,6 +162,8 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
         Some(runtime) => runtime.configure_client(client).map_err(port_error)?,
         None => client,
     };
+    let client = client.with_assignment_recovery_gate();
+    let recovery_control = client.clone();
     let mut connection_status = client.connection_status();
     let mut control_task = tokio::spawn(run_control_sessions(client));
 
@@ -209,6 +211,7 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
                 worker.last_heartbeat = Utc::now();
                 registry.heartbeat(worker.clone()).await.map_err(port_error)?;
                 if connected {
+                    let recovery_generation = recovery_control.assignment_recovery_generation();
                     reconcile_runtime_assignments(
                         &assignments,
                         &pool,
@@ -217,6 +220,7 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
                     )
                     .await
                     .map_err(port_error)?;
+                    recovery_control.confirm_assignment_recovery(recovery_generation);
                 }
             }
             _ = heartbeat.tick() => {

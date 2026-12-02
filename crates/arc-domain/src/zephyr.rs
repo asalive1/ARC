@@ -11,6 +11,7 @@ pub enum ZephyrParseError {
     PayloadTooShort,
     InvalidAdtsFrame,
     InvalidGpioPayload,
+    InvalidGpioField { offset: u8, expected: u8, actual: u8 },
     AdtsBufferOverflow,
 }
 
@@ -102,6 +103,18 @@ pub struct AdtsProfile {
     pub expected_sample_rate_hz: u32,
     pub expected_channels: u8,
     pub max_reassembly_bytes: usize,
+    #[serde(default = "default_bitrate_warning_min_kbps")]
+    pub bitrate_warning_min_kbps: u32,
+    #[serde(default = "default_bitrate_warning_max_kbps")]
+    pub bitrate_warning_max_kbps: u32,
+}
+
+fn default_bitrate_warning_min_kbps() -> u32 {
+    96
+}
+
+fn default_bitrate_warning_max_kbps() -> u32 {
+    160
 }
 
 impl Default for AdtsProfile {
@@ -110,6 +123,8 @@ impl Default for AdtsProfile {
             expected_sample_rate_hz: 48_000,
             expected_channels: 2,
             max_reassembly_bytes: 65_536,
+            bitrate_warning_min_kbps: default_bitrate_warning_min_kbps(),
+            bitrate_warning_max_kbps: default_bitrate_warning_max_kbps(),
         }
     }
 }
@@ -146,10 +161,16 @@ pub fn scan_adts(payload: &[u8]) -> Vec<AdtsFrame> {
     frames
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AdtsReassembler {
     buffer: Vec<u8>,
     max_bytes: usize,
+}
+
+impl Default for AdtsReassembler {
+    fn default() -> Self {
+        Self::with_max_bytes(AdtsProfile::default().max_reassembly_bytes)
+    }
 }
 
 impl AdtsReassembler {
@@ -165,7 +186,17 @@ impl AdtsReassembler {
         sequence: u16,
         previous_sequence: Option<u16>,
         payload: &[u8],
-    ) -> Result<Vec<AdtsFrame>, ZephyrParseError> {
+    ) -> Result<Vec<Vec<u8>>, ZephyrParseError> {
+        self.push_with_offsets(sequence, previous_sequence, payload)
+            .map(|(frames, _)| frames.into_iter().map(|(_, frame)| frame).collect())
+    }
+
+    pub fn push_with_offsets(
+        &mut self,
+        sequence: u16,
+        previous_sequence: Option<u16>,
+        payload: &[u8],
+    ) -> Result<(Vec<(usize, Vec<u8>)>, usize), ZephyrParseError> {
         if previous_sequence.is_some_and(|previous| sequence.wrapping_sub(previous) != 1) {
             self.buffer.clear();
         }
@@ -174,12 +205,47 @@ impl AdtsReassembler {
             return Err(ZephyrParseError::AdtsBufferOverflow);
         }
         self.buffer.extend_from_slice(payload);
-        let complete = scan_adts(&self.buffer);
-        if let Some(last) = complete.last() {
-            let consumed = last.offset.saturating_add(last.length);
-            self.buffer.drain(..consumed);
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        while offset + 1 < self.buffer.len() {
+            if self.buffer[offset] != 0xff || self.buffer[offset + 1] & 0xf6 != 0xf0 {
+                offset += 1;
+                continue;
+            }
+            if self.buffer.len() - offset < 7 {
+                break;
+            }
+            let length = (((self.buffer[offset + 3] & 0x03) as usize) << 11)
+                | ((self.buffer[offset + 4] as usize) << 3)
+                | ((self.buffer[offset + 5] >> 5) as usize);
+            let header_length = if self.buffer[offset + 1] & 1 != 0 {
+                7
+            } else {
+                9
+            };
+            if length < header_length {
+                offset += 1;
+                continue;
+            }
+            if self.buffer.len() - offset < length {
+                break;
+            }
+            frames.push((offset, self.buffer[offset..offset + length].to_vec()));
+            offset += length;
         }
-        Ok(complete)
+        if offset < self.buffer.len() && self.buffer[offset] != 0xff {
+            offset += 1;
+        }
+        self.buffer.drain(..offset);
+        Ok((frames, offset))
+    }
+
+    pub fn pending(&self) -> &[u8] {
+        &self.buffer
+    }
+
+    pub fn clear(&mut self) {
+        self.buffer.clear();
     }
 }
 
@@ -191,11 +257,14 @@ pub struct ZephyrGpioProfile {
     pub mask_offset: usize,
     pub enabled_mask: u32,
     pub active_low: bool,
+    pub expected_provider_fields: [Option<u8>; 7],
+    pub group_field_offset: Option<u8>,
     pub heartbeat_warning_ms: u64,
     pub heartbeat_stale_ms: u64,
     pub transition_debounce_ms: u64,
     pub timing_mode: ZephyrTimingMode,
     pub timing_offset_ms: i64,
+    pub software_output_pins: Option<[Option<u8>; 5]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -214,11 +283,14 @@ impl Default for ZephyrGpioProfile {
             mask_offset: 10,
             enabled_mask: 0x1f,
             active_low: true,
+            expected_provider_fields: [None; 7],
+            group_field_offset: None,
             heartbeat_warning_ms: 10_000,
             heartbeat_stale_ms: 15_000,
             transition_debounce_ms: 0,
             timing_mode: ZephyrTimingMode::DecodedPlayout,
             timing_offset_ms: 0,
+            software_output_pins: None,
         }
     }
 }
@@ -234,10 +306,23 @@ pub fn parse_gpio_payload(
     profile: &ZephyrGpioProfile,
 ) -> Result<GpioState, ZephyrParseError> {
     if payload.len() != profile.payload_length
+        || payload.len() < 10
         || profile.payload_length < profile.mask_offset.saturating_add(3)
         || profile.mask_offset > payload.len().saturating_sub(3)
     {
         return Err(ZephyrParseError::InvalidGpioPayload);
+    }
+    for (index, expected) in profile.expected_provider_fields.iter().enumerate() {
+        let actual = payload[index + 1];
+        if let Some(expected) = expected {
+            if actual != *expected {
+                return Err(ZephyrParseError::InvalidGpioField {
+                    offset: (index + 1) as u8,
+                    expected: *expected,
+                    actual,
+                });
+            }
+        }
     }
     let raw_mask = u32::from_be_bytes([
         0,
@@ -360,6 +445,10 @@ pub struct GpioPulseTracker {
 }
 
 impl GpioPulseTracker {
+    pub fn reset(&mut self) {
+        self.active_on_ms = [None; 5];
+    }
+
     pub fn observe(&mut self, transitions: &[GpioTransition], now_ms: u64) -> Vec<GpioPulse> {
         let mut pulses = Vec::new();
         for transition in transitions {
@@ -571,7 +660,46 @@ mod tests {
             .is_empty());
         let gap = reassembler.push(12, Some(10), &[0; 32]).unwrap();
         assert!(gap.is_empty());
-        assert_eq!(reassembler.buffer.len(), 32);
+        assert!(reassembler.buffer.is_empty());
+    }
+
+    #[test]
+    fn adts_reassembly_emits_fragmented_and_multiple_frames() {
+        let frame = [0xff, 0xf1, 0x4c, 0x80, 0x01, 0x3f, 0xfc, 1, 2];
+        let mut reassembler = AdtsReassembler::with_max_bytes(128);
+        assert!(reassembler
+            .push(65535, None, &frame[..1])
+            .unwrap()
+            .is_empty());
+        assert!(reassembler
+            .push(0, Some(65535), &frame[1..7])
+            .unwrap()
+            .is_empty());
+        let mut last = frame[7..].to_vec();
+        last.extend_from_slice(&frame);
+        assert_eq!(
+            reassembler.push(1, Some(0), &last).unwrap(),
+            vec![frame.to_vec(), frame.to_vec()]
+        );
+    }
+
+    #[test]
+    fn adts_reassembly_resynchronizes_after_gap_and_overflow() {
+        let frame = [0xff, 0xf1, 0x4c, 0x80, 0x01, 0x3f, 0xfc, 1, 2];
+        let mut reassembler = AdtsReassembler::with_max_bytes(16);
+        assert!(reassembler.push(1, None, &frame[..7]).unwrap().is_empty());
+        assert_eq!(
+            reassembler.push(3, Some(1), &frame).unwrap(),
+            vec![frame.to_vec()]
+        );
+        assert_eq!(
+            reassembler.push(4, Some(3), &[0; 17]),
+            Err(ZephyrParseError::AdtsBufferOverflow)
+        );
+        assert_eq!(
+            reassembler.push(5, Some(4), &frame).unwrap(),
+            vec![frame.to_vec()]
+        );
     }
 
     #[test]
@@ -591,6 +719,27 @@ mod tests {
                 logical_on: true,
             }]
         );
+    }
+
+    #[test]
+    fn gpio_checks_only_configured_provider_bytes_and_leaves_opaque_bytes_unchecked() {
+        let payload = [0x19, 0, 0, 0, 1, 0, 0, 0x34, 0x7d, 4, 0, 0, 0x1f];
+        let mut profile = ZephyrGpioProfile::default();
+        profile.expected_provider_fields[3] = Some(1);
+        profile.expected_provider_fields[6] = Some(0x34);
+        profile.group_field_offset = Some(7);
+        assert!(parse_gpio_payload(&payload, &profile).is_ok());
+        let mut different_opaque = payload;
+        different_opaque[0] = 0xff;
+        different_opaque[8] = 0;
+        different_opaque[9] = 0;
+        assert!(parse_gpio_payload(&different_opaque, &profile).is_ok());
+        profile.expected_provider_fields[6] = Some(0x35);
+        assert_eq!(
+            parse_gpio_payload(&payload, &profile),
+            Err(ZephyrParseError::InvalidGpioField { offset: 7, expected: 0x35, actual: 0x34 })
+        );
+        assert_eq!(parse_gpio_payload(&payload[..9], &profile), Err(ZephyrParseError::InvalidGpioPayload));
     }
 
     #[test]
@@ -671,6 +820,9 @@ mod tests {
                 off_ms: 590
             }]
         );
+        tracker.observe(&on, 600);
+        tracker.reset();
+        assert!(tracker.observe(&off, 900).is_empty());
     }
 
     #[test]

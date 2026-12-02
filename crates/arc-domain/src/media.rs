@@ -1,9 +1,9 @@
 use std::{error::Error, fmt, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
+use crate::zephyr::{AdtsProfile, ZephyrGpioProfile};
 
 use crate::worker::{PipelineRequirements, Platform};
-use crate::zephyr::{AdtsProfile, ZephyrGpioProfile};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
@@ -44,9 +44,24 @@ pub enum SourceMediaProfile {
         gpio_payload_type: u8,
         audio_ssrc: u32,
         gpio_ssrc: u32,
+        #[serde(default)]
+        auto_relearn_identity: bool,
+        #[serde(default = "default_zephyr_audio_buffer_ms")]
+        audio_buffer_ms: u32,
         adts: AdtsProfile,
         gpio: ZephyrGpioProfile,
     },
+    ZephyrConnectTcp {
+        interface_id: String,
+        bind_address: IpAddr,
+        port: u16,
+        allowed_source_address: IpAddr,
+        adts: AdtsProfile,
+    },
+}
+
+fn default_zephyr_audio_buffer_ms() -> u32 {
+    500
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -89,6 +104,7 @@ pub enum MediaPath {
     RtpMp2tToSrtMpegTs,
     SrtMpegTsToSrtMpegTs,
     ZephyrConnectRtpToRtpL16,
+    ZephyrConnectTcpToRtpL16,
 }
 
 impl SourceMediaProfile {
@@ -100,6 +116,7 @@ impl SourceMediaProfile {
             Self::RtpL16 { .. } => "rtp_l16",
             Self::RtpL24 { .. } => "rtp_l24",
             Self::ZephyrConnectRtp { .. } => "zephyr_connect_rtp",
+            Self::ZephyrConnectTcp { .. } => "zephyr_connect_tcp",
         }
     }
 }
@@ -123,6 +140,7 @@ impl MediaPath {
             Self::RtpMp2tToSrtMpegTs => "rtp_mp2t_to_srt_mpeg_ts",
             Self::SrtMpegTsToSrtMpegTs => "srt_mpeg_ts_to_srt_mpeg_ts",
             Self::ZephyrConnectRtpToRtpL16 => "zephyr_connect_rtp_to_rtp_l16",
+            Self::ZephyrConnectTcpToRtpL16 => "zephyr_connect_tcp_to_rtp_l16",
         }
     }
 }
@@ -182,6 +200,10 @@ pub fn plan_media_path(
             SourceMediaProfile::ZephyrConnectRtp { .. },
             DestinationMediaProfile::RtpL16 { .. },
         ) => Ok(MediaPath::ZephyrConnectRtpToRtpL16),
+        (
+            SourceMediaProfile::ZephyrConnectTcp { .. },
+            DestinationMediaProfile::RtpL16 { .. },
+        ) => Ok(MediaPath::ZephyrConnectTcpToRtpL16),
         _ => Err(MediaProfileError::UnsupportedConversion),
     }
 }
@@ -228,6 +250,14 @@ pub fn estimate_pipeline_requirements(
             Some(48_000 * 2 * 16),
             ["aac-lc".to_owned()].into_iter().collect(),
             ["zephyr_gpio".to_owned()].into_iter().collect(),
+        ),
+        MediaPath::ZephyrConnectTcpToRtpL16 => (
+            None,
+            Default::default(),
+            None,
+            Some(48_000 * 2 * 16),
+            ["aac-lc".to_owned()].into_iter().collect(),
+            Default::default(),
         ),
     };
     Ok(PipelineEstimate {
@@ -276,8 +306,12 @@ pub fn validate_source_profile(source: &SourceMediaProfile) -> Result<(), MediaP
             interface_id,
             port,
             allowed_source_port,
+            allowed_source_address,
+            bind_address,
+            auto_relearn_identity,
             audio_payload_type,
             gpio_payload_type,
+            audio_buffer_ms,
             adts,
             gpio,
             ..
@@ -285,15 +319,60 @@ pub fn validate_source_profile(source: &SourceMediaProfile) -> Result<(), MediaP
             if interface_id.trim().is_empty()
                 || *port == 0
                 || *allowed_source_port == 0
+                || (*auto_relearn_identity
+                    && (allowed_source_address.is_unspecified()
+                        || allowed_source_address.is_multicast()
+                        || allowed_source_address.is_ipv4() != bind_address.is_ipv4()))
                 || *audio_payload_type != 99
                 || *gpio_payload_type != 25
+                || *audio_buffer_ms > 5_000
                 || adts.expected_sample_rate_hz != 48_000
                 || adts.expected_channels != 2
+                || !(7..=65_536).contains(&adts.max_reassembly_bytes)
+                || !valid_bitrate_warning_range(adts)
                 || gpio.payload_length != 13
                 || gpio.mask_offset != 10
                 || gpio.enabled_mask != 0x1f
+                || gpio.group_field_offset.is_some_and(|offset| {
+                    !(1..=7).contains(&offset)
+                        || gpio.expected_provider_fields[usize::from(offset.saturating_sub(1))].is_none()
+                })
                 || gpio.heartbeat_warning_ms == 0
                 || gpio.heartbeat_stale_ms <= gpio.heartbeat_warning_ms
+                || gpio.software_output_pins.is_some_and(|pins| {
+                    let mut used = 0u8;
+                    for pin in pins.into_iter().flatten() {
+                        if pin >= 5 || used & (1 << pin) != 0 {
+                            return true;
+                        }
+                        used |= 1 << pin;
+                    }
+                    used == 0
+                        || gpio.timing_offset_ms < -5_000
+                        || gpio.timing_offset_ms > 5_000
+                })
+            {
+                Err(MediaProfileError::InvalidZephyrProfile)
+            } else {
+                Ok(())
+            }
+        }
+        SourceMediaProfile::ZephyrConnectTcp {
+            interface_id,
+            bind_address,
+            port,
+            allowed_source_address,
+            adts,
+        } => {
+            if interface_id.trim().is_empty()
+                || *port == 0
+                || allowed_source_address.is_unspecified()
+                || allowed_source_address.is_multicast()
+                || allowed_source_address.is_ipv4() != bind_address.is_ipv4()
+                || adts.expected_sample_rate_hz != 48_000
+                || adts.expected_channels != 2
+                || !(7..=65_536).contains(&adts.max_reassembly_bytes)
+                || !valid_bitrate_warning_range(adts)
             {
                 Err(MediaProfileError::InvalidZephyrProfile)
             } else {
@@ -301,6 +380,12 @@ pub fn validate_source_profile(source: &SourceMediaProfile) -> Result<(), MediaP
             }
         }
     }
+}
+
+fn valid_bitrate_warning_range(adts: &AdtsProfile) -> bool {
+    adts.bitrate_warning_min_kbps > 0
+        && adts.bitrate_warning_min_kbps <= adts.bitrate_warning_max_kbps
+        && adts.bitrate_warning_max_kbps <= 1_000_000
 }
 
 pub fn validate_destination_profile(
@@ -328,6 +413,7 @@ pub fn validate_destination_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zephyr::ZephyrTimingMode;
 
     #[test]
     fn plans_mpeg_ts_rtp_to_srt_as_pass_through() {
@@ -510,6 +596,8 @@ mod tests {
             gpio_payload_type: 25,
             audio_ssrc: 0x00518c3b,
             gpio_ssrc: 0x00547420,
+            auto_relearn_identity: false,
+            audio_buffer_ms: 500,
             adts: crate::zephyr::AdtsProfile::default(),
             gpio: crate::zephyr::ZephyrGpioProfile::default(),
         };
@@ -520,10 +608,125 @@ mod tests {
         };
 
         assert_eq!(validate_source_profile(&source), Ok(()));
+        for (buffer, valid) in [(0, true), (5_000, true), (5_001, false)] {
+            let mut configured = source.clone();
+            if let SourceMediaProfile::ZephyrConnectRtp { audio_buffer_ms, .. } = &mut configured {
+                *audio_buffer_ms = buffer;
+            }
+            assert_eq!(validate_source_profile(&configured).is_ok(), valid);
+        }
         assert_eq!(
             plan_media_path(&source, &destination),
             Ok(MediaPath::ZephyrConnectRtpToRtpL16)
         );
+        for max_bytes in [0, 6, 65_537] {
+            let mut invalid = source.clone();
+            if let SourceMediaProfile::ZephyrConnectRtp { adts, .. } = &mut invalid {
+                adts.max_reassembly_bytes = max_bytes;
+            }
+            for (min, max) in [(0, 160), (161, 160), (96, 1_000_001)] {
+                let mut invalid = source.clone();
+                if let SourceMediaProfile::ZephyrConnectRtp { adts, .. } = &mut invalid {
+                    adts.bitrate_warning_min_kbps = min;
+                    adts.bitrate_warning_max_kbps = max;
+                }
+                assert_eq!(
+                    validate_source_profile(&invalid),
+                    Err(MediaProfileError::InvalidZephyrProfile)
+                );
+            }
+            assert_eq!(
+                validate_source_profile(&invalid),
+                Err(MediaProfileError::InvalidZephyrProfile)
+            );
+        }
+        let mut invalid_sender = source.clone();
+        if let SourceMediaProfile::ZephyrConnectRtp {
+            allowed_source_address,
+            auto_relearn_identity,
+            ..
+        } = &mut invalid_sender
+        {
+            *allowed_source_address = IpAddr::from([0, 0, 0, 0]);
+            *auto_relearn_identity = true;
+        }
+        assert_eq!(
+            validate_source_profile(&invalid_sender),
+            Err(MediaProfileError::InvalidZephyrProfile)
+        );
+        let mut mapped = source.clone();
+        if let SourceMediaProfile::ZephyrConnectRtp { gpio, .. } = &mut mapped {
+            gpio.software_output_pins = Some([Some(3), None, Some(1), None, None]);
+            gpio.timing_mode = ZephyrTimingMode::Arrival;
+        }
+        assert_eq!(validate_source_profile(&mapped), Ok(()));
+        for pins in [
+            [Some(3), Some(3), None, None, None],
+            [Some(5), None, None, None, None],
+            [None; 5],
+        ] {
+            let mut invalid = mapped.clone();
+            if let SourceMediaProfile::ZephyrConnectRtp { gpio, .. } = &mut invalid {
+                gpio.software_output_pins = Some(pins);
+            }
+            assert_eq!(validate_source_profile(&invalid), Err(MediaProfileError::InvalidZephyrProfile));
+        }
+        for mode in [ZephyrTimingMode::DecodedPlayout, ZephyrTimingMode::RtpTimestamp, ZephyrTimingMode::ConfiguredOffset] {
+            let mut synchronized = mapped.clone();
+            if let SourceMediaProfile::ZephyrConnectRtp { gpio, .. } = &mut synchronized {
+                gpio.timing_mode = mode;
+            }
+            assert_eq!(validate_source_profile(&synchronized), Ok(()));
+        }
+        for offset in [-5_001, 5_001] {
+            let mut invalid = mapped.clone();
+            if let SourceMediaProfile::ZephyrConnectRtp { gpio, .. } = &mut invalid {
+                gpio.timing_mode = ZephyrTimingMode::ConfiguredOffset;
+                gpio.timing_offset_ms = offset;
+            }
+            assert_eq!(validate_source_profile(&invalid), Err(MediaProfileError::InvalidZephyrProfile));
+        }
+        let mut debounced = mapped.clone();
+        if let SourceMediaProfile::ZephyrConnectRtp { gpio, .. } = &mut debounced {
+            gpio.transition_debounce_ms = 1;
+        }
+        assert_eq!(validate_source_profile(&debounced), Ok(()));
+        for offset in [0, 7, 8] {
+            let mut invalid = mapped.clone();
+            if let SourceMediaProfile::ZephyrConnectRtp { gpio, .. } = &mut invalid {
+                gpio.group_field_offset = Some(offset);
+            }
+            assert_eq!(validate_source_profile(&invalid), Err(MediaProfileError::InvalidZephyrProfile));
+        }
+        let mut validated_group = mapped.clone();
+        if let SourceMediaProfile::ZephyrConnectRtp { gpio, .. } = &mut validated_group {
+            gpio.group_field_offset = Some(7);
+            gpio.expected_provider_fields[6] = Some(0x34);
+        }
+        assert_eq!(validate_source_profile(&validated_group), Ok(()));
+    }
+
+    #[test]
+    fn tcp_zephyr_requires_unicast_sender_and_plans_audio_without_gpio() {
+        let mut source = SourceMediaProfile::ZephyrConnectTcp {
+            interface_id: "audio".to_owned(),
+            bind_address: IpAddr::from([0, 0, 0, 0]),
+            port: 9150,
+            allowed_source_address: IpAddr::from([192, 168, 50, 149]),
+            adts: crate::zephyr::AdtsProfile::default(),
+        };
+        let destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::from([127, 0, 0, 1]),
+            port: 5004,
+            payload_type: 96,
+        };
+        let estimate = estimate_pipeline_requirements(&source, &destination).unwrap();
+        assert_eq!(estimate.media_path, MediaPath::ZephyrConnectTcpToRtpL16);
+        assert!(estimate.requirements.signal_parsers.is_empty());
+        if let SourceMediaProfile::ZephyrConnectTcp { allowed_source_address, .. } = &mut source {
+            *allowed_source_address = IpAddr::from([0, 0, 0, 0]);
+        }
+        assert_eq!(validate_source_profile(&source), Err(MediaProfileError::InvalidZephyrProfile));
     }
 
     #[test]

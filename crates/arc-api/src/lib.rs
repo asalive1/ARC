@@ -167,6 +167,8 @@ pub fn router_with_database_and_worker_dispatcher(
     dispatcher: Arc<WorkerCommandDispatcher>,
 ) -> Router {
     let routes = database_routes()
+        .route("/api/v1/sources/zephyr-discovery", post(discover_zephyr))
+        .route("/api/v1/sources/{source_id}/gpio-monitor", get(gpio_monitor))
         .route(
             "/api/v1/assignments/{assignment_id}/start",
             post(start_assignment),
@@ -194,6 +196,8 @@ pub fn router_with_database_worker_dispatcher_and_admin_auth(
 ) -> Router {
     let preview_broker = preview::PreviewBroker::new();
     let protected = database_routes()
+        .route("/api/v1/sources/zephyr-discovery", post(discover_zephyr))
+        .route("/api/v1/sources/{source_id}/gpio-monitor", get(gpio_monitor))
         .route(
             "/api/v1/assignments/{assignment_id}/start",
             post(start_assignment),
@@ -1628,8 +1632,20 @@ async fn handle_worker_control(
         return;
     }
 
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WorkerHelloCapabilities {
+        #[serde(default)]
+        zephyr_discovery: bool,
+        #[serde(default)]
+        gpio_monitor: bool,
+    }
+    let Ok(capabilities) = serde_json::from_str::<WorkerHelloCapabilities>(text.as_str()) else {
+        close_worker_control(&mut socket, "invalid worker capabilities").await;
+        return;
+    };
     let session = match &dispatcher {
-        Some(dispatcher) => match dispatcher.start_session(worker_id, hello.process_incarnation).await {
+        Some(dispatcher) => match dispatcher.start_session(worker_id, hello.process_incarnation, capabilities.zephyr_discovery, capabilities.gpio_monitor).await {
             Ok(session) => Some(session),
             Err(error) => {
                 tracing::error!(%worker_id, code = error.code, message = %error.message, "failed to register worker control session lease");
@@ -1752,6 +1768,74 @@ async fn capabilities() -> Json<Value> {
         "apiVersion": "1.0",
         "workers": []
     }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ZephyrDiscoveryRequest {
+    bind_address: std::net::IpAddr,
+    port: u16,
+    sender_address: std::net::IpAddr,
+}
+
+async fn discover_zephyr(
+    Extension(dispatcher): Extension<Arc<WorkerCommandDispatcher>>,
+    Json(request): Json<ZephyrDiscoveryRequest>,
+) -> Result<Json<arc_worker::ZephyrDiscoveredIdentity>, ApiError> {
+    if request.port == 0
+        || request.sender_address.is_unspecified()
+        || request.sender_address.is_multicast()
+        || request.bind_address.is_ipv4() != request.sender_address.is_ipv4()
+    {
+        return Err(ApiError::invalid_request(
+            "A receiving port and a specific sender IP of the same address family are required",
+        ));
+    }
+    dispatcher
+        .discover_zephyr(request.bind_address, request.port, request.sender_address)
+        .await
+        .map(Json)
+        .map_err(|error| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: error.code,
+            message: error.message,
+        })
+}
+
+async fn gpio_monitor(
+    Path(source_id): Path<Uuid>,
+    Extension(pool): Extension<PgPool>,
+    Extension(dispatcher): Extension<Arc<WorkerCommandDispatcher>>,
+) -> Result<Json<Value>, ApiError> {
+    let revision: Option<i64> = sqlx::query_scalar("SELECT current_revision FROM sources WHERE id = $1")
+        .bind(source_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| ApiError::database("read source revision", error))?;
+    let revision = revision.ok_or_else(|| ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "not_found",
+        message: "The requested source does not exist".to_owned(),
+    })?;
+    let identity = arc_application::PipelineSourceIdentity { source_id, source_revision: revision };
+    let snapshot = dispatcher.gpio_monitor(identity).await.map_err(|error| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: error.code,
+        message: error.message,
+    })?;
+    let current: Option<i64> = sqlx::query_scalar("SELECT current_revision FROM sources WHERE id = $1")
+        .bind(source_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|error| ApiError::database("read source revision", error))?;
+    if current != Some(revision) {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            code: "stale_resource_revision",
+            message: "The source changed while GPIO status was being read".to_owned(),
+        });
+    }
+    Ok(Json(json!({ "snapshot": snapshot })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3116,7 +3200,7 @@ mod tests {
             Arc::new(PgAssignmentGenerationStore::new(pool.clone())),
             pool.clone(),
         );
-        let legacy = dispatcher.start_session(worker_id, None).await.unwrap();
+        let legacy = dispatcher.start_session(worker_id, None, false, false).await.unwrap();
         dispatcher.discard_session(legacy).await;
         let incarnation = Uuid::new_v4();
         sqlx::query(
@@ -3128,16 +3212,16 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert!(dispatcher.start_session(worker_id, None).await.is_err());
+        assert!(dispatcher.start_session(worker_id, None, false, false).await.is_err());
         assert!(dispatcher
-            .start_session(worker_id, Some(Uuid::new_v4()))
+            .start_session(worker_id, Some(Uuid::new_v4()), false, false)
             .await
             .is_err());
         let current = dispatcher
-            .start_session(worker_id, Some(incarnation))
+            .start_session(worker_id, Some(incarnation), false, false)
             .await
             .unwrap();
-        assert!(dispatcher.start_session(worker_id, None).await.is_err());
+        assert!(dispatcher.start_session(worker_id, None, false, false).await.is_err());
         assert!(dispatcher
             .is_current_session(worker_id, current.session_id)
             .await
@@ -3427,6 +3511,365 @@ mod tests {
         let event = tokio::time::timeout(std::time::Duration::from_secs(2), completion)
             .await.unwrap().unwrap().unwrap();
         assert_eq!(event.error_code.as_deref(), Some("preview_unsupported"));
+        socket.send(ClientMessage::Ping(vec![1].into())).await.unwrap();
+        assert_eq!(socket.next().await.unwrap().unwrap(), ClientMessage::Pong(vec![1].into()));
+        socket.close(None).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_zephyr_discovery_correlates_result_without_closing_session() {
+        let worker_id = Uuid::new_v4();
+        let (address, server, dispatcher, _) = start_worker_dispatch_server(worker_id).await;
+        let (mut socket, _) = connect_async(worker_websocket_request(
+            address, worker_id, "worker-secret", "https",
+        )).await.unwrap();
+        let hello = arc_shared::WorkerSessionHello {
+            kind: arc_shared::WorkerSessionMessageKind::Hello,
+            protocol_version: arc_shared::WORKER_PROTOCOL_VERSION,
+            worker_id,
+            process_incarnation: None,
+        };
+        let mut hello = serde_json::to_value(hello).unwrap();
+        hello["zephyrDiscovery"] = serde_json::json!(true);
+        socket.send(ClientMessage::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+        assert!(matches!(socket.next().await.unwrap().unwrap(), ClientMessage::Text(_)));
+        let task = tokio::spawn(async move {
+            dispatcher.discover_zephyr(
+                "127.0.0.1".parse().unwrap(), 9150, "127.0.0.2".parse().unwrap(),
+            ).await
+        });
+        let ClientMessage::Text(start) = socket.next().await.unwrap().unwrap() else {
+            panic!("expected Zephyr discovery command");
+        };
+        let start: arc_worker::WorkerZephyrDiscovery = serde_json::from_str(start.as_str()).unwrap();
+        assert_eq!(start.kind, arc_worker::WorkerZephyrDiscoveryKind::ZephyrDiscover);
+        assert_eq!(start.port, 9150);
+        let identity = arc_worker::ZephyrDiscoveredIdentity {
+            source_port: 55097, audio_ssrc: 123, gpio_ssrc: 456,
+        };
+        let event = arc_worker::WorkerZephyrDiscoveryFinished {
+            kind: arc_worker::WorkerZephyrDiscoveryKind::ZephyrDiscoveryFinished,
+            protocol_version: arc_shared::WORKER_PROTOCOL_VERSION,
+            worker_id,
+            discovery_id: start.discovery_id,
+            identity: Some(identity.clone()),
+            error_code: None,
+            error_message: None,
+        };
+        socket.send(ClientMessage::Text(serde_json::to_string(&event).unwrap().into())).await.unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), identity);
+        socket.send(ClientMessage::Ping(vec![1].into())).await.unwrap();
+        assert_eq!(socket.next().await.unwrap().unwrap(), ClientMessage::Pong(vec![1].into()));
+        socket.close(None).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gpio_monitor_queries_real_worker_and_respects_source_revision() {
+        use arc_application::{GpioMonitorSnapshot, GpioMonitorState, GpioPacketFields, MediaPipeline, PipelineObservation, PipelineSourceIdentity, PipelineSpecification, SoftwareGpioAction, SoftwareGpioSnapshot};
+
+        struct TestMedia(PipelineSourceIdentity);
+        #[async_trait::async_trait]
+        impl MediaPipeline for TestMedia {
+            async fn prepare(&self, _: &PipelineSpecification) -> PortResult<()> { Ok(()) }
+            async fn start(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+            async fn stop(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+            async fn observe(&self, _: Uuid) -> PortResult<PipelineObservation> {
+                Err(PortError { code: "test_unsupported", message: "not used".to_owned() })
+            }
+            fn supports_gpio_monitor(&self) -> bool { true }
+            fn gpio_monitor(&self, identity: PipelineSourceIdentity) -> PortResult<Option<GpioMonitorSnapshot>> {
+                Ok((identity == self.0).then(|| GpioMonitorSnapshot {
+                    source_id: identity.source_id, source_revision: identity.source_revision,
+                    instance_id: Uuid::new_v4(), state: GpioMonitorState::Stale,
+                    logical_mask: None, last_received_at: None, recent_events: Vec::new(), history_dropped: 0,
+                    last_packet_fields: Some(GpioPacketFields {
+                        received_at: Utc::now(), field0: 25, provider_fields: [0, 0, 0, 1, 0, 0, 2],
+                        expected_provider_fields: [None, None, None, None, None, None, Some(1)],
+                        group_field_offset: Some(7), opaque_8_9: 2, length_valid: true,
+                    }),
+                    software_outputs: Some(SoftwareGpioSnapshot {
+                        mapping: [Some(3), None, None, None, None], states: [None; 5],
+                        recent_actions: vec![SoftwareGpioAction {
+                            source_event_id: Uuid::new_v4(), input_pin: 0, output_pin: 3,
+                            logical_state: false, received_at: Utc::now(), applied_at: Utc::now(),
+                            observed_pulse_duration_ms: Some(480),
+                        }], history_dropped: 0,
+                    }),
+                }))
+            }
+        }
+        const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
+        let worker_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let store = Arc::new(TestAssignmentGenerationStore::default());
+        let dispatcher = Arc::new(WorkerCommandDispatcher::new(store.clone()));
+        let app = router_with_worker_dispatcher(
+            Arc::new(TestWorkerAuthenticator { worker_id, token: TOKEN, available: true }),
+            dispatcher.clone(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 3 };
+        let client = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint: format!("ws://{address}/api/v1/workers/control"),
+                ca_certificates_file: None, worker_id, bearer_token: TOKEN.to_owned(),
+                bearer_token_file: None, allow_insecure_loopback: true,
+            },
+            store, Arc::new(TestMedia(identity)),
+        ).unwrap();
+        let mut status = client.connection_status();
+        let worker = tokio::spawn(async move { client.run_session().await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !*status.borrow_and_update() { status.changed().await.unwrap(); }
+        }).await.unwrap();
+        let snapshot = dispatcher.gpio_monitor(identity).await.unwrap().unwrap();
+        assert_eq!(snapshot.state, GpioMonitorState::Stale);
+        assert_eq!(snapshot.logical_mask, None);
+        let fields = snapshot.last_packet_fields.as_ref().unwrap();
+        assert_eq!(fields.group_field_offset, Some(7));
+        assert_eq!(fields.provider_fields[6], 2);
+        let action = &snapshot.software_outputs.unwrap().recent_actions[0];
+        assert_eq!(action.output_pin, 3);
+        assert_eq!(action.observed_pulse_duration_ms, Some(480));
+        let other_revision = PipelineSourceIdentity { source_revision: 4, ..identity };
+        assert!(dispatcher.gpio_monitor(other_revision).await.unwrap().is_none());
+        worker.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database; set DATABASE_URL and run ignored tests"]
+    async fn gpio_monitor_http_checks_source_revision_and_reports_inactive() {
+        use arc_application::{GpioMonitorSnapshot, GpioMonitorState, MediaPipeline, PipelineObservation, PipelineSourceIdentity, PipelineSpecification, SoftwareGpioSnapshot};
+
+        struct TestMedia(PipelineSourceIdentity);
+        #[async_trait::async_trait]
+        impl MediaPipeline for TestMedia {
+            async fn prepare(&self, _: &PipelineSpecification) -> PortResult<()> { Ok(()) }
+            async fn start(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+            async fn stop(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+            async fn observe(&self, _: Uuid) -> PortResult<PipelineObservation> {
+                Err(PortError { code: "test_unsupported", message: "not used".to_owned() })
+            }
+            fn supports_gpio_monitor(&self) -> bool { true }
+            fn gpio_monitor(&self, identity: PipelineSourceIdentity) -> PortResult<Option<GpioMonitorSnapshot>> {
+                Ok((identity == self.0).then(|| GpioMonitorSnapshot {
+                    source_id: identity.source_id, source_revision: identity.source_revision,
+                    instance_id: Uuid::new_v4(), state: GpioMonitorState::Healthy,
+                    logical_mask: Some(1), last_received_at: Some(Utc::now()),
+                    recent_events: Vec::new(), history_dropped: 0, last_packet_fields: None,
+                    software_outputs: Some(SoftwareGpioSnapshot {
+                        mapping: [Some(3), None, None, None, None],
+                        states: [None, None, None, Some(true), None],
+                        recent_actions: Vec::new(), history_dropped: 0,
+                    }),
+                }))
+            }
+        }
+        const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
+        let pool = connect_postgres(&env::var("DATABASE_URL").unwrap()).await.unwrap();
+        migrate(&pool).await.unwrap();
+        let source = catalog::create_source(&pool, "GPIO monitor test", "zephyr_connect_rtp", json!({})).await.unwrap();
+        let identity = PipelineSourceIdentity { source_id: source.id, source_revision: 1 };
+        let worker_id = Uuid::new_v4();
+        let store = Arc::new(TestAssignmentGenerationStore::default());
+        let dispatcher = Arc::new(WorkerCommandDispatcher::new(store.clone()));
+        let app = router_with_database_and_worker_dispatcher(
+            pool.clone(), Arc::new(TestWorkerAuthenticator { worker_id, token: TOKEN, available: true }), dispatcher,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_app = app.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, server_app).await.unwrap() });
+        let client = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint: format!("ws://{address}/api/v1/workers/control"),
+                ca_certificates_file: None, worker_id, bearer_token: TOKEN.to_owned(),
+                bearer_token_file: None, allow_insecure_loopback: true,
+            },
+            store, Arc::new(TestMedia(identity)),
+        ).unwrap();
+        let mut status = client.connection_status();
+        let worker = tokio::spawn(async move { client.run_session().await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !*status.borrow_and_update() { status.changed().await.unwrap(); }
+        }).await.unwrap();
+        let response = app.clone().oneshot(Request::builder()
+            .uri(format!("/api/v1/sources/{}/gpio-monitor", source.id))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(value["snapshot"]["logicalMask"], 1);
+        assert_eq!(value["snapshot"]["sourceRevision"], 1);
+        assert_eq!(value["snapshot"]["softwareOutputs"]["mapping"][0], 3);
+        assert_eq!(value["snapshot"]["softwareOutputs"]["states"][3], true);
+        sqlx::query("INSERT INTO source_revisions (id, source_id, revision, lifecycle, configuration) VALUES ($1, $2, 2, 'draft', '{}'::jsonb)")
+            .bind(Uuid::new_v4()).bind(source.id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE sources SET current_revision = 2 WHERE id = $1")
+            .bind(source.id).execute(&pool).await.unwrap();
+        let inactive = app.clone().oneshot(Request::builder()
+            .uri(format!("/api/v1/sources/{}/gpio-monitor", source.id))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(inactive.status(), StatusCode::OK);
+        let inactive: Value = serde_json::from_slice(&to_bytes(inactive.into_body(), 65536).await.unwrap()).unwrap();
+        assert!(inactive["snapshot"].is_null());
+        let missing = app.oneshot(Request::builder()
+            .uri(format!("/api/v1/sources/{}/gpio-monitor", Uuid::new_v4()))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        worker.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gpio_monitor_rejects_response_from_replaced_worker_session() {
+        let worker_id = Uuid::new_v4();
+        let (address, server, dispatcher, _) = start_worker_dispatch_server(worker_id).await;
+        let hello = json!({
+            "kind": "hello", "protocolVersion": arc_shared::WORKER_PROTOCOL_VERSION,
+            "workerId": worker_id, "gpioMonitor": true
+        });
+        let (mut old, _) = connect_async(worker_websocket_request(
+            address, worker_id, "worker-secret", "https",
+        )).await.unwrap();
+        old.send(ClientMessage::Text(hello.to_string().into())).await.unwrap();
+        assert!(matches!(old.next().await.unwrap().unwrap(), ClientMessage::Text(_)));
+        let identity = arc_application::PipelineSourceIdentity {
+            source_id: Uuid::new_v4(), source_revision: 1,
+        };
+        let query = tokio::spawn({
+            let dispatcher = dispatcher.clone();
+            async move { dispatcher.gpio_monitor(identity).await }
+        });
+        assert!(matches!(old.next().await.unwrap().unwrap(), ClientMessage::Text(_)));
+        let (mut replacement, _) = connect_async(worker_websocket_request(
+            address, worker_id, "worker-secret", "https",
+        )).await.unwrap();
+        replacement.send(ClientMessage::Text(hello.to_string().into())).await.unwrap();
+        assert!(matches!(replacement.next().await.unwrap().unwrap(), ClientMessage::Text(_)));
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), query).await.unwrap().unwrap().unwrap_err();
+        assert!(matches!(error.code, "worker_session_ended" | "worker_session_replaced"));
+        replacement.close(None).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_http_request_observes_real_worker_udp_and_returns_identity() {
+        use arc_application::{MediaPipeline, PipelineObservation, PipelineSpecification};
+
+        struct TestMedia;
+        #[async_trait::async_trait]
+        impl MediaPipeline for TestMedia {
+            async fn prepare(&self, _: &PipelineSpecification) -> PortResult<()> { Ok(()) }
+            async fn start(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+            async fn stop(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+            async fn observe(&self, _: Uuid) -> PortResult<PipelineObservation> {
+                Err(PortError { code: "test_unsupported", message: "not used".to_owned() })
+            }
+        }
+        fn packet(pt: u8, ssrc: u32, payload: &[u8]) -> Vec<u8> {
+            let mut result = vec![0x80, pt, 0, 1, 0, 0, 0, 0];
+            result.extend_from_slice(&ssrc.to_be_bytes());
+            result.extend_from_slice(payload);
+            result
+        }
+
+        const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
+        let worker_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let store = Arc::new(TestAssignmentGenerationStore::default());
+        let dispatcher = Arc::new(WorkerCommandDispatcher::new(store.clone()));
+        let app = router_with_worker_dispatcher(
+            Arc::new(TestWorkerAuthenticator { worker_id, token: TOKEN, available: true }),
+            dispatcher.clone(),
+        )
+        .route("/api/v1/sources/zephyr-discovery", axum::routing::post(super::discover_zephyr))
+        .layer(axum::extract::Extension(dispatcher));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint: format!("ws://{address}/api/v1/workers/control"),
+                ca_certificates_file: None,
+                worker_id,
+                bearer_token: TOKEN.to_owned(),
+                bearer_token_file: None,
+                allow_insecure_loopback: true,
+            },
+            store,
+            Arc::new(TestMedia),
+        ).unwrap();
+        let mut status = client.connection_status();
+        let worker = tokio::spawn(async move { client.run_session().await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !*status.borrow_and_update() { status.changed().await.unwrap(); }
+        }).await.unwrap();
+
+        let reserved = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiving = reserved.local_addr().unwrap();
+        drop(reserved);
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender_port = sender.local_addr().unwrap().port();
+        let request = tokio::spawn(async move {
+            let body = json!({
+                "bindAddress": "127.0.0.1", "port": receiving.port(), "senderAddress": "127.0.0.1"
+            });
+            let request = Request::builder().method("POST")
+                .uri(format!("http://{address}/api/v1/sources/zephyr-discovery"))
+                .header("content-type", "application/json")
+                .body(body.to_string()).unwrap();
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "POST /api/v1/sources/zephyr-discovery HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                request.body().len(), request.body()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8(response).unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if tokio::net::UdpSocket::bind(receiving).await.is_err() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let frame = [0xff, 0xf1, 0x4c, 0x80, 0x01, 0x3f, 0xfc, 1, 2];
+        sender.send_to(&packet(99, 123, &frame), receiving).await.unwrap();
+        sender.send_to(&packet(25, 456, &[0; 13]), receiving).await.unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(15), request)
+            .await.unwrap().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let identity: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(identity, json!({ "sourcePort": sender_port, "audioSsrc": 123, "gpioSsrc": 456 }));
+        tokio::net::UdpSocket::bind(receiving).await.unwrap();
+        worker.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_does_not_send_unknown_commands_to_legacy_workers() {
+        let worker_id = Uuid::new_v4();
+        let (address, server, dispatcher, _) = start_worker_dispatch_server(worker_id).await;
+        let (mut socket, _) = connect_async(worker_websocket_request(
+            address, worker_id, "worker-secret", "https",
+        )).await.unwrap();
+        let hello = arc_shared::WorkerSessionHello {
+            kind: arc_shared::WorkerSessionMessageKind::Hello,
+            protocol_version: arc_shared::WORKER_PROTOCOL_VERSION,
+            worker_id,
+            process_incarnation: None,
+        };
+        socket.send(ClientMessage::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+        assert!(matches!(socket.next().await.unwrap().unwrap(), ClientMessage::Text(_)));
+        let error = dispatcher.discover_zephyr(
+            "127.0.0.1".parse().unwrap(), 9150, "127.0.0.2".parse().unwrap(),
+        ).await.unwrap_err();
+        assert_eq!(error.code, "zephyr_discovery_worker_unsupported");
         socket.send(ClientMessage::Ping(vec![1].into())).await.unwrap();
         assert_eq!(socket.next().await.unwrap().unwrap(), ClientMessage::Pong(vec![1].into()));
         socket.close(None).await.unwrap();
@@ -9092,6 +9535,29 @@ mod tests {
             .expect("response body reads");
         let value: Value = serde_json::from_slice(&body).expect("response is JSON");
         assert_eq!(value["mediaPath"], "rtp_l16_to_rtp_l16");
+    }
+
+    #[tokio::test]
+    async fn route_planner_accepts_zephyr_tcp_audio() {
+        let response = router().oneshot(
+            Request::builder().method("POST").uri("/api/v1/routes/plan")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({
+                    "source": {
+                        "kind": "zephyr_connect_tcp",
+                        "interfaceId": "audio",
+                        "bindAddress": "127.0.0.1",
+                        "port": 9150,
+                        "allowedSourceAddress": "127.0.0.1",
+                        "adts": {"expectedSampleRateHz": 48000, "expectedChannels": 2, "maxReassemblyBytes": 65536}
+                    },
+                    "destination": {"kind": "rtp_l16", "address": "127.0.0.1", "port": 5006, "payloadType": 96}
+                }).to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mediaPath"], "zephyr_connect_tcp_to_rtp_l16");
     }
 
     #[tokio::test]

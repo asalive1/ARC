@@ -5,6 +5,75 @@ and the operator UI. An opt-in `worker` profile adds the worker service. The
 API applies SQLx migrations before opening its HTTP listener. PostgreSQL data
 persists in the `postgres_data` named volume.
 
+## Experimental Zephyr audio test on 192.168.50.155
+
+The Phase 3 API, UI and fenced worker are deployed for live audio testing, not
+production acceptance. The deployed images are
+`arc-phase3-software-gpio-api:32d118d3`, `arc-phase3-software-gpio-ui:32d118d3`
+and `arc-phase3-software-gpio-worker:32d118d3`. The API is healthy and the worker has
+a fresh heartbeat, a matching process fence and the `zephyr_connect_rtp`,
+`zephyr_connect_tcp`,
+`aac-lc` and `zephyr_gpio` capabilities. After the software GPIO worker restart,
+the three running assignment identities, generations and states recovered.
+RTP and SRT traffic were not independently measured after this restart; an
+earlier rollout verified nonzero RTP payload on both RTP outputs. Rollback
+worker, previous Compose override, candidate image and pre-rollout database
+backup are retained in the private
+`backup/phase3-software-gpio-32d118d3` directory. Earlier isolated Zephyr
+tests using the prior packaged decoder libraries produced nonzero PCM.
+Zephyr routing and
+overload behavior have not been independently measured on the deployed
+worker. Do not restore an old
+database or bypass the worker fence as a routine rollback.
+The UDP-label UI-only update retained its prior image and Compose override in
+`backup/phase3-udp-label-20261201-32d118d3`; the API and worker were not
+restarted.
+
+Open the UI through the existing SSH tunnel and hard-refresh it (or use
+`http://127.0.0.1:4180/?phase3=tcp-20261201`) to avoid a cached older UI.
+Under Inputs, choose **Zephyr Connect (UDP/RTP)**. Enter the worker's local bind
+address, the UDP destination port configured on the Zephyr channel, a stable
+interface ID, and the Zephyr audio sender's IP. On the test host, `enp1s0`
+has `192.168.50.155` and `enp7s0` has `192.168.87.155`; select the address
+on the audio network. The Zephyr audio sender IP must be confirmed; the
+previously supplied audio IP contained a typo.
+
+With the Zephyr channel transmitting, select **Discover Zephyr stream**.
+The worker listens for 10 seconds and requires both valid audio and GPIO
+packets. Confirm the observed identity belongs to that channel, then create
+and validate the source and route it to an RTP L16 output and a configured
+receiver. Discovery must run before the port is occupied by a route; active
+previews also block discovery. Confirmation enables bounded automatic
+identity relearning from the configured sender IP. IP filtering is not
+authentication, and relearned values are runtime-only. Manual identities
+remain fixed unless rediscovered. The current profile supports audio PT 99
+and GPIO PT 25, AAC-LC ADTS at 48 kHz stereo. Validation does not prove
+sender connectivity.
+
+For the observed TCP test stream, select **Zephyr Connect (TCP/AAC)** and
+enter bind address `192.168.50.155`, TCP port `9150`, stable interface ID
+`enp1s0`, and allowed sender IP `192.168.50.149`. Configure Zephyr to send
+TCP AAC-LC stereo at 48 kHz to `192.168.50.155:9150`, then create and
+validate the input and route it to an RTP L16 output. The interface ID is an
+ARC identifier, not a Zephyr setting. These addresses apply only to the
+observed bus-network test; use the actual audio-network addresses if the
+sender uses that interface instead. TCP does not require discovery or SSRCs.
+The listener starts when the route or preview starts. On 2026-12-01, the
+operator reported that audio from a live Zephyr TCP input sounded good; the
+report does not establish a soak, GPIO or other codec acceptance.
+
+For a UDP source, optionally map input pins to distinct **software-only GPIO
+test outputs** in its edit form. Saving creates a new source revision; route
+the updated revision before inspecting it. Open the source edit form while
+the receiver is active to see input states, software output states and recent
+actions. The initial packet establishes a baseline without an action. After
+staleness, overflow or identity change, output states become unknown rather
+than OFF. These volatile actions use arrival timing, no debounce or offset,
+are not synchronized with audio, and do not control physical equipment. TCP
+has no GPIO monitor. Live UDP routing, sustained five-channel output,
+simulator/soak and release licensing review remain open. Device Server
+integration is deferred to the backlog.
+
 ## Saved Salvo action rollout and recovery
 
 Update the API and UI together for mixed Take/Unroute salvos, then refresh
@@ -563,3 +632,10 @@ the required runtime OS/GStreamer license and package closure.
   Full package/license and notice review remains a release gate.
 - Keep `.env` local; it is ignored by Git. The example password is a
   placeholder, not a credential.
+## 2026-12-02 Phase 3 completion candidate
+
+The test server deployed `arc-phase3-completion-{api,ui,worker}:20261202`
+after isolated verification. API and UI liveness/readiness, worker startup,
+worker registered identity, database readiness, and preview/assignment counts
+were checked. Live UDP sender, GPIO timing, native output and 60-minute soak
+validation remain operator-owned and are not claimed by this rollout.

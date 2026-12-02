@@ -8,6 +8,8 @@ import {
   createSource,
   deleteSource,
   deleteDestination,
+  discoverZephyr,
+  fetchGpioMonitor,
   fetchPipelineAssignment,
   fetchCapacityRequest,
   fetchAdminAuthStatus,
@@ -39,6 +41,16 @@ describe("API error details", () => {
     expectedRouteRevision: 0, confirmReplace: false,
   };
 
+  it("surfaces GPIO monitor failures rather than returning an inactive snapshot", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ code: "gpio_monitor_timeout", message: "Worker unavailable" }), { status: 503 }),
+    );
+    await expect(fetchGpioMonitor("source-1", "", fetcher)).rejects.toMatchObject({
+      status: 503, code: "gpio_monitor_timeout",
+    });
+    expect(fetcher).toHaveBeenCalledWith("/api/v1/sources/source-1/gpio-monitor", undefined);
+  });
+
   it("preserves the server reason, code and status for a rejected Take", async () => {
     const message = "media conversion is not supported by Phase 1";
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
@@ -51,6 +63,24 @@ describe("API error details", () => {
       code: "invalid_request",
       message: `API request failed with HTTP 422: ${message}`,
     });
+  });
+
+  describe("Zephyr route planning", () => {
+    it.each(["zephyr_connect_rtp_to_rtp_l16", "zephyr_connect_tcp_to_rtp_l16"])(
+      "accepts the %s media path",
+      async (mediaPath) => {
+        const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+          new Response(JSON.stringify({ mediaPath }), { status: 200 }),
+        );
+        await expect(planRoute(
+          { kind: "zephyr_connect_tcp", interfaceId: "test", bindAddress: "127.0.0.1",
+            port: 9150, allowedSourceAddress: "127.0.0.1",
+            adts: { expectedSampleRateHz: 48000, expectedChannels: 2, maxReassemblyBytes: 65536 } },
+          { kind: "rtp_l16", address: "127.0.0.1", port: 5004, payloadType: 96 },
+          "", fetcher,
+        )).resolves.toEqual({ mediaPath });
+      },
+    );
   });
 
   it("uses the same error details for authentication requests", async () => {
@@ -813,6 +843,25 @@ describe("catalog and route API", () => {
     await expect(
       createSource("Bad source", { kind: "alsa_l16", device: "hw:1,0" }, "", fetcher),
     ).rejects.toThrow("API request failed with HTTP 422: invalid request");
+  });
+
+  it("requests discovery without saving the observed identity", async () => {
+    const identity = { sourcePort: 43210, audioSsrc: 123, gpioSsrc: 456 };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify(identity), { status: 200 }),
+    );
+    await expect(discoverZephyr("192.168.87.155", 9150, "192.168.87.149", "", fetcher))
+      .resolves.toEqual(identity);
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/v1/sources/zephyr-discovery",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          bindAddress: "192.168.87.155", port: 9150, senderAddress: "192.168.87.149",
+        }),
+      }),
+    );
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it("validates source and destination drafts through their lifecycle endpoints", async () => {

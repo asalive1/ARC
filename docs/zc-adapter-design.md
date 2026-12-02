@@ -3,6 +3,58 @@
 **Status:** Approved architecture baseline; protocol profile values follow Master Prompt V6
 and must not be generalized to unverified provider variants.
 
+The deployed worker adds opt-in software-only logical output mappings for
+UDP inputs. They execute immediately without debounce, offset or audio
+synchronization; they do not control a Device Server or hardware. Baselines do
+not create actions. Staleness, overflow and identity changes invalidate output
+states and fence queued transitions; recovery establishes a new baseline. State
+and the latest 32 actions are volatile. Live validation remains open.
+The source-tree candidate adds completed input-pulse duration to transition
+and software action diagnostics, measured between packet receives on a
+monotonic clock. It resets incomplete pulses on discontinuities and does not
+infer output pulse width or audio alignment. It is not yet deployed.
+The source-tree candidate also debounces each software-mapped input separately:
+an input must remain in its new state for the configured interval; returning
+to the previous state cancels the pending action. Zero preserves immediate
+execution. Staleness, overflow, identity changes and shutdown fence pending
+actions. This candidate is not yet deployed or audio-synchronized.
+The source-tree candidate also permits optional expected byte values at GPIO
+payload offsets 1-7 and a configured group-field offset among them. A selected
+group offset requires an expected value; no field values or group location are
+assumed by default. A mismatching or malformed packet is rejected, recorded
+in bounded diagnostic history, and does not refresh GPIO heartbeat or alter
+its baseline. Audio continues. The monitor exposes the most recent packet's
+fields, expected values, length validity, byte 0 and opaque bytes 8-9.
+Automatic identity relearning applies those GPIO checks, while its existing
+audio-only recovery may retain the prior GPIO SSRC. Initial discovery has no
+configured profile and still requires operator confirmation.
+Authoritative provider field and group values remain unverified. This
+candidate is not deployed.
+The source-tree receiver also carries a provisional audio RTP timestamp with
+each reassembled AAC frame through its internal delivery queue. For multiple
+frames it advances by the ADTS sample count; fragmented frames retain a
+timestamp only when the fragment timestamps agree. Resynchronization or
+ambiguous fragments leave the timestamp unknown rather than guessing. This
+assumes a packet timestamp identifies its first AAC frame, as in the
+simulator; live sender behavior has not been verified. The delivery path does
+not yet apply these timestamps to GStreamer or synchronize GPIO, and the
+candidate is not deployed.
+
+The candidate marks the first delivered AAC frame after a sequence gap,
+reassembly error, audio timeout, or identity change as discontinuous. The
+marker survives incomplete fragments and queue drops; sequence-number wrap
+alone does not mark a discontinuity. This resets decoder continuity but is
+not yet a fence for an audio-synchronized GPIO scheduler.
+
+The undeployed UDP source candidate adds `audioBufferMs` (default 500,
+range 0-5000) to every Zephyr UDP profile, including legacy profiles that omit
+it. A bounded decoded-audio queue followed by a clock-synchronized GStreamer
+identity delays output by the configured interval; TCP retains its existing
+graph. This uses pipeline timestamps, not the provisional RTP timestamps, and
+does not align GPIO. The queue is bounded by 1,200,000 bytes and six seconds;
+overload and downstream delays can increase effective latency or drop audio.
+Buffer fill and actual playout delay are not yet exposed as operator metrics.
+
 ## Adapter boundary
 
 Implement `zephyr-connect-rtp` as a provider-specific `SourceAdapter` and
@@ -10,6 +62,24 @@ Implement `zephyr-connect-rtp` as a provider-specific `SourceAdapter` and
 Demultiplex by configured SSRC and payload type, never by assuming ordinary
 MPEG-TS or a fixed 12-byte RTP header. Audio and GPIO health are independent:
 GPIO parser degradation must not stop decodable audio.
+
+Telos documents UDP and TCP as separate codec transports. A live TCP sample
+from the test Zephyr delivered consecutive raw AAC-LC ADTS frames, without
+the UDP/RTP envelope. The experimental TCP input listens for a connection
+from the configured sender IP and reassembles frames across arbitrary reads.
+The sample does not establish a TCP GPIO protocol; TCP input is audio-only.
+See [Telos codec configuration](https://docs.telosalliance.com/docs/codec-configuration).
+
+The deployed receiver measures complete ADTS frame bytes
+(including ADTS headers) over ten one-second arrival-time buckets for both
+transports. It logs warning/recovery transitions outside/inside the inclusive
+configured range, without stopping audio; it waits for a full window and
+resets after a two-second audio gap, TCP reconnect, or UDP identity change.
+This measures received throughput, not an authenticated codec declaration; loss
+or burst delivery can affect it. API profile fields `bitrateWarningMinKbps`
+and `bitrateWarningMaxKbps` default to 96 and 160. The current UI preserves
+those fields when editing a Zephyr source but does not expose an editor or
+health display for them.
 
 ## Configuration profile
 
@@ -31,12 +101,58 @@ channels (9150-9154); validate collisions. V6 provides sample channel SSRCs
 `0x00518c3b` audio and `0x00547420` GPIO, but requires configured pairs per
 channel. Do not assume those values apply to channels 2-5.
 
+## Discovery and identity changes
+
+Discovery listens on the worker for 10 seconds, filters by
+the configured sender IP, checks RTP and complete 48 kHz stereo AAC-LC ADTS and
+13-byte GPIO payloads, and requires one consistent port and SSRC per stream.
+Conflicting identities, missing audio or GPIO, bind errors and timeout are
+reported rather than guessed. The UI displays the result and requires explicit
+confirmation before saving it. The API currently requires exactly one connected
+worker that advertises discovery support. IP filtering is not authentication.
+
+Confirmed discoveries enable automatic relearning from the same sender IP.
+Older and manually configured profiles retain exact matching. An identity
+change is observed for 10 seconds, requires at least two valid audio packets
+and, for a changed GPIO SSRC, two valid GPIO packets. Conflicting identities
+or an active prior stream prevent switching. Audio can recover without GPIO;
+GPIO changes require corroborating audio. Sequence and reassembly state are
+reset and GPIO establishes a new baseline on a switch. Relearned identities are
+runtime-only, so a restarted receiver may need to observe them again. IP-based
+filtering and packet shape do not authenticate the device.
+
+The worker interrupts and releases discovery before processing a route or
+preview start. Discovery is rejected while a preview or assignment recovery is
+active, and the OS rejects a bind already held by a running route. This
+conservative worker-wide coordination can interrupt an unrelated discovery.
+The current implementation requires one connected discovery-capable worker.
+
+## GPIO monitor
+
+The deployed diagnostic monitor exposes the current logical
+mask and the most recent 32 transitions/discontinuities of an active UDP
+source. Initial state is a baseline rather than an event. Heartbeat staleness
+and queue overflow make the mask unknown; overflow remains disabled until the
+receiver restarts. A new receiver has a new instance ID and in-memory history.
+The UI shows the monitor while editing the UDP source. It polls an authenticated
+API endpoint that queries a single capable worker over its authenticated
+control session, verifies the session and source revision, and reports errors
+rather than presenting failures as inactivity. This diagnostic history is
+bounded and non-durable; it is not a mapping, output, or resynchronization
+mechanism.
+The deployed worker adds sender socket address, RTP payload type, polarity and
+raw GPIO payload bytes to transition attributes. The payload is capped at 13
+bytes with an explicit truncation flag; the supported profile uses 13 bytes.
+Transitions from one datagram share its receive timestamp. The unknown fixed
+fields remain raw bytes rather than invented semantic names.
+
 ## Receive and parsing stages
 
-1. Reject/count unexpected sender IP/port before accepting a channel.
+1. Reject/count unexpected sender IP; enforce the confirmed port and identities,
+   subject to the explicitly enabled relearning policy above.
 2. Validate datagram bounds; parse RTP v2, CSRCs, extensions, padding, PT,
    sequence, timestamp, SSRC, and marker with checked offsets.
-3. Enforce exactly two configured SSRCs; reject/quarantine unknown or
+3. Enforce the active audio/GPIO SSRCs; reject/quarantine unknown or
    conflicting SSRC/PT pairs and count them. Track independent sequence spaces.
 4. Maintain bounded per-SSRC reorder/duplicate/loss/jitter accounting and
    bounded queues; report discontinuities.
@@ -71,6 +187,43 @@ decoded playout delay and explicit offset; record calculated and actual
 dispatch times and expose measured min/max/mean/sample count. POC targets:
 synthetic within +/-25 ms; live within +/-50 ms after tuning.
 
+For the future Device Server output path, the user selected holding outputs
+on failure/reconnect and requiring explicit resynchronization, rather than
+automatically restoring intended states. ARC cannot guarantee a disconnected
+device's physical output state. Pending-pulse cancellation and the holding
+mechanism remain unresolved; this policy is not implemented yet.
+
+If the GPIO event queue cannot hold all transitions from one packet, none of
+that packet's transitions are enqueued. The receiver logs the failure, keeps
+audio flowing, and permanently disables GPIO delivery for that receiver
+until source restart. Once queue space is available, a
+`zephyr_gpio_discontinuity` event follows previously queued transitions and
+marks GPIO state unknown; no later GPIO transitions are emitted. A disconnected
+GPIO consumer also disables GPIO without stopping audio. The current worker
+logs discontinuities but does not publish them to the UI or an execution path.
+
+The UDP receiver monitors the heartbeat from startup using monotonic
+deadlines. It logs the warning threshold and emits an ordered
+`zephyr_gpio_discontinuity` with unknown state at the stale threshold, even if
+no GPIO packet has arrived. It does not synthesize an OFF transition. After a
+valid packet resumes, it establishes a new baseline before emitting subsequent
+transitions. If the event queue is full at timeout, GPIO is disabled until
+restart and the discontinuity follows the already queued events; audio
+continues. These receiver-side changes are not yet a complete health UI,
+mapping engine, or native Device Server integration.
+
+The deployed test worker bounds the Zephyr appsrc queue to 16 KiB using a
+nonblocking, single-producer admission check. Complete new ADTS frames that
+do not fit are dropped and logged; queued frames are retained, and the next
+accepted frame is marked discontinuous. The bound is on appsrc's queue, not
+downstream element buffers or a latency guarantee.
+Drops are not yet exposed as live metrics.
+The deployed test worker also carries receiver-queue overload discontinuities to
+appsrc: the first frame accepted after a drop is marked discontinuous, even
+when TCP reconnects before the queue recovers. If appsrc drops that frame, the
+next accepted frame remains discontinuous. Live overload validation remains
+open.
+
 ## API/UI and observability
 
 Provide create-disabled-draft, validate, socket probe, apply revision,
@@ -83,15 +236,102 @@ state, heartbeat, transitions, and separate health dimensions.
 
 ## Required fixtures and acceptance
 
+The Linux-only ignored test `zephyr_soak::five_channel_synthetic_soak` runs
+five independent loopback Zephyr UDP receivers with AAC decoding, RTP L16
+outputs and GPIO transitions for 3,600 seconds by default. Run it with
+`cargo test --locked -p arc-gstreamer --lib zephyr_soak::five_channel_synthetic_soak -- --ignored --nocapture`.
+It requires the GStreamer test AAC encoder and decoder plugins. For a shorter
+diagnostic run, set `ARC_ZEPHYR_SOAK_SECONDS` to 5-86400; a shorter run is
+not one-hour acceptance evidence. An eight-second smoke test runs in the
+normal Zephyr test selection.
+
+The JSON result reports per-channel output RTP sequence gaps, approximate
+polling-based jitter, nonzero output, GPIO transition counts and sampled appsrc
+queue levels, plus sampled process RSS. It checks receiver identity, pipeline
+state and ongoing output throughout the run. It does not measure input packet
+loss, nonfatal decoder errors, control-plane availability, live hardware, or
+GPIO execution/audio alignment; the test plugins are not packaged-worker
+license evidence.
+
+On 2026-12-01 an isolated Linux test container limited to two CPUs and 1 GiB
+ran the 3,600-second test for 3,600.000 seconds. Each channel sent 168,751 AAC
+packets and 3,591 GPIO packets, observed 3,590 GPIO transitions, and received
+506,247 nonzero RTP packets without output sequence gaps or detected duplicate
+or reordered output. The maximum sampled appsrc queue was 349 bytes. Process
+RSS was 57,356 KiB initially, 63,536 KiB at 60 seconds and at completion, and
+63,544 KiB at its sampled peak. Output polling jitter was approximately
+9.48 ms per channel; this includes user-space polling delays and is not GPIO
+execution timing. The run used distribution test plugins and loopback outputs,
+not the deployed worker, a live Zephyr sender, or a real network destination.
+The limitations listed above still apply.
+
 No PCAP is required or implied. Build deterministic synthetic packet fixtures
 and a simulator for five concurrent channels. Test RTP CSRC/extensions/padding,
 PT/SSRC and sender mismatch, malformed/truncated datagrams, reorder/loss,
 duplicate, ADTS multiple frames/CRC/fragments/gaps/bounds, GPIO raw mask and
 polarity, baseline/repeated heartbeat/stale/reconnect, reserved bits, timing,
-and independent audio/GPIO failure. Final acceptance also needs a live sender,
-a real network output plus null/test analysis, and the native Device Server
-plugin path; record acceptance environment and measurements before calling it
-complete.
+and independent audio/GPIO failure. Phase 3 validation also needs a live sender
+and a real network output plus null/test analysis. The native Device Server
+plugin path is deferred to the backlog; record acceptance environment and
+measurements before calling the respective work complete.
+
+### Scheduled UDP simulator
+
+The `arc-gstreamer` crate includes a test sender, not a Zephyr protocol
+authority. Supply a real AAC-LC ADTS file containing complete 48 kHz stereo
+frames with one raw block per frame. The simulator loops the file, schedules
+packets by sample count, and sends audio and GPIO through the same UDP socket
+for each of up to five channels. Build/run it from a Rust development
+environment with the native GStreamer development dependencies:
+
+```text
+cargo run --locked -p arc-gstreamer --bin zephyr_simulator -- config.json audio.adts
+```
+
+For example, the following sends to a local test listener; choose destination
+and identity values for an isolated test receiver rather than an active route:
+
+```json
+{
+  "packet_count": 100,
+  "frames_per_packet": 2,
+  "gpio_heartbeat_packets": 10,
+  "gpio_pulse_period_packets": 50,
+  "gpio_pulse_width_packets": 5,
+  "jitter_ms": 2,
+  "timestamp_jump_every": 0,
+  "timestamp_jump_samples": 0,
+  "impairments": [
+    {"drop_audio_every": 20},
+    {"duplicate_audio_every": 30},
+    {"reorder_audio_pair_every": 40},
+    {"malformed_every": 50},
+    {"gpio_heartbeat_gap": 10}
+  ],
+  "channels": [{
+    "bind": "127.0.0.1:0",
+    "destination": "127.0.0.1:9151",
+    "audio_payload_type": 99,
+    "gpio_payload_type": 25,
+    "audio_ssrc": 100,
+    "gpio_ssrc": 200,
+    "gpio_group": 1
+  }]
+}
+```
+
+Every interval uses zero-based packet indices, including index zero. Jitter
+adds the configured delay to odd packets; timestamp jumps add the configured
+sample count at each interval. Pulse timing and heartbeat intervals are in
+packets; set both pulse fields to zero to disable pulses. A heartbeat gap
+suppresses periodic heartbeats, but never a state change. Drop takes precedence
+over duplication; a pending reordered packet is sent normally if its partner
+is dropped. A malformed impairment adds a one-byte invalid datagram. The JSON
+summary reports successful sends per channel, separate duplicate counts,
+intentional audio drops, and completed reordered pairs. Send errors abort the
+run. A fixed bound sender address and port last for the entire run; mid-run
+identity changes are not supported. This tool alone does not establish decoded
+output, timing, soak, or live-device acceptance.
 
 ## Unresolved protocol constraints
 

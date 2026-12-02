@@ -1,18 +1,18 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
 };
 
 use arc_application::{
-    AssignmentGenerationStore, AudioPreview, MediaPipeline, PipelineSourceIdentity,
+    AssignmentGenerationStore, AudioPreview, GpioMonitorSnapshot, MediaPipeline, PipelineSourceIdentity,
     PipelineSpecification, PortError, PortResult,
 };
 use arc_domain::SourceMediaProfile;
@@ -37,6 +37,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::{
+    discover_zephyr, ZephyrDiscoveredIdentity,
     preview::MAX_PREVIEW_INBOUND_BYTES, receive_worker_command, send_preview_over_websocket,
     PreviewEnd, PreviewRelayReport,
 };
@@ -46,6 +47,7 @@ const WORKER_CONTROL_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_PREVIEW_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_CONTROL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_SESSION_PREVIEWS: usize = 8;
+const MAX_SESSION_DISCOVERIES: usize = 4;
 pub const MAX_PREVIEW_ERROR_CODE_BYTES: usize = 128;
 pub const MAX_PREVIEW_ERROR_MESSAGE_BYTES: usize = 4096;
 
@@ -72,6 +74,73 @@ fn preview_error_fields(error: PortError) -> (String, String) {
         error.message
     };
     (code.to_owned(), message)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerGpioMonitorKind {
+    GpioMonitor,
+    GpioMonitorFinished,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerGpioMonitor {
+    pub kind: WorkerGpioMonitorKind,
+    pub protocol_version: u16,
+    pub worker_id: Uuid,
+    pub query_id: Uuid,
+    pub identity: PipelineSourceIdentity,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerGpioMonitorFinished {
+    pub kind: WorkerGpioMonitorKind,
+    pub protocol_version: u16,
+    pub worker_id: Uuid,
+    pub query_id: Uuid,
+    pub identity: PipelineSourceIdentity,
+    pub snapshot: Option<GpioMonitorSnapshot>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+async fn interrupt_discoveries<S>(
+    socket: &mut S,
+    discoveries: &mut JoinSet<(Uuid, PortResult<ZephyrDiscoveredIdentity>)>,
+    active: &mut HashSet<Uuid>,
+    worker_id: Uuid,
+) -> PortResult<()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    discoveries.abort_all();
+    while discoveries.join_next().await.is_some() {}
+    for discovery_id in active.drain() {
+        let event = WorkerZephyrDiscoveryFinished {
+            kind: WorkerZephyrDiscoveryKind::ZephyrDiscoveryFinished,
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            worker_id,
+            discovery_id,
+            identity: None,
+            error_code: Some("zephyr_discovery_interrupted".to_owned()),
+            error_message: Some("Discovery stopped because a route or preview is starting".to_owned()),
+        };
+        let message = serde_json::to_string(&event).map_err(|error| {
+            worker_client_error(
+                "worker_control_protocol_error",
+                format!("Zephyr discovery interruption could not be serialized: {error}"),
+            )
+        })?;
+        socket.send(Message::Text(message.into())).await.map_err(|_| {
+            worker_client_error(
+                "worker_control_connection_failed",
+                "Zephyr discovery interruption could not be sent",
+            )
+        })?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -128,6 +197,46 @@ pub enum WorkerPreviewEventKind {
     PreviewFinished,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerZephyrDiscovery {
+    pub kind: WorkerZephyrDiscoveryKind,
+    pub protocol_version: u16,
+    pub worker_id: Uuid,
+    pub discovery_id: Uuid,
+    pub bind_address: IpAddr,
+    pub port: u16,
+    pub sender_address: IpAddr,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerZephyrDiscoveryKind {
+    ZephyrDiscover,
+    ZephyrDiscoveryFinished,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerHelloWithDiscovery {
+    #[serde(flatten)]
+    hello: WorkerSessionHello,
+    zephyr_discovery: bool,
+    gpio_monitor: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerZephyrDiscoveryFinished {
+    pub kind: WorkerZephyrDiscoveryKind,
+    pub protocol_version: u16,
+    pub worker_id: Uuid,
+    pub discovery_id: Uuid,
+    pub identity: Option<ZephyrDiscoveredIdentity>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait PreviewSessionFinalizer: Send + Sync {
     async fn finish(&self, worker_id: Uuid, session_id: Uuid) -> PortResult<()>;
@@ -171,6 +280,9 @@ pub struct WorkerControlClient {
     process_incarnation: Option<Uuid>,
     connection_status: watch::Sender<bool>,
     session_was_established: Arc<AtomicBool>,
+    require_assignment_recovery: bool,
+    session_generation: Arc<AtomicU64>,
+    recovered_generation: Arc<AtomicU64>,
 }
 
 impl WorkerControlClient {
@@ -206,6 +318,9 @@ impl WorkerControlClient {
             process_incarnation: None,
             connection_status,
             session_was_established: Arc::new(AtomicBool::new(false)),
+            require_assignment_recovery: false,
+            session_generation: Arc::new(AtomicU64::new(0)),
+            recovered_generation: Arc::new(AtomicU64::new(0)),
         };
         client.websocket_request()?;
         Ok(client)
@@ -253,7 +368,11 @@ impl WorkerControlClient {
             worker_id: self.config.worker_id,
             process_incarnation: self.process_incarnation,
         };
-        let hello = serde_json::to_string(&hello).map_err(|error| {
+        let hello = serde_json::to_string(&WorkerHelloWithDiscovery {
+            hello,
+            zephyr_discovery: true,
+            gpio_monitor: self.media_pipeline.supports_gpio_monitor(),
+        }).map_err(|error| {
             worker_client_error(
                 "worker_control_protocol_error",
                 format!("worker hello could not be serialized: {error}"),
@@ -312,6 +431,7 @@ impl WorkerControlClient {
                 "worker welcome does not match the authenticated session",
             ));
         }
+        self.session_generation.fetch_add(1, Ordering::AcqRel);
         self.connection_status.send_replace(true);
         self.session_was_established.store(true, Ordering::Release);
 
@@ -323,10 +443,76 @@ impl WorkerControlClient {
         let mut preview_stops = HashMap::<Uuid, (watch::Sender<bool>, bool)>::new();
         let mut previews: JoinSet<(Uuid, PortResult<PreviewRelayReport>, bool, bool)> =
             JoinSet::new();
+        let mut discoveries: JoinSet<(Uuid, PortResult<ZephyrDiscoveredIdentity>)> = JoinSet::new();
+        let mut active_discoveries = HashSet::new();
+        let mut gpio_queries: JoinSet<(WorkerGpioMonitor, PortResult<Option<GpioMonitorSnapshot>>)> = JoinSet::new();
+        let mut active_gpio_queries = HashSet::new();
         let mut fence_required = false;
         let session_result = async {
         loop {
             let message = tokio::select! {
+                completed = gpio_queries.join_next(), if !gpio_queries.is_empty() => {
+                    let (query, result) = completed.expect("GPIO query task exists")
+                        .map_err(|error| worker_client_error("gpio_monitor_task_failed", error.to_string()))?;
+                    active_gpio_queries.remove(&query.query_id);
+                    let (snapshot, error_code, error_message) = match result {
+                        Ok(snapshot) => (snapshot, None, None),
+                        Err(error) => {
+                            let (code, message) = preview_error_fields(error);
+                            (None, Some(code), Some(message))
+                        }
+                    };
+                    let event = WorkerGpioMonitorFinished {
+                        kind: WorkerGpioMonitorKind::GpioMonitorFinished,
+                        protocol_version: WORKER_PROTOCOL_VERSION,
+                        worker_id: self.config.worker_id,
+                        query_id: query.query_id,
+                        identity: query.identity,
+                        snapshot,
+                        error_code,
+                        error_message,
+                    };
+                    let message = serde_json::to_string(&event).map_err(|error| {
+                        worker_client_error("worker_control_protocol_error", format!("GPIO status could not be serialized: {error}"))
+                    })?;
+                    socket.send(Message::Text(message.into())).await.map_err(|_| {
+                        worker_client_error("worker_control_connection_failed", "GPIO status could not be sent")
+                    })?;
+                    continue;
+                }
+                completed = discoveries.join_next(), if !discoveries.is_empty() => {
+                    let (discovery_id, result) = completed.expect("discovery task exists")
+                        .map_err(|error| worker_client_error(
+                            "zephyr_discovery_task_failed",
+                            format!("Zephyr discovery task failed: {error}"),
+                        ))?;
+                    active_discoveries.remove(&discovery_id);
+                    let (identity, error_code, error_message) = match result {
+                        Ok(identity) => (Some(identity), None, None),
+                        Err(error) => {
+                            let (code, message) = preview_error_fields(error);
+                            (None, Some(code), Some(message))
+                        },
+                    };
+                    let event = WorkerZephyrDiscoveryFinished {
+                        kind: WorkerZephyrDiscoveryKind::ZephyrDiscoveryFinished,
+                        protocol_version: WORKER_PROTOCOL_VERSION,
+                        worker_id: self.config.worker_id,
+                        discovery_id,
+                        identity,
+                        error_code,
+                        error_message,
+                    };
+                    let message = serde_json::to_string(&event).map_err(|error| {
+                        worker_client_error("worker_control_protocol_error",
+                            format!("Zephyr discovery result could not be serialized: {error}"))
+                    })?;
+                    socket.send(Message::Text(message.into())).await.map_err(|_| {
+                        worker_client_error("worker_control_connection_failed",
+                            "Zephyr discovery result could not be sent")
+                    })?;
+                    continue;
+                }
                 completed = previews.join_next(), if !previews.is_empty() => {
                     let completed = completed.expect("preview task exists");
                     if completed.is_err() {
@@ -397,6 +583,113 @@ impl WorkerControlClient {
                         worker_client_error("invalid_worker_command",
                             format!("worker command is invalid: {error}"))
                     })?;
+                    if value.get("kind").and_then(|kind| kind.as_str()) == Some("gpio_monitor") {
+                        let query: WorkerGpioMonitor = serde_json::from_value(value).map_err(|error| {
+                            worker_client_error("invalid_gpio_monitor_command", error.to_string())
+                        })?;
+                        if query.kind != WorkerGpioMonitorKind::GpioMonitor
+                            || query.protocol_version != WORKER_PROTOCOL_VERSION
+                            || query.worker_id != self.config.worker_id
+                            || query.query_id.is_nil()
+                            || query.identity.source_id.is_nil()
+                            || query.identity.source_revision <= 0
+                            || !self.media_pipeline.supports_gpio_monitor()
+                            || active_gpio_queries.contains(&query.query_id)
+                        {
+                            return Err(worker_client_error(
+                                "invalid_gpio_monitor_command",
+                                "GPIO status query identity or capability is invalid",
+                            ));
+                        }
+                        if gpio_queries.len() >= 8 {
+                            let event = WorkerGpioMonitorFinished {
+                                kind: WorkerGpioMonitorKind::GpioMonitorFinished,
+                                protocol_version: WORKER_PROTOCOL_VERSION,
+                                worker_id: self.config.worker_id,
+                                query_id: query.query_id,
+                                identity: query.identity,
+                                snapshot: None,
+                                error_code: Some("gpio_monitor_busy".to_owned()),
+                                error_message: Some("Worker GPIO status capacity is exhausted".to_owned()),
+                            };
+                            let message = serde_json::to_string(&event).map_err(|error| {
+                                worker_client_error("worker_control_protocol_error", error.to_string())
+                            })?;
+                            socket.send(Message::Text(message.into())).await.map_err(|_| {
+                                worker_client_error("worker_control_connection_failed", "GPIO status rejection could not be sent")
+                            })?;
+                            continue;
+                        }
+                        active_gpio_queries.insert(query.query_id);
+                        let pipeline = Arc::clone(&self.media_pipeline);
+                        gpio_queries.spawn(async move {
+                            let identity = query.identity;
+                            let result = tokio::task::spawn_blocking(move || pipeline.gpio_monitor(identity))
+                                .await
+                                .map_err(|error| worker_client_error("gpio_monitor_task_failed", error.to_string()))
+                                .and_then(|result| result);
+                            (query, result)
+                        });
+                        continue;
+                    }
+                    if value.get("kind").and_then(|kind| kind.as_str()) == Some("zephyr_discover") {
+                        let control: WorkerZephyrDiscovery = serde_json::from_value(value).map_err(|error| {
+                            worker_client_error("invalid_zephyr_discovery_command",
+                                format!("Zephyr discovery command is invalid: {error}"))
+                        })?;
+                        if control.kind != WorkerZephyrDiscoveryKind::ZephyrDiscover
+                            || control.protocol_version != WORKER_PROTOCOL_VERSION
+                            || control.worker_id != self.config.worker_id || control.discovery_id.is_nil()
+                        {
+                            return Err(worker_client_error(
+                                "invalid_zephyr_discovery_command",
+                                "Zephyr discovery identity or version is invalid",
+                            ));
+                        }
+                        if active_discoveries.contains(&control.discovery_id) {
+                            return Err(worker_client_error(
+                                "invalid_zephyr_discovery_command",
+                                "Zephyr discovery identity is already active",
+                            ));
+                        }
+                        if discoveries.len() >= MAX_SESSION_DISCOVERIES
+                            || !preview_stops.is_empty()
+                            || !self.assignment_recovery_complete()
+                        {
+                            let (code, message) = if !self.assignment_recovery_complete() {
+                                ("zephyr_discovery_recovery_in_progress", "Wait for worker assignment recovery before discovery")
+                            } else if !preview_stops.is_empty() {
+                                ("zephyr_discovery_preview_active", "Stop active previews before starting Zephyr discovery")
+                            } else {
+                                ("zephyr_discovery_capacity_exhausted", "Worker discovery capacity is exhausted")
+                            };
+                            let event = WorkerZephyrDiscoveryFinished {
+                                kind: WorkerZephyrDiscoveryKind::ZephyrDiscoveryFinished,
+                                protocol_version: WORKER_PROTOCOL_VERSION,
+                                worker_id: self.config.worker_id,
+                                discovery_id: control.discovery_id,
+                                identity: None,
+                                error_code: Some(code.to_owned()),
+                                error_message: Some(message.to_owned()),
+                            };
+                            let message = serde_json::to_string(&event).map_err(|error| {
+                                worker_client_error("worker_control_protocol_error",
+                                    format!("Zephyr discovery rejection could not be serialized: {error}"))
+                            })?;
+                            socket.send(Message::Text(message.into())).await.map_err(|_| {
+                                worker_client_error("worker_control_connection_failed",
+                                    "Zephyr discovery rejection could not be sent")
+                            })?;
+                        } else {
+                            active_discoveries.insert(control.discovery_id);
+                            discoveries.spawn(async move {
+                                (control.discovery_id, discover_zephyr(
+                                    control.bind_address, control.port, control.sender_address,
+                                ).await)
+                            });
+                        }
+                        continue;
+                    }
                     if value.get("kind").is_some() {
                         let control: WorkerPreviewControl = serde_json::from_value(value).map_err(|error| {
                             worker_client_error("invalid_preview_command",
@@ -458,6 +751,9 @@ impl WorkerControlClient {
                                     })?;
                                     continue;
                                 }
+                                interrupt_discoveries(
+                                    &mut socket, &mut discoveries, &mut active_discoveries, worker_id,
+                                ).await?;
                                 let (stop, cancelled) = watch::channel(false);
                                 preview_stops.insert(preview_id, (stop, reserved_source));
                                 let client = self.clone();
@@ -492,6 +788,11 @@ impl WorkerControlClient {
                             )
                         })?;
                     validate_pipeline_command(&command)?;
+                    if !matches!(&command.payload, WorkerCommand::Stop) {
+                        interrupt_discoveries(
+                            &mut socket, &mut discoveries, &mut active_discoveries, self.config.worker_id,
+                        ).await?;
+                    }
                     let acknowledgement = receive_worker_command(
                         self.generation_store.as_ref(),
                         self.config.worker_id,
@@ -547,6 +848,8 @@ impl WorkerControlClient {
         }
         Ok(())
         }.await;
+        discoveries.abort_all();
+        while discoveries.join_next().await.is_some() {}
         for (stop, _) in preview_stops.values() {
             stop.send_replace(true);
         }
@@ -625,6 +928,28 @@ impl WorkerControlClient {
 
     pub fn connection_status(&self) -> watch::Receiver<bool> {
         self.connection_status.subscribe()
+    }
+
+    pub fn with_assignment_recovery_gate(mut self) -> Self {
+        self.require_assignment_recovery = true;
+        self
+    }
+
+    pub fn assignment_recovery_generation(&self) -> u64 {
+        self.session_generation.load(Ordering::Acquire)
+    }
+
+    pub fn confirm_assignment_recovery(&self, generation: u64) {
+        if generation != 0 && self.session_generation.load(Ordering::Acquire) == generation {
+            self.recovered_generation.store(generation, Ordering::Release);
+        }
+    }
+
+    fn assignment_recovery_complete(&self) -> bool {
+        !self.require_assignment_recovery
+            || (self.session_generation.load(Ordering::Acquire) != 0
+                && self.session_generation.load(Ordering::Acquire)
+                    == self.recovered_generation.load(Ordering::Acquire))
     }
 
     pub fn consume_session_was_established(&self) -> bool {
@@ -1206,6 +1531,37 @@ mod tests {
         assert!(!event.cleanup_confirmed);
     }
 
+    #[test]
+    fn legacy_zephyr_profile_keeps_exact_identity_matching() {
+        let profile: SourceMediaProfile = serde_json::from_value(serde_json::json!({
+            "kind": "zephyr_connect_rtp",
+            "interfaceId": "audio",
+            "bindAddress": "192.168.87.155",
+            "port": 9150,
+            "allowedSourceAddress": "192.168.87.149",
+            "allowedSourcePort": 9150,
+            "audioPayloadType": 99,
+            "gpioPayloadType": 25,
+            "audioSsrc": 123,
+            "gpioSsrc": 456,
+            "adts": {
+                "expectedSampleRateHz": 48000,
+                "expectedChannels": 2,
+                "maxReassemblyBytes": 65536
+            },
+            "gpio": {}
+        }))
+        .unwrap();
+        assert!(matches!(
+            profile,
+            SourceMediaProfile::ZephyrConnectRtp {
+                auto_relearn_identity: false,
+                audio_buffer_ms: 500,
+                ..
+            }
+        ));
+    }
+
     #[async_trait::async_trait]
     impl MediaPipeline for PreviewTestMedia {
         async fn prepare(&self, _: &PipelineSpecification) -> PortResult<()> {
@@ -1569,6 +1925,211 @@ mod tests {
                 assert_eq!(*finalized, vec![(worker_id, session_id)]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_socket_is_released_when_control_session_disconnects() {
+        let worker_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let reservation = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bind_address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let Message::Text(hello) = socket.next().await.unwrap().unwrap() else {
+                panic!("expected worker hello");
+            };
+            let hello: serde_json::Value = serde_json::from_str(hello.as_str()).unwrap();
+            assert_eq!(hello["zephyrDiscovery"], true);
+            let welcome = WorkerSessionWelcome {
+                kind: WorkerSessionMessageKind::Welcome,
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                session_id: None,
+            };
+            socket.send(Message::Text(serde_json::to_string(&welcome).unwrap().into())).await.unwrap();
+            let control = WorkerZephyrDiscovery {
+                kind: WorkerZephyrDiscoveryKind::ZephyrDiscover,
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                discovery_id: Uuid::new_v4(),
+                bind_address: bind_address.ip(),
+                port: bind_address.port(),
+                sender_address: "127.0.0.1".parse().unwrap(),
+            };
+            socket.send(Message::Text(serde_json::to_string(&control).unwrap().into())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if tokio::net::UdpSocket::bind(bind_address).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            socket.close(None).await.unwrap();
+        });
+        let worker = client(
+            endpoint,
+            worker_id,
+            Arc::new(TestGenerationStore::default()),
+            Arc::new(TestMediaPipeline::default()),
+            true,
+        );
+        tokio::time::timeout(Duration::from_secs(3), worker.run_session()).await.unwrap().unwrap();
+        server.await.unwrap();
+        tokio::net::UdpSocket::bind(bind_address).await.unwrap();
+    }
+
+    #[test]
+    fn discovery_recovery_gate_is_scoped_to_the_current_session() {
+        let client = client(
+            "ws://127.0.0.1:12345".to_owned(),
+            Uuid::new_v4(),
+            Arc::new(TestGenerationStore::default()),
+            Arc::new(TestMediaPipeline::default()),
+            true,
+        )
+        .with_assignment_recovery_gate();
+        assert!(!client.assignment_recovery_complete());
+        client.session_generation.store(1, Ordering::Release);
+        client.confirm_assignment_recovery(1);
+        assert!(client.assignment_recovery_complete());
+        client.session_generation.store(2, Ordering::Release);
+        client.confirm_assignment_recovery(1);
+        assert!(!client.assignment_recovery_complete());
+        client.confirm_assignment_recovery(2);
+        assert!(client.assignment_recovery_complete());
+    }
+
+    #[tokio::test]
+    async fn starting_a_route_interrupts_discovery_and_releases_the_socket() {
+        let worker_id = Uuid::new_v4();
+        let pipeline_id = Uuid::new_v4();
+        let assignment_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let reservation = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bind_address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(matches!(socket.next().await.unwrap().unwrap(), Message::Text(_)));
+            let welcome = WorkerSessionWelcome {
+                kind: WorkerSessionMessageKind::Welcome,
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                session_id: None,
+            };
+            socket.send(Message::Text(serde_json::to_string(&welcome).unwrap().into())).await.unwrap();
+            let discovery = WorkerZephyrDiscovery {
+                kind: WorkerZephyrDiscoveryKind::ZephyrDiscover,
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                discovery_id: Uuid::new_v4(),
+                bind_address: bind_address.ip(),
+                port: bind_address.port(),
+                sender_address: "127.0.0.1".parse().unwrap(),
+            };
+            socket.send(Message::Text(serde_json::to_string(&discovery).unwrap().into())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if tokio::net::UdpSocket::bind(bind_address).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let route = command(
+                worker_id,
+                pipeline_id,
+                assignment_id,
+                1,
+                WorkerCommand::Prepare { specification: specification(pipeline_id, 1) },
+            );
+            socket.send(Message::Text(serde_json::to_string(&route).unwrap().into())).await.unwrap();
+            let Message::Text(event) = socket.next().await.unwrap().unwrap() else {
+                panic!("expected discovery interruption");
+            };
+            let event: WorkerZephyrDiscoveryFinished = serde_json::from_str(event.as_str()).unwrap();
+            assert_eq!(event.discovery_id, discovery.discovery_id);
+            assert_eq!(event.error_code.as_deref(), Some("zephyr_discovery_interrupted"));
+            let _socket = tokio::net::UdpSocket::bind(bind_address).await.unwrap();
+            let acknowledgement = receive_acknowledgement(&mut socket).await;
+            assert_eq!(acknowledgement.outcome, arc_shared::WorkerCommandOutcome::Completed);
+            socket.close(None).await.unwrap();
+        });
+        let worker = client(
+            endpoint,
+            worker_id,
+            Arc::new(TestGenerationStore::default()),
+            Arc::new(TestMediaPipeline::default()),
+            true,
+        );
+        tokio::time::timeout(Duration::from_secs(3), worker.run_session()).await.unwrap().unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_is_rejected_while_preview_start_is_in_progress() {
+        let worker_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}/api/v1/workers/control", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(matches!(socket.next().await.unwrap().unwrap(), Message::Text(_)));
+            let welcome = WorkerSessionWelcome {
+                kind: WorkerSessionMessageKind::Welcome,
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                session_id: None,
+            };
+            socket.send(Message::Text(serde_json::to_string(&welcome).unwrap().into())).await.unwrap();
+            let preview_id = Uuid::new_v4();
+            let preview = WorkerPreviewControl::PreviewStart {
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                preview_id,
+                identity: PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 },
+                source: SourceMediaProfile::AlsaL16 { device: "test".to_owned() },
+                reserved_source: false,
+            };
+            socket.send(Message::Text(serde_json::to_string(&preview).unwrap().into())).await.unwrap();
+            let (_pending_data_handshake, _) = listener.accept().await.unwrap();
+            let discovery = WorkerZephyrDiscovery {
+                kind: WorkerZephyrDiscoveryKind::ZephyrDiscover,
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                discovery_id: Uuid::new_v4(),
+                bind_address: "127.0.0.1".parse().unwrap(),
+                port: 9150,
+                sender_address: "127.0.0.1".parse().unwrap(),
+            };
+            socket.send(Message::Text(serde_json::to_string(&discovery).unwrap().into())).await.unwrap();
+            let Message::Text(event) = socket.next().await.unwrap().unwrap() else {
+                panic!("expected discovery rejection");
+            };
+            let event: WorkerZephyrDiscoveryFinished = serde_json::from_str(event.as_str()).unwrap();
+            assert_eq!(event.error_code.as_deref(), Some("zephyr_discovery_preview_active"));
+            let stop = WorkerPreviewControl::PreviewStop {
+                protocol_version: WORKER_PROTOCOL_VERSION, worker_id, preview_id,
+            };
+            socket.send(Message::Text(serde_json::to_string(&stop).unwrap().into())).await.unwrap();
+            assert!(matches!(socket.next().await.unwrap().unwrap(), Message::Text(_)));
+            socket.close(None).await.unwrap();
+        });
+        let worker = client(
+            endpoint,
+            worker_id,
+            Arc::new(TestGenerationStore::default()),
+            Arc::new(TestMediaPipeline::default()),
+            true,
+        );
+        tokio::time::timeout(Duration::from_secs(3), worker.run_session()).await.unwrap().unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]

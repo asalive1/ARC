@@ -101,6 +101,67 @@ pub struct SignalEvent {
     pub attributes: serde_json::Value,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpioMonitorState {
+    Awaiting,
+    Healthy,
+    Warning,
+    Stale,
+    Disabled,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpioMonitorSnapshot {
+    pub source_id: Uuid,
+    pub source_revision: i64,
+    pub instance_id: Uuid,
+    pub state: GpioMonitorState,
+    pub logical_mask: Option<u32>,
+    pub last_received_at: Option<DateTime<Utc>>,
+    pub recent_events: Vec<SignalEvent>,
+    pub history_dropped: u64,
+    #[serde(default)]
+    pub last_packet_fields: Option<GpioPacketFields>,
+    #[serde(default)]
+    pub software_outputs: Option<SoftwareGpioSnapshot>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpioPacketFields {
+    pub received_at: DateTime<Utc>,
+    pub field0: u8,
+    pub provider_fields: [u8; 7],
+    pub expected_provider_fields: [Option<u8>; 7],
+    pub group_field_offset: Option<u8>,
+    pub opaque_8_9: u16,
+    pub length_valid: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoftwareGpioSnapshot {
+    pub mapping: [Option<u8>; 5],
+    pub states: [Option<bool>; 5],
+    pub recent_actions: Vec<SoftwareGpioAction>,
+    pub history_dropped: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoftwareGpioAction {
+    pub source_event_id: Uuid,
+    pub input_pin: u8,
+    pub output_pin: u8,
+    pub logical_state: bool,
+    pub received_at: DateTime<Utc>,
+    pub applied_at: DateTime<Utc>,
+    #[serde(default)]
+    pub observed_pulse_duration_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkInterface {
@@ -196,6 +257,17 @@ pub trait MediaPipeline: Send + Sync {
     async fn start(&self, pipeline_id: Uuid, generation: i64) -> PortResult<()>;
     async fn stop(&self, pipeline_id: Uuid, generation: i64) -> PortResult<()>;
     async fn observe(&self, pipeline_id: Uuid) -> PortResult<PipelineObservation>;
+
+    fn supports_gpio_monitor(&self) -> bool {
+        false
+    }
+
+    fn gpio_monitor(&self, _identity: PipelineSourceIdentity) -> PortResult<Option<GpioMonitorSnapshot>> {
+        Err(PortError {
+            code: "gpio_monitor_unsupported",
+            message: "this worker does not support GPIO monitoring".to_owned(),
+        })
+    }
 
     /// Attach to an already-running source without opening another input.
     async fn start_active_preview(

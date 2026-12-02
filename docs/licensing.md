@@ -14,6 +14,19 @@ deployment images change. Record what was added, removed, or changed, and
 distinguish planned components from those actually shipped. Refresh the
 full-graph inventory and release review when the dependency closure changes.
 
+On 2026-12-02 the test server replaced its Phase 3 software-GPIO images with
+`arc-phase3-completion-{api,ui,worker}:20261202`. This rollout adds no
+dependency-manifest change. Live license release review remains pending.
+
+The undeployed UDP delay candidate uses the existing GStreamer core `queue`
+and `identity` elements; it adds no dependency or deployment image.
+
+The 2026-12-01 software GPIO test deployment replaces the API, UI and worker
+images with `arc-phase3-software-gpio-{api,ui,worker}:32d118d3`. This feature
+adds no dependency-manifest changes. Runtime OS package inventories compared
+equal to their respective prior images; the comparison is retained with the
+private rollout backup. This is not a full release license or notice review.
+
 ## ARC's own code
 
 The Rust workspace declares `MIT OR Apache-2.0` in `Cargo.toml`. This is a
@@ -233,12 +246,24 @@ The libav plugin resolved to the custom shared libraries, whose direct
 dependencies were libc, libm and the custom FFmpeg libraries. This evidence
 does not replace full source, binary, notice, architecture and distribution
 review. The source archive includes optional GPL-licensed source files that
-are not enabled in the build. The test host uses worker image
-`sha256:8c238497b800eaa555efdfb601ddb5c209a7c41b1df7b1997dd85d410cb3d123`;
-this deployment is not release approval. The GPL FAAD plugin
+are not enabled in the build. The Phase 3 test deployment uses API image
+`sha256:83e8581bc7f0c71bdb328a6910ad1467bbea2364beef21030c864a7e91242ebe`,
+UI image `sha256:435184e20e4029c28ae9d80a766e2ddf28f033237f4c576b6139b8dee6955803`,
+and worker image
+`sha256:c69f699fac739922afb57be0cc811475cb18e9a6415c9da2098d21b5e861ab5f`.
+The provenance worker's installed package inventory and copied
+GStreamer/FFmpeg library checksums match the prior monitor worker. The TCP,
+GPIO isolation, heartbeat, appsrc, discontinuity, monitor and provenance changes add no
+dependencies or media plugins. These test images are not release approval or a complete
+release inventory. The GPL FAAD plugin
 and full plugin bundles are not included. The Opus plugin also contains an
 encoder; the separate MP3 and AAC test-encoder plugins are not copied into
 the worker image.
+
+The GitHub Actions media test environment additionally installs the
+distribution `gstreamer1.0-libav` package to run decoder tests. It is a CI-only
+test dependency, not the worker's packaged FFmpeg implementation or evidence
+of release-image license compliance.
 
 Debian's GStreamer core copyright metadata labels the generated parser header
 `gst/parse/grammar.tab.h` GPL-3+. Debian's Meson build generates

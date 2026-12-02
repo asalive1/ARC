@@ -15,10 +15,23 @@ pub enum SourceMediaProfile {
     AlsaL16 {
         device: String,
     },
+    WasapiL16 {
+        device: String,
+    },
     SrtMpegTs {
         host: String,
         port: u16,
         mode: SrtMode,
+    },
+    UdpMpegTs {
+        bind_address: IpAddr,
+        port: u16,
+    },
+    Hls {
+        uri: String,
+    },
+    Icecast {
+        uri: String,
     },
     RtpMp2t {
         bind_address: IpAddr,
@@ -93,16 +106,57 @@ pub enum DestinationMediaProfile {
         port: u16,
         mode: SrtMode,
     },
+    UdpMpegTs {
+        address: IpAddr,
+        port: u16,
+    },
+    Hls {
+        location: String,
+    },
+    Icecast {
+        host: String,
+        port: u16,
+        mount: String,
+        username: String,
+        password: String,
+        codec: StreamingCodec,
+    },
+    AlsaL16 {
+        device: String,
+    },
+    WasapiL16 {
+        device: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamingCodec {
+    Aac,
+    Mp3,
+    Opus,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaPath {
     AlsaL16ToRtpL16,
+    AlsaL16ToAlsaL16,
+    AlsaL16ToWasapiL16,
+    AlsaL16ToUdpMpegTs,
     RtpL16ToRtpL16,
     RtpL24ToRtpL24,
     RtpMp2tToSrtMpegTs,
+    UdpMpegTsToUdpMpegTs,
+    UdpMpegTsToSrtMpegTs,
+    SrtMpegTsToUdpMpegTs,
     SrtMpegTsToSrtMpegTs,
+    HlsToRtpL16,
+    IcecastToRtpL16,
+    RtpL16ToHls,
+    RtpL16ToIcecast,
+    RtpL16ToAlsaL16,
+    RtpL16ToWasapiL16,
     ZephyrConnectRtpToRtpL16,
     ZephyrConnectTcpToRtpL16,
 }
@@ -111,7 +165,11 @@ impl SourceMediaProfile {
     pub const fn adapter_id(&self) -> &'static str {
         match self {
             Self::AlsaL16 { .. } => "alsa_l16",
+            Self::WasapiL16 { .. } => "wasapi_l16",
             Self::SrtMpegTs { .. } => "srt_mpeg_ts",
+            Self::UdpMpegTs { .. } => "udp_mpeg_ts",
+            Self::Hls { .. } => "hls",
+            Self::Icecast { .. } => "icecast",
             Self::RtpMp2t { .. } => "rtp_mp2t",
             Self::RtpL16 { .. } => "rtp_l16",
             Self::RtpL24 { .. } => "rtp_l24",
@@ -127,6 +185,11 @@ impl DestinationMediaProfile {
             Self::RtpL16 { .. } => "rtp_l16",
             Self::RtpL24 { .. } => "rtp_l24",
             Self::SrtMpegTs { .. } => "srt_mpeg_ts",
+            Self::UdpMpegTs { .. } => "udp_mpeg_ts",
+            Self::Hls { .. } => "hls",
+            Self::Icecast { .. } => "icecast",
+            Self::AlsaL16 { .. } => "alsa_l16",
+            Self::WasapiL16 { .. } => "wasapi_l16",
         }
     }
 }
@@ -135,10 +198,22 @@ impl MediaPath {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AlsaL16ToRtpL16 => "alsa_l16_to_rtp_l16",
+            Self::AlsaL16ToAlsaL16 => "alsa_l16_to_alsa_l16",
+            Self::AlsaL16ToWasapiL16 => "alsa_l16_to_wasapi_l16",
+            Self::AlsaL16ToUdpMpegTs => "alsa_l16_to_udp_mpeg_ts",
             Self::RtpL16ToRtpL16 => "rtp_l16_to_rtp_l16",
             Self::RtpL24ToRtpL24 => "rtp_l24_to_rtp_l24",
             Self::RtpMp2tToSrtMpegTs => "rtp_mp2t_to_srt_mpeg_ts",
+            Self::UdpMpegTsToUdpMpegTs => "udp_mpeg_ts_to_udp_mpeg_ts",
+            Self::UdpMpegTsToSrtMpegTs => "udp_mpeg_ts_to_srt_mpeg_ts",
+            Self::SrtMpegTsToUdpMpegTs => "srt_mpeg_ts_to_udp_mpeg_ts",
             Self::SrtMpegTsToSrtMpegTs => "srt_mpeg_ts_to_srt_mpeg_ts",
+            Self::HlsToRtpL16 => "hls_to_rtp_l16",
+            Self::IcecastToRtpL16 => "icecast_to_rtp_l16",
+            Self::RtpL16ToHls => "rtp_l16_to_hls",
+            Self::RtpL16ToIcecast => "rtp_l16_to_icecast",
+            Self::RtpL16ToAlsaL16 => "rtp_l16_to_alsa_l16",
+            Self::RtpL16ToWasapiL16 => "rtp_l16_to_wasapi_l16",
             Self::ZephyrConnectRtpToRtpL16 => "zephyr_connect_rtp_to_rtp_l16",
             Self::ZephyrConnectTcpToRtpL16 => "zephyr_connect_tcp_to_rtp_l16",
         }
@@ -184,18 +259,42 @@ pub fn plan_media_path(
         (SourceMediaProfile::AlsaL16 { .. }, DestinationMediaProfile::RtpL16 { .. }) => {
             Ok(MediaPath::AlsaL16ToRtpL16)
         }
+        (SourceMediaProfile::AlsaL16 { .. }, DestinationMediaProfile::AlsaL16 { .. }) =>
+            Ok(MediaPath::AlsaL16ToAlsaL16),
+        (SourceMediaProfile::AlsaL16 { .. }, DestinationMediaProfile::WasapiL16 { .. }) =>
+            Ok(MediaPath::AlsaL16ToWasapiL16),
+        (SourceMediaProfile::AlsaL16 { .. }, DestinationMediaProfile::UdpMpegTs { .. }) =>
+            Ok(MediaPath::AlsaL16ToUdpMpegTs),
         (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::RtpL16 { .. }) => {
             Ok(MediaPath::RtpL16ToRtpL16)
         }
+        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::Hls { .. }) =>
+            Ok(MediaPath::RtpL16ToHls),
+        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::Icecast { .. }) =>
+            Ok(MediaPath::RtpL16ToIcecast),
+        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::AlsaL16 { .. }) =>
+            Ok(MediaPath::RtpL16ToAlsaL16),
+        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::WasapiL16 { .. }) =>
+            Ok(MediaPath::RtpL16ToWasapiL16),
         (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::RtpL24 { .. }) => {
             Ok(MediaPath::RtpL24ToRtpL24)
         }
+        (SourceMediaProfile::UdpMpegTs { .. }, DestinationMediaProfile::UdpMpegTs { .. }) =>
+            Ok(MediaPath::UdpMpegTsToUdpMpegTs),
+        (SourceMediaProfile::UdpMpegTs { .. }, DestinationMediaProfile::SrtMpegTs { .. }) =>
+            Ok(MediaPath::UdpMpegTsToSrtMpegTs),
+        (SourceMediaProfile::SrtMpegTs { .. }, DestinationMediaProfile::UdpMpegTs { .. }) =>
+            Ok(MediaPath::SrtMpegTsToUdpMpegTs),
         (SourceMediaProfile::RtpMp2t { .. }, DestinationMediaProfile::SrtMpegTs { .. }) => {
             Ok(MediaPath::RtpMp2tToSrtMpegTs)
         }
         (SourceMediaProfile::SrtMpegTs { .. }, DestinationMediaProfile::SrtMpegTs { .. }) => {
             Ok(MediaPath::SrtMpegTsToSrtMpegTs)
         }
+        (SourceMediaProfile::Hls { .. }, DestinationMediaProfile::RtpL16 { .. }) =>
+            Ok(MediaPath::HlsToRtpL16),
+        (SourceMediaProfile::Icecast { .. }, DestinationMediaProfile::RtpL16 { .. }) =>
+            Ok(MediaPath::IcecastToRtpL16),
         (
             SourceMediaProfile::ZephyrConnectRtp { .. },
             DestinationMediaProfile::RtpL16 { .. },
@@ -232,10 +331,39 @@ pub fn estimate_pipeline_requirements(
             Default::default(),
             Default::default(),
         ),
+        MediaPath::AlsaL16ToAlsaL16 => (
+            Some(Platform::Linux),
+            ["alsa".to_owned()].into_iter().collect(),
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+        ),
+        MediaPath::AlsaL16ToWasapiL16 => (
+            Some(Platform::Windows),
+            ["wasapi".to_owned()].into_iter().collect(),
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+        ),
+        MediaPath::RtpL16ToWasapiL16 => (
+            Some(Platform::Windows),
+            ["wasapi".to_owned()].into_iter().collect(),
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+        ),
         MediaPath::RtpL16ToRtpL16
         | MediaPath::RtpL24ToRtpL24
         | MediaPath::RtpMp2tToSrtMpegTs
-        | MediaPath::SrtMpegTsToSrtMpegTs => (
+        | MediaPath::SrtMpegTsToSrtMpegTs
+        | MediaPath::UdpMpegTsToUdpMpegTs
+        | MediaPath::UdpMpegTsToSrtMpegTs
+        | MediaPath::SrtMpegTsToUdpMpegTs
+        | MediaPath::AlsaL16ToUdpMpegTs
+        | MediaPath::RtpL16ToAlsaL16 => (
             None,
             Default::default(),
             None,
@@ -257,6 +385,22 @@ pub fn estimate_pipeline_requirements(
             None,
             Some(48_000 * 2 * 16),
             ["aac-lc".to_owned()].into_iter().collect(),
+            Default::default(),
+        ),
+        MediaPath::HlsToRtpL16 | MediaPath::IcecastToRtpL16 => (
+            None,
+            Default::default(),
+            None,
+            Some(48_000 * 2 * 16),
+            ["aac-lc".to_owned(), "mp3".to_owned(), "opus".to_owned()].into_iter().collect(),
+            Default::default(),
+        ),
+        MediaPath::RtpL16ToHls | MediaPath::RtpL16ToIcecast => (
+            None,
+            Default::default(),
+            None,
+            Some(48_000 * 2 * 16),
+            ["aac-lc".to_owned(), "mp3".to_owned(), "opus".to_owned()].into_iter().collect(),
             Default::default(),
         ),
     };
@@ -285,16 +429,25 @@ pub fn validate_source_profile(source: &SourceMediaProfile) -> Result<(), MediaP
             Err(MediaProfileError::InvalidAlsaDevice)
         }
         SourceMediaProfile::AlsaL16 { .. } => Ok(()),
+        SourceMediaProfile::WasapiL16 { device } if device.trim().is_empty() =>
+            Err(MediaProfileError::InvalidAlsaDevice),
+        SourceMediaProfile::WasapiL16 { .. } => Ok(()),
         SourceMediaProfile::SrtMpegTs { port: 0, .. }
         | SourceMediaProfile::RtpMp2t { port: 0, .. }
         | SourceMediaProfile::RtpL16 { port: 0, .. }
-        | SourceMediaProfile::RtpL24 { port: 0, .. } => Err(MediaProfileError::InvalidPort),
+        | SourceMediaProfile::RtpL24 { port: 0, .. }
+        | SourceMediaProfile::UdpMpegTs { port: 0, .. } => Err(MediaProfileError::InvalidPort),
+        SourceMediaProfile::Hls { uri } | SourceMediaProfile::Icecast { uri } if
+            uri.trim().is_empty() || uri.chars().any(char::is_whitespace) =>
+            Err(MediaProfileError::InvalidHost),
+        SourceMediaProfile::Hls { .. } | SourceMediaProfile::Icecast { .. } => Ok(()),
         SourceMediaProfile::SrtMpegTs { host, .. }
             if host.trim().is_empty() || host.chars().any(char::is_whitespace) =>
         {
             Err(MediaProfileError::InvalidHost)
         }
         SourceMediaProfile::SrtMpegTs { .. } | SourceMediaProfile::RtpMp2t { .. } => Ok(()),
+        SourceMediaProfile::UdpMpegTs { .. } => Ok(()),
         SourceMediaProfile::RtpL16 { payload_type, .. }
         | SourceMediaProfile::RtpL24 { payload_type, .. }
             if !(96..=127).contains(payload_type) =>
@@ -394,7 +547,9 @@ pub fn validate_destination_profile(
     match destination {
         DestinationMediaProfile::RtpL16 { port: 0, .. }
         | DestinationMediaProfile::RtpL24 { port: 0, .. }
-        | DestinationMediaProfile::SrtMpegTs { port: 0, .. } => Err(MediaProfileError::InvalidPort),
+        | DestinationMediaProfile::SrtMpegTs { port: 0, .. }
+        | DestinationMediaProfile::UdpMpegTs { port: 0, .. }
+        | DestinationMediaProfile::Icecast { port: 0, .. } => Err(MediaProfileError::InvalidPort),
         DestinationMediaProfile::RtpL16 { payload_type, .. }
         | DestinationMediaProfile::RtpL24 { payload_type, .. }
             if !(96..=127).contains(payload_type) =>
@@ -406,6 +561,18 @@ pub fn validate_destination_profile(
         {
             Err(MediaProfileError::InvalidHost)
         }
+        DestinationMediaProfile::Hls { location } if location.trim().is_empty() =>
+            Err(MediaProfileError::InvalidHost),
+        DestinationMediaProfile::Icecast { host, mount, username, password, .. } if
+            host.trim().is_empty()
+                || mount.trim().is_empty()
+                || username.trim().is_empty()
+                || password.is_empty() =>
+            Err(MediaProfileError::InvalidHost),
+        DestinationMediaProfile::AlsaL16 { device } if device.trim().is_empty() =>
+            Err(MediaProfileError::InvalidAlsaDevice),
+        DestinationMediaProfile::WasapiL16 { device } if device.trim().is_empty() =>
+            Err(MediaProfileError::InvalidAlsaDevice),
         _ => Ok(()),
     }
 }
@@ -413,6 +580,7 @@ pub fn validate_destination_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StreamingCodec;
     use crate::zephyr::ZephyrTimingMode;
 
     #[test]
@@ -704,6 +872,61 @@ mod tests {
             gpio.expected_provider_fields[6] = Some(0x34);
         }
         assert_eq!(validate_source_profile(&validated_group), Ok(()));
+    }
+
+    #[test]
+    fn plans_phase4_udp_hls_icecast_and_platform_paths() {
+        let udp_source = SourceMediaProfile::UdpMpegTs {
+            bind_address: IpAddr::from([0, 0, 0, 0]),
+            port: 5000,
+        };
+        let udp_destination = DestinationMediaProfile::UdpMpegTs {
+            address: IpAddr::from([127, 0, 0, 1]),
+            port: 5001,
+        };
+        assert_eq!(
+            plan_media_path(&udp_source, &udp_destination),
+            Ok(MediaPath::UdpMpegTsToUdpMpegTs)
+        );
+
+        let hls_source = SourceMediaProfile::Hls {
+            uri: "http://127.0.0.1/playlist.m3u8".to_owned(),
+        };
+        let rtp_destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::from([127, 0, 0, 1]),
+            port: 5004,
+            payload_type: 96,
+        };
+        assert_eq!(
+            plan_media_path(&hls_source, &rtp_destination),
+            Ok(MediaPath::HlsToRtpL16)
+        );
+
+        let icecast_source = SourceMediaProfile::Icecast {
+            uri: "http://127.0.0.1:8000/arc".to_owned(),
+        };
+        assert_eq!(
+            plan_media_path(&icecast_source, &rtp_destination),
+            Ok(MediaPath::IcecastToRtpL16)
+        );
+
+        let rtp_source = SourceMediaProfile::RtpL16 {
+            bind_address: IpAddr::from([0, 0, 0, 0]),
+            port: 5004,
+            payload_type: 96,
+        };
+        let icecast_destination = DestinationMediaProfile::Icecast {
+            host: "127.0.0.1".to_owned(),
+            port: 8000,
+            mount: "/arc".to_owned(),
+            username: "source".to_owned(),
+            password: "test".to_owned(),
+            codec: StreamingCodec::Opus,
+        };
+        assert_eq!(
+            plan_media_path(&rtp_source, &icecast_destination),
+            Ok(MediaPath::RtpL16ToIcecast)
+        );
     }
 
     #[test]

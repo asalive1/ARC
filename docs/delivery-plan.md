@@ -380,6 +380,12 @@ remain open.
 | 5 - Signals and integrations | Normalized signal engine; SCTE-35/additional approved formats; mappings; GPO; Device Server mock/native plugin; automation command listener | Signal timing, plugin state/reconnect, permissions/audit, device acceptance |
 | 6 - Hardening | Backup/restore; security/permission and fault-injection suites; performance/soak; ARM64/Windows validation; operations/install docs | Full definition of done and acceptance report; unresolved gaps explicitly listed |
 
+Phase 4 transport expansion work is in progress on the committed Phase 3
+baseline. UDP MPEG-TS, HLS, Icecast AAC/MP3/Opus, ALSA output and WASAPI
+profiles are being implemented with capability-gated Linux/Windows behavior.
+External endpoints, live playback, Windows WASAPI hardware and release-platform
+validation remain acceptance gates.
+
 Phase 1 update: Linux AMD64 and ARM64 worker images now copy only the required
 app, audioconvert, UDP/RTP, RTP-manager and SRT plugin modules from non-shipped
 Debian extraction stages; the final runtime installs none of the full

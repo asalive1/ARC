@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Changed
+- Began Phase 4 transport expansion: added domain/UI/OpenAPI profile coverage
+  for UDP MPEG-TS, HLS, Icecast AAC/MP3/Opus, ALSA output and WASAPI output.
+  Live and packaged-plugin acceptance remain open.
+
+### Changed
 - Marked recovered Zephyr UDP audio frames discontinuous after packet gaps,
   reassembly errors, timeouts and identity changes in the undeployed candidate.
 - Added an undeployed configurable 0-5000 ms Zephyr UDP decoded-audio delay,

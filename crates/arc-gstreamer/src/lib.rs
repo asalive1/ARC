@@ -464,6 +464,9 @@ impl GstreamerMediaPipeline {
             capabilities.source_adapters.insert("alsa_l16".to_owned());
             capabilities.audio_backends.insert("alsa".to_owned());
         }
+        if enable_alsa && available(&["alsasink"]) {
+            capabilities.destination_adapters.insert("alsa_l16".to_owned());
+        }
         if available(&["udpsrc", "rtpjitterbuffer", "rtpL16depay"]) {
             capabilities.source_adapters.insert("rtp_l16".to_owned());
         }
@@ -477,6 +480,32 @@ impl GstreamerMediaPipeline {
             capabilities
                 .source_adapters
                 .insert("srt_mpeg_ts".to_owned());
+        }
+        if available(&["udpsrc", "tsdemux", "mpegtsmux"]) {
+            capabilities
+                .source_adapters
+                .insert("udp_mpeg_ts".to_owned());
+            capabilities
+                .destination_adapters
+                .insert("udp_mpeg_ts".to_owned());
+        }
+        if available(&["souphttpsrc", "hlsdemux", "decodebin"]) {
+            capabilities.source_adapters.insert("hls".to_owned());
+        }
+        if available(&["souphttpsrc", "decodebin"]) {
+            capabilities.source_adapters.insert("icecast".to_owned());
+        }
+        if available(&["hlssink2"]) {
+            capabilities.destination_adapters.insert("hls".to_owned());
+        }
+        if available(&["shout2send"]) {
+            capabilities.destination_adapters.insert("icecast".to_owned());
+        }
+        if available(&["wasapisrc"]) {
+            capabilities.source_adapters.insert("wasapi_l16".to_owned());
+        }
+        if available(&["wasapisink"]) {
+            capabilities.destination_adapters.insert("wasapi_l16".to_owned());
         }
         if available(&[
             "appsrc",
@@ -2081,6 +2110,15 @@ pub fn pipeline_description(
         .map_err(|error| pipeline_error("invalid_media_profile", error.to_string()))?;
     let description = match (path, source, destination) {
         (
+            MediaPath::UdpMpegTsToUdpMpegTs,
+            SourceMediaProfile::UdpMpegTs { bind_address, port: source_port },
+            DestinationMediaProfile::UdpMpegTs { address, port: destination_port },
+        ) => format!(
+            "udpsrc address={} port={source_port} ! tsdemux ! mpegtsmux ! udpsink host={} port={destination_port} sync=false async=false",
+            gst_string(&bind_address.to_string())?,
+            gst_string(&address.to_string())?,
+        ),
+        (
             MediaPath::AlsaL16ToRtpL16,
             SourceMediaProfile::AlsaL16 { device },
             DestinationMediaProfile::RtpL16 {
@@ -2183,6 +2221,76 @@ pub fn pipeline_description(
             )?)?,
         ),
         (
+            MediaPath::UdpMpegTsToSrtMpegTs,
+            SourceMediaProfile::UdpMpegTs { bind_address, port },
+            DestinationMediaProfile::SrtMpegTs { host, port: destination_port, mode },
+        ) => format!(
+            "udpsrc address={} port={port} ! tsdemux ! mpegtsmux ! srtsink uri={} async=false",
+            gst_string(&bind_address.to_string())?,
+            gst_string(&srt_uri(host, *destination_port, *mode)?)?,
+        ),
+        (
+            MediaPath::SrtMpegTsToUdpMpegTs,
+            SourceMediaProfile::SrtMpegTs { host, port, mode },
+            DestinationMediaProfile::UdpMpegTs { address, port: destination_port },
+        ) => format!(
+            "srtsrc uri={} ! mpegtsmux ! udpsink host={} port={destination_port} sync=false async=false",
+            gst_string(&srt_uri(host, *port, *mode)?)?,
+            gst_string(&address.to_string())?,
+        ),
+        (
+            MediaPath::HlsToRtpL16,
+            SourceMediaProfile::Hls { uri },
+            DestinationMediaProfile::RtpL16 { address, port, payload_type },
+        ) => format!(
+            "souphttpsrc location={} ! hlsdemux ! decodebin ! audioconvert ! audioresample ! \
+             audio/x-raw,format=S16BE,rate=48000,channels=2 ! rtpL16pay pt={payload_type} ! \
+             udpsink host={} port={port} sync=false async=false",
+            gst_string(uri)?,
+            gst_string(&address.to_string())?,
+        ),
+        (
+            MediaPath::IcecastToRtpL16,
+            SourceMediaProfile::Icecast { uri },
+            DestinationMediaProfile::RtpL16 { address, port, payload_type },
+        ) => format!(
+            "souphttpsrc location={} ! decodebin ! audioconvert ! audioresample ! \
+             audio/x-raw,format=S16BE,rate=48000,channels=2 ! rtpL16pay pt={payload_type} ! \
+             udpsink host={} port={port} sync=false async=false",
+            gst_string(uri)?,
+            gst_string(&address.to_string())?,
+        ),
+        (
+            MediaPath::RtpL16ToHls,
+            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type },
+            DestinationMediaProfile::Hls { location },
+        ) => format!(
+            "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
+             rtpjitterbuffer ! rtpL16depay ! audioconvert ! avenc_aac ! hlssink2 location={}",
+            gst_string(&bind_address.to_string())?,
+            gst_string(location)?,
+        ),
+        (
+            MediaPath::RtpL16ToIcecast,
+            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type },
+            DestinationMediaProfile::Icecast { host, port, mount, username, password, codec },
+        ) => {
+            let encoder = match codec {
+                arc_domain::StreamingCodec::Aac => "avenc_aac",
+                arc_domain::StreamingCodec::Mp3 => "lamemp3enc",
+                arc_domain::StreamingCodec::Opus => "opusenc",
+            };
+            format!(
+                "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
+                 rtpjitterbuffer ! rtpL16depay ! audioconvert ! {encoder} ! shout2send ip={} port={port} mount={} username={} password={} async=false",
+                gst_string(&bind_address.to_string())?,
+                gst_string(&host.to_string())?,
+                gst_string(mount)?,
+                gst_string(username)?,
+                gst_string(password)?,
+            )
+        }
+        (
             MediaPath::ZephyrConnectRtpToRtpL16 | MediaPath::ZephyrConnectTcpToRtpL16,
             SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. },
             DestinationMediaProfile::RtpL16 {
@@ -2210,6 +2318,13 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
     let description = match source {
         SourceMediaProfile::AlsaL16 { device } => format!(
             "alsasrc device={} ! \
+             audio/x-raw,format=S16LE,rate=48000,channels=2 ! \
+             audioconvert ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
+             tee name=source_tee",
+            gst_string(device)?,
+        ),
+        SourceMediaProfile::WasapiL16 { device } => format!(
+            "wasapisrc device={} ! \
              audio/x-raw,format=S16LE,rate=48000,channels=2 ! \
              audioconvert ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
              tee name=source_tee",
@@ -2245,6 +2360,20 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
                 "application/x-rtp,media=(string)video,clock-rate=(int)90000,\
                  encoding-name=(string)MP2T,payload=(int)33"
             )?,
+        ),
+        SourceMediaProfile::UdpMpegTs { bind_address, port } => format!(
+            "udpsrc address={} port={port} ! tsdemux ! tee name=source_tee",
+            gst_string(&bind_address.to_string())?,
+        ),
+        SourceMediaProfile::Hls { uri } => format!(
+            "souphttpsrc location={} ! hlsdemux ! decodebin ! audioconvert ! audioresample ! \
+             audio/x-raw,format=S16BE,rate=48000,channels=2 ! tee name=source_tee",
+            gst_string(uri)?,
+        ),
+        SourceMediaProfile::Icecast { uri } => format!(
+            "souphttpsrc location={} ! decodebin ! audioconvert ! audioresample ! \
+             audio/x-raw,format=S16BE,rate=48000,channels=2 ! tee name=source_tee",
+            gst_string(uri)?,
         ),
         SourceMediaProfile::SrtMpegTs { host, port, mode } => format!(
             "srtsrc uri={} ! tee name=source_tee",
@@ -2287,6 +2416,27 @@ fn shared_branch_description(
         destination,
     ) {
         (
+            Ok(MediaPath::UdpMpegTsToUdpMpegTs),
+            DestinationMediaProfile::UdpMpegTs { address, port },
+        ) => format!(
+            "{queue} ! mpegtsmux ! udpsink host={} port={port} sync=false async=false",
+            gst_string(&address.to_string())?,
+        ),
+        (
+            Ok(MediaPath::UdpMpegTsToSrtMpegTs | MediaPath::SrtMpegTsToUdpMpegTs),
+            DestinationMediaProfile::SrtMpegTs { host, port, mode },
+        ) => format!(
+            "{queue} ! srtsink uri={} async=false wait-for-connection=false",
+            gst_string(&srt_uri(host, *port, *mode)?)?,
+        ),
+        (
+            Ok(MediaPath::SrtMpegTsToUdpMpegTs),
+            DestinationMediaProfile::UdpMpegTs { address, port },
+        ) => format!(
+            "{queue} ! mpegtsmux ! udpsink host={} port={port} sync=false async=false",
+            gst_string(&address.to_string())?,
+        ),
+        (
             Ok(MediaPath::AlsaL16ToRtpL16 | MediaPath::RtpL16ToRtpL16),
             DestinationMediaProfile::RtpL16 {
                 address,
@@ -2309,6 +2459,45 @@ fn shared_branch_description(
             "{queue} ! rtpL24pay pt={payload_type} ! \
              udpsink host={} port={port} sync=false async=false",
             gst_string(&address.to_string())?,
+        ),
+        (
+            Ok(MediaPath::RtpL16ToHls),
+            DestinationMediaProfile::Hls { location },
+        ) => format!(
+            "{queue} ! audioconvert ! avenc_aac ! hlssink2 location={} playlist-location={} max-files=5",
+            gst_string(location)?,
+            gst_string(&format!("{location}.m3u8"))?,
+        ),
+        (
+            Ok(MediaPath::RtpL16ToIcecast),
+            DestinationMediaProfile::Icecast { host, port, mount, username, password, codec },
+        ) => {
+            let encoder = match codec {
+                arc_domain::StreamingCodec::Aac => "avenc_aac",
+                arc_domain::StreamingCodec::Mp3 => "lamemp3enc",
+                arc_domain::StreamingCodec::Opus => "opusenc",
+            };
+            format!(
+                "{queue} ! audioconvert ! {encoder} ! shout2send ip={} port={port} mount={} username={} password={} async=false",
+                gst_string(&host.to_string())?,
+                gst_string(mount)?,
+                gst_string(username)?,
+                gst_string(password)?,
+            )
+        }
+        (
+            Ok(MediaPath::RtpL16ToAlsaL16),
+            DestinationMediaProfile::AlsaL16 { device },
+        ) => format!(
+            "{queue} ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! alsasink device={} sync=false",
+            gst_string(device)?,
+        ),
+        (
+            Ok(MediaPath::RtpL16ToWasapiL16 | MediaPath::AlsaL16ToWasapiL16),
+            DestinationMediaProfile::WasapiL16 { device },
+        ) => format!(
+            "{queue} ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! wasapisink device={} sync=false",
+            gst_string(device)?,
         ),
         (
             Ok(MediaPath::RtpMp2tToSrtMpegTs | MediaPath::SrtMpegTsToSrtMpegTs),

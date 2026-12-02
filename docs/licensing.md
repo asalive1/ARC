@@ -18,6 +18,11 @@ On 2026-12-02 the test server replaced its Phase 3 software-GPIO images with
 `arc-phase3-completion-{api,ui,worker}:20261202`. This rollout adds no
 dependency-manifest change. Live license release review remains pending.
 
+Phase 4 transport profiles may use existing GStreamer HLS/HTTP, MPEG-TS,
+Shout/Icecast and platform sink elements. Distribution/plugin license metadata
+must be inventoried before those elements are shipped or enabled as production
+defaults.
+
 The undeployed UDP delay candidate uses the existing GStreamer core `queue`
 and `identity` elements; it adds no dependency or deployment image.
 

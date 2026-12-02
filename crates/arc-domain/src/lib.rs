@@ -6,7 +6,7 @@ pub mod zephyr_identity;
 pub use media::{
     estimate_pipeline_requirements, plan_media_path, validate_destination_profile,
     validate_source_profile, DestinationMediaProfile, MediaPath, MediaProfileError,
-    PipelineEstimate, SourceMediaProfile, SrtMode,
+    PipelineEstimate, SourceMediaProfile, SrtMode, StreamingCodec,
 };
 pub use worker::{
     select_worker, Architecture, PipelineRequirements, PlacementDecision, PlacementError,

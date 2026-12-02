@@ -607,6 +607,7 @@ function WorkspaceApp({
   const [sourceKind, setSourceKind] =
     useState<SourceMediaProfile["kind"]>("srt_mpeg_ts");
   const [sourceDevice, setSourceDevice] = useState("hw:1,0");
+  const [sourceUri, setSourceUri] = useState("");
   const [sourceHost, setSourceHost] = useState("127.0.0.1");
   const [sourceBindAddress, setSourceBindAddress] = useState("0.0.0.0");
   const [sourcePort, setSourcePort] = useState("5000");
@@ -628,6 +629,13 @@ function WorkspaceApp({
     useState("127.0.0.1");
   const [destinationPort, setDestinationPort] = useState("6000");
   const [destinationPayloadType, setDestinationPayloadType] = useState("96");
+  const [destinationLocation, setDestinationLocation] = useState("/var/lib/arc/hls");
+  const [destinationIcecastHost, setDestinationIcecastHost] = useState("127.0.0.1");
+  const [destinationIcecastMount, setDestinationIcecastMount] = useState("/arc");
+  const [destinationIcecastUsername, setDestinationIcecastUsername] = useState("source");
+  const [destinationIcecastPassword, setDestinationIcecastPassword] = useState("");
+  const [destinationIcecastCodec, setDestinationIcecastCodec] =
+    useState<"aac" | "mp3" | "opus">("aac");
   const [destinationMode, setDestinationMode] =
     useState<"caller" | "listener">("caller");
   const [sourceId, setSourceId] = useState("");
@@ -818,6 +826,13 @@ function WorkspaceApp({
       setSourceKind(record.configuration.kind);
       if (record.configuration.kind === "alsa_l16") {
         setSourceDevice(record.configuration.device);
+      } else if (record.configuration.kind === "wasapi_l16") {
+        setSourceDevice(record.configuration.device);
+      } else if (record.configuration.kind === "udp_mpeg_ts") {
+        setSourceBindAddress(record.configuration.bindAddress);
+        setSourcePort(String(record.configuration.port));
+      } else if (record.configuration.kind === "hls" || record.configuration.kind === "icecast") {
+        setSourceUri(record.configuration.uri);
       } else if (record.configuration.kind === "srt_mpeg_ts") {
         setSourceHost(record.configuration.host);
         setSourcePort(String(record.configuration.port));
@@ -859,12 +874,27 @@ function WorkspaceApp({
     setEditingDestinationId(record.id);
     setDestinationName(record.friendlyName);
     setDestinationKind(record.configuration.kind);
-    setDestinationPort(String(record.configuration.port));
     if (record.configuration.kind === "srt_mpeg_ts") {
       setDestinationAddress(record.configuration.host);
+      setDestinationPort(String(record.configuration.port));
       setDestinationMode(record.configuration.mode);
+    } else if (record.configuration.kind === "udp_mpeg_ts") {
+      setDestinationAddress(record.configuration.address);
+      setDestinationPort(String(record.configuration.port));
+    } else if (record.configuration.kind === "hls") {
+      setDestinationLocation(record.configuration.location);
+    } else if (record.configuration.kind === "icecast") {
+      setDestinationIcecastHost(record.configuration.host);
+      setDestinationPort(String(record.configuration.port));
+      setDestinationIcecastMount(record.configuration.mount);
+      setDestinationIcecastUsername(record.configuration.username);
+      setDestinationIcecastPassword(record.configuration.password);
+      setDestinationIcecastCodec(record.configuration.codec);
+    } else if (record.configuration.kind === "alsa_l16" || record.configuration.kind === "wasapi_l16") {
+      setSourceDevice(record.configuration.device);
     } else {
       setDestinationAddress(record.configuration.address);
+      setDestinationPort(String(record.configuration.port));
       setDestinationPayloadType(String(record.configuration.payloadType));
     }
   }
@@ -939,6 +969,18 @@ function WorkspaceApp({
     const profile: SourceMediaProfile = (() => {
       if (sourceKind === "alsa_l16") {
         return { kind: "alsa_l16", device: sourceDevice };
+      }
+      if (sourceKind === "wasapi_l16") {
+        return { kind: "wasapi_l16", device: sourceDevice };
+      }
+      if (sourceKind === "udp_mpeg_ts") {
+        return { kind: "udp_mpeg_ts", bindAddress: sourceBindAddress, port: Number(sourcePort) };
+      }
+      if (sourceKind === "hls") {
+        return { kind: "hls", uri: sourceUri };
+      }
+      if (sourceKind === "icecast") {
+        return { kind: "icecast", uri: sourceUri };
       }
       if (sourceKind === "srt_mpeg_ts") {
         return {
@@ -1049,6 +1091,29 @@ function WorkspaceApp({
           port: Number(destinationPort),
           mode: destinationMode,
         };
+      }
+      if (destinationKind === "udp_mpeg_ts") {
+        return { kind: "udp_mpeg_ts", address: destinationAddress, port: Number(destinationPort) };
+      }
+      if (destinationKind === "hls") {
+        return { kind: "hls", location: destinationLocation };
+      }
+      if (destinationKind === "icecast") {
+        return {
+          kind: "icecast",
+          host: destinationIcecastHost,
+          port: Number(destinationPort),
+          mount: destinationIcecastMount,
+          username: destinationIcecastUsername,
+          password: destinationIcecastPassword,
+          codec: destinationIcecastCodec,
+        };
+      }
+      if (destinationKind === "alsa_l16") {
+        return { kind: "alsa_l16", device: sourceDevice };
+      }
+      if (destinationKind === "wasapi_l16") {
+        return { kind: "wasapi_l16", device: sourceDevice };
       }
       return {
         kind: destinationKind,
@@ -1435,6 +1500,8 @@ function WorkspaceApp({
                   onDismissDiscovery={() => zephyrDiscovery.reset()}
                   sourceMode={sourceMode}
                   onSourceModeChange={setSourceMode}
+                  sourceUri={sourceUri}
+                  onSourceUriChange={setSourceUri}
                   saving={createSource.isPending || updateSource.isPending}
                 />
                 {gpioSource && (
@@ -1496,6 +1563,18 @@ function WorkspaceApp({
                   onDestinationPortChange={setDestinationPort}
                   destinationPayloadType={destinationPayloadType}
                   onDestinationPayloadTypeChange={setDestinationPayloadType}
+                  destinationLocation={destinationLocation}
+                  onDestinationLocationChange={setDestinationLocation}
+                  destinationIcecastHost={destinationIcecastHost}
+                  onDestinationIcecastHostChange={setDestinationIcecastHost}
+                  destinationIcecastMount={destinationIcecastMount}
+                  onDestinationIcecastMountChange={setDestinationIcecastMount}
+                  destinationIcecastUsername={destinationIcecastUsername}
+                  onDestinationIcecastUsernameChange={setDestinationIcecastUsername}
+                  destinationIcecastPassword={destinationIcecastPassword}
+                  onDestinationIcecastPasswordChange={setDestinationIcecastPassword}
+                  destinationIcecastCodec={destinationIcecastCodec}
+                  onDestinationIcecastCodecChange={setDestinationIcecastCodec}
                   destinationMode={destinationMode}
                   onDestinationModeChange={setDestinationMode}
                   saving={
@@ -2324,6 +2403,8 @@ type ResourceWorkspaceProps =
       onProfileKindChange: (kind: SourceMediaProfile["kind"]) => void;
       sourceDevice: string;
       onSourceDeviceChange: (value: string) => void;
+      sourceUri: string;
+      onSourceUriChange: (value: string) => void;
       sourceHost: string;
       onSourceHostChange: (value: string) => void;
       sourceBindAddress: string;
@@ -2387,6 +2468,18 @@ type ResourceWorkspaceProps =
       onDestinationPortChange: (value: string) => void;
       destinationPayloadType: string;
       onDestinationPayloadTypeChange: (value: string) => void;
+      destinationLocation: string;
+      onDestinationLocationChange: (value: string) => void;
+      destinationIcecastHost: string;
+      onDestinationIcecastHostChange: (value: string) => void;
+      destinationIcecastMount: string;
+      onDestinationIcecastMountChange: (value: string) => void;
+      destinationIcecastUsername: string;
+      onDestinationIcecastUsernameChange: (value: string) => void;
+      destinationIcecastPassword: string;
+      onDestinationIcecastPasswordChange: (value: string) => void;
+      destinationIcecastCodec: "aac" | "mp3" | "opus";
+      onDestinationIcecastCodecChange: (value: "aac" | "mp3" | "opus") => void;
       destinationMode: "caller" | "listener";
       onDestinationModeChange: (value: "caller" | "listener") => void;
       saving: boolean;
@@ -2600,13 +2693,26 @@ function SourceFields(
         <MenuItem value="srt_mpeg_ts">SRT MPEG-TS</MenuItem>
         <MenuItem value="rtp_l16">RTP L16</MenuItem>
         <MenuItem value="rtp_l24">RTP L24</MenuItem>
+        <MenuItem value="udp_mpeg_ts">UDP MPEG-TS</MenuItem>
+        <MenuItem value="hls">HLS</MenuItem>
+        <MenuItem value="icecast">Icecast</MenuItem>
         <MenuItem value="alsa_l16">ALSA</MenuItem>
+        <MenuItem value="wasapi_l16">WASAPI</MenuItem>
         <MenuItem value="zephyr_connect_rtp">Zephyr Connect (UDP/RTP)</MenuItem>
         <MenuItem value="zephyr_connect_tcp">Zephyr Connect (TCP/AAC)</MenuItem>
         {props.profileKind === "rtp_mp2t" && (
           <MenuItem value="rtp_mp2t">Legacy RTP MPEG-TS</MenuItem>
         )}
       </TextField>
+      {(props.profileKind === "hls" || props.profileKind === "icecast") && (
+        <TextField
+          label={props.profileKind === "hls" ? "HLS URI" : "Icecast stream URI"}
+          disabled={props.disabled}
+          value={props.sourceUri}
+          onChange={(event) => props.onSourceUriChange(event.target.value)}
+          required
+        />
+      )}
       {(props.profileKind === "rtp_l16" ||
         props.profileKind === "rtp_l24") && (
         <Typography variant="caption" color="text.secondary">
@@ -2867,7 +2973,44 @@ function DestinationFields(
         <MenuItem value="srt_mpeg_ts">SRT MPEG-TS</MenuItem>
         <MenuItem value="rtp_l16">RTP L16</MenuItem>
         <MenuItem value="rtp_l24">RTP L24</MenuItem>
+        <MenuItem value="udp_mpeg_ts">UDP MPEG-TS</MenuItem>
+        <MenuItem value="hls">HLS</MenuItem>
+        <MenuItem value="icecast">Icecast</MenuItem>
+        <MenuItem value="alsa_l16">ALSA</MenuItem>
+        <MenuItem value="wasapi_l16">WASAPI</MenuItem>
       </TextField>
+      {props.profileKind === "hls" && (
+        <TextField
+          label="HLS segment location"
+          disabled={props.disabled}
+          value={props.destinationLocation}
+          onChange={(event) => props.onDestinationLocationChange(event.target.value)}
+          required
+        />
+      )}
+      {props.profileKind === "icecast" && (
+        <>
+          <TextField label="Icecast host" disabled={props.disabled}
+            value={props.destinationIcecastHost}
+            onChange={(event) => props.onDestinationIcecastHostChange(event.target.value)} required />
+          <TextField label="Mount" disabled={props.disabled}
+            value={props.destinationIcecastMount}
+            onChange={(event) => props.onDestinationIcecastMountChange(event.target.value)} required />
+          <TextField label="Username" disabled={props.disabled}
+            value={props.destinationIcecastUsername}
+            onChange={(event) => props.onDestinationIcecastUsernameChange(event.target.value)} required />
+          <TextField label="Password" type="password" disabled={props.disabled}
+            value={props.destinationIcecastPassword}
+            onChange={(event) => props.onDestinationIcecastPasswordChange(event.target.value)} required />
+          <TextField select label="Codec" disabled={props.disabled}
+            value={props.destinationIcecastCodec}
+            onChange={(event) => props.onDestinationIcecastCodecChange(event.target.value as "aac" | "mp3" | "opus")}>
+            <MenuItem value="aac">AAC</MenuItem>
+            <MenuItem value="mp3">MP3</MenuItem>
+            <MenuItem value="opus">Opus</MenuItem>
+          </TextField>
+        </>
+      )}
       {props.profileKind === "rtp_l24" && (
         <Typography variant="caption" color="text.secondary">
           48 kHz stereo linear PCM · dynamic RTP payload type

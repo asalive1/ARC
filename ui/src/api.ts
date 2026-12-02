@@ -24,6 +24,10 @@ export interface Readiness {
 
 export type SourceMediaProfile =
   | { kind: "alsa_l16"; device: string }
+  | { kind: "wasapi_l16"; device: string }
+  | { kind: "udp_mpeg_ts"; bindAddress: string; port: number }
+  | { kind: "hls"; uri: string }
+  | { kind: "icecast"; uri: string }
   | {
       kind: "srt_mpeg_ts";
       host: string;
@@ -96,6 +100,11 @@ export type SourceMediaProfile =
 export type DestinationMediaProfile =
   | { kind: "rtp_l16"; address: string; port: number; payloadType: number }
   | { kind: "rtp_l24"; address: string; port: number; payloadType: number }
+  | { kind: "udp_mpeg_ts"; address: string; port: number }
+  | { kind: "hls"; location: string }
+  | { kind: "icecast"; host: string; port: number; mount: string; username: string; password: string; codec: "aac" | "mp3" | "opus" }
+  | { kind: "alsa_l16"; device: string }
+  | { kind: "wasapi_l16"; device: string }
   | {
       kind: "srt_mpeg_ts";
       host: string;

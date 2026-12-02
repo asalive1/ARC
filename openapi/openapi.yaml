@@ -1512,6 +1512,27 @@ components:
       description: RTP L16/L24 use 48 kHz stereo linear PCM and endpoint-local dynamic payload types. RTP MP2T is retained for existing source records.
       oneOf:
         - type: object
+          required: [kind, bindAddress, port]
+          properties:
+            kind: {type: string, const: udp_mpeg_ts}
+            bindAddress: {type: string}
+            port: {type: integer, minimum: 1, maximum: 65535}
+        - type: object
+          required: [kind, uri]
+          properties:
+            kind: {type: string, const: hls}
+            uri: {type: string, minLength: 1}
+        - type: object
+          required: [kind, uri]
+          properties:
+            kind: {type: string, const: icecast}
+            uri: {type: string, minLength: 1}
+        - type: object
+          required: [kind, device]
+          properties:
+            kind: {type: string, const: wasapi_l16}
+            device: {type: string, minLength: 1}
+        - type: object
           required: [kind, device]
           properties:
             kind:
@@ -1758,6 +1779,37 @@ components:
     DestinationMediaProfile:
       description: RTP L24 uses 48 kHz stereo linear PCM and an endpoint-local dynamic payload type.
       oneOf:
+        - type: object
+          required: [kind, address, port]
+          properties:
+            kind: {type: string, const: udp_mpeg_ts}
+            address: {type: string}
+            port: {type: integer, minimum: 1, maximum: 65535}
+        - type: object
+          required: [kind, location]
+          properties:
+            kind: {type: string, const: hls}
+            location: {type: string, minLength: 1}
+        - type: object
+          required: [kind, host, port, mount, username, password, codec]
+          properties:
+            kind: {type: string, const: icecast}
+            host: {type: string, minLength: 1}
+            port: {type: integer, minimum: 1, maximum: 65535}
+            mount: {type: string, minLength: 1}
+            username: {type: string, minLength: 1}
+            password: {type: string, minLength: 1}
+            codec: {type: string, enum: [aac, mp3, opus]}
+        - type: object
+          required: [kind, device]
+          properties:
+            kind: {type: string, const: alsa_l16}
+            device: {type: string, minLength: 1}
+        - type: object
+          required: [kind, device]
+          properties:
+            kind: {type: string, const: wasapi_l16}
+            device: {type: string, minLength: 1}
         - type: object
           required: [kind, address, port, payloadType]
           properties:

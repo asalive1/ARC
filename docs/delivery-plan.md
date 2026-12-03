@@ -386,6 +386,96 @@ profiles are being implemented with capability-gated Linux/Windows behavior.
 External endpoints, live playback, Windows WASAPI hardware and release-platform
 validation remain acceptance gates.
 
+The source-tree native-output milestone fixes RTP L16 endian conversion for
+ALSA/WASAPI, Linux/Windows backend placement, and shared ALSA output. Tests
+verify exact PCM bytes in single/shared graphs and delivery to the Linux ALSA
+software `null` sink. They do not validate physical audio devices or Windows
+WASAPI. Unsupported ALSA-to-WASAPI and ALSA-to-UDP MPEG-TS paths now fail
+planning; WASAPI input routing remains unimplemented. This is not deployed.
+
+The Windows x86-64 worker now has a verified native developer build. A native
+test loads the WASAPI factory and constructs single/shared graphs with the
+requested endpoint ID without opening hardware; byte-level conversion tests
+also pass on Windows. The source-tree UI can edit the WASAPI output endpoint.
+This is not a distributable package or a live hardware test. A reviewed
+runtime/DLL and license closure, compatible protocol-3 controller rollout,
+secure Windows worker connectivity, and hardware acceptance remain open.
+
+The 2026-12-02 source-tree UDP/SRT milestone corrects UDP -> UDP, UDP -> SRT
+and SRT -> UDP to pass through the complete MPEG transport stream without
+demux/remux. Isolated tests cover exact multi-PID byte preservation in single
+and shared graphs, next-generation restart, mixed UDP/SRT fan-out and sibling
+survival after Stop. UDP AAC preview now demuxes only its own branch; active
+and reserved preview tests verify nonzero PCM without interrupting routing.
+The full media suite passes 85 tests with one one-hour soak ignored, and the
+worker test targets type-check. Byte-preservation/fan-out and capability tests
+also pass using the unchanged packaged worker runtime libraries.
+These changes are not deployed; the live validation-fix images remain unchanged.
+The next source-tree streaming milestone now verifies generated RTP L16 ->
+AAC HLS segments -> local HTTP playback -> nonzero RTP L16 PCM in both single
+and shared graphs. It tests a three-entry playlist and rollover beyond the
+five-completed-fragment retention limit (an additional open fragment may exist).
+Shared HTTP/Icecast-profile inputs decode AAC ADTS, MP3 and Ogg/Opus fixtures.
+These are local HTTP fixtures, not a live Icecast server acceptance test.
+HLS output placement now requires the selected AAC encoder instead of every
+streaming codec, and segment paths require one numeric placeholder.
+The next lifecycle milestone accepts idle HLS Start promptly and keeps the
+route Starting indefinitely until real audio arrives or Stop is requested.
+Protocol 3 adds pending acknowledgement and authenticated, session/generation-
+fenced readiness persistence; API and worker must be upgraded together.
+Generated-media tests cover single/shared idle Start, bounded Stop, socket
+release, next-generation restart and playable short-gap recovery without
+synthetic audio. An isolated PostgreSQL/API/real-worker test covers duplicate
+Start, pending Stop, actual readiness, stale/late updates and an HLS write
+failure with a healthy, decodable sibling output.
+The preceding streaming milestone passed 40 domain, 87 media and 96 UI tests,
+with one one-hour media soak ignored; the UI production build passed.
+Lifecycle verification passes 88 media, 54 worker, 30 API, five shared and
+five infrastructure unit tests, plus four simulator tests. The real
+API/worker/PostgreSQL lifecycle test and existing route-batch database
+regression pass separately; the lifecycle test also reconnects while idle.
+Workspace test targets pass a locked type-check. Other ignored acceptance
+tests, including the one-hour media soak, were not run for this milestone.
+No new streaming plugins or images have been shipped or deployed.
+The source-tree Icecast publishing milestone now verifies MP3 and Ogg/Opus
+against an isolated real Icecast server, not just HTTP files. Single/shared
+round trips yield nonzero RTP PCM; MIME types, special-character passwords,
+idle readiness, repeated Stop, same-mount next-generation restart and sibling
+survival pass. Incorrect authentication fails explicitly, including durable
+API Failed reporting instead of false Running. The unreleased protocol-3
+startup tracker now covers both HLS and Icecast. Codec placement requests
+only the selected encoder/container capability.
+
+The source-tree tracker now persists post-start HLS/Icecast state changes.
+Recognized transient Icecast failures return to Starting and retry at five-second
+intervals; Stop cancels pending attempts and fences recovery. A connected
+worker-control session is currently required to schedule retries, and the delay
+restarts after reconnect. Recognized Shout login failures remain Failed, but a
+401 during protocol discovery can be mistaken for a socket failure and retried.
+Complete authentication classification remains open. This is not yet a deployed
+or WAN/soak acceptance result.
+
+User decision 2026-12-02: defer AAC publishing, reject it explicitly, and
+complete MP3/Ogg-Opus without a patched third-party publisher. The UI defaults
+to MP3 and explains the unavailable AAC option. Existing AAC inputs and HLS
+encoding are unchanged. These remain source-only changes; live validation
+images and catalog settings are unchanged.
+
+Publishing verification passes 41 domain, 88 media, 54 worker, 30 API, five
+shared, five infrastructure and four simulator tests; 96 UI tests and the UI
+production build pass. Both real-Icecast integration tests, the combined
+streaming startup/API/PostgreSQL test and the existing route-batch database
+regression pass separately. The locked workspace test-target check and OpenAPI
+parsing with all 182 local references pass. The one-hour soak and other ignored
+acceptance tests were not run for this milestone.
+
+Next: resolve ambiguous authentication failures and disconnected-control retry
+behavior, then complete reviewed runtime plugin packaging/license closure,
+native ALSA/WASAPI support and hardware checks,
+then coordinated deployment and end-to-end/soak acceptance. Profile enums or
+launch descriptions alone do not establish those transports as functional.
+AAC publishing remains deferred pending a compatible, reviewed publisher.
+
 Phase 1 update: Linux AMD64 and ARM64 worker images now copy only the required
 app, audioconvert, UDP/RTP, RTP-manager and SRT plugin modules from non-shipped
 Debian extraction stages; the final runtime installs none of the full

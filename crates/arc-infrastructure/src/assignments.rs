@@ -1,4 +1,4 @@
-use arc_application::{PortError, PortResult};
+use arc_application::{PipelineObservation, PipelineObservedState, PortError, PortResult};
 use arc_domain::{select_worker, PipelineRequirements, PlacementDecision};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -535,6 +535,78 @@ impl PgAssignments {
             .await
             .map_err(|error| error_with("database_error", error))?;
         Ok(snapshot)
+    }
+
+    pub async fn record_streaming_start_observation(
+        &self,
+        worker_id: Uuid,
+        session_id: Uuid,
+        assignment_id: Uuid,
+        observation: &PipelineObservation,
+    ) -> PortResult<bool> {
+        let observed_state = match observation.state {
+            PipelineObservedState::Preparing => "starting",
+            PipelineObservedState::Running => "running",
+            PipelineObservedState::Degraded => "degraded",
+            PipelineObservedState::Failed => "failed",
+            _ => {
+                return Err(PortError {
+                    code: "invalid_pipeline_observation",
+                    message: "streaming observation must be preparing, running, degraded or failed".to_owned(),
+                })
+            }
+        };
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| error_with("database_error", error))?;
+        let current: Option<Uuid> = sqlx::query_scalar(
+            "SELECT session_id FROM worker_control_sessions WHERE worker_id = $1 FOR SHARE",
+        )
+        .bind(worker_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| error_with("database_error", error))?;
+        if current != Some(session_id) {
+            return Err(PortError {
+                code: "worker_session_replaced",
+                message: "streaming observation belongs to a replaced worker session".to_owned(),
+            });
+        }
+        let row = sqlx::query_as::<_, AssignmentSnapshotRow>(
+            "UPDATE pipeline_assignments SET observed_state = $5, updated_at = clock_timestamp() \
+             WHERE id = $1 AND resource_type = 'pipeline' AND resource_id = $2 \
+             AND worker_id = $3 AND generation = $4 AND desired_state = 'running' \
+             AND observed_state IN ('starting', 'running', 'degraded') AND observed_state <> $5 \
+             AND route_configuration->'destination'->>'kind' IN ('hls', 'icecast') \
+             RETURNING id, resource_id AS pipeline_id, worker_id, generation, \
+             reservation_id, requirements, source_id, source_revision, destination_id, \
+             destination_revision, media_path, route_configuration, desired_state, observed_state",
+        )
+        .bind(assignment_id)
+        .bind(observation.pipeline_id)
+        .bind(worker_id)
+        .bind(observation.assignment_generation)
+        .bind(observed_state)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| error_with("database_error", error))?;
+        let changed = row.is_some();
+        if let Some(row) = row {
+            let snapshot = AssignmentSnapshot::try_from(row)?;
+            record_route_observation(
+                &mut transaction,
+                snapshot.assignment.route.as_ref(),
+                observed_state,
+            )
+            .await?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error_with("database_error", error))?;
+        Ok(changed)
     }
 
     pub async fn mark_started(

@@ -9,7 +9,7 @@ import type {
 } from "./api";
 
 const MAX_PORTS = 64;
-const ROW_HEADER_WIDTH = 200;
+const ROW_HEADER_WIDTH = 280;
 const CELL_WIDTH = 52;
 const ROW_HEIGHT = 44;
 const HEADER_HEIGHT = 112;
@@ -88,6 +88,8 @@ interface CrosspointMatrixProps {
   selections?: PresetRoute[];
   selectionOnly?: boolean;
   onSelect: (sourceId: string, destinationId: string) => void;
+  onPreview?: (sourceId: string) => void;
+  previewBusy?: boolean;
   onContextMenu?: (
     event: ReactMouseEvent<HTMLButtonElement>,
     sourceId: string,
@@ -106,6 +108,8 @@ export function CrosspointMatrix({
   selections,
   selectionOnly = false,
   onSelect,
+  onPreview,
+  previewBusy = false,
   onContextMenu,
 }: CrosspointMatrixProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -353,17 +357,18 @@ export function CrosspointMatrix({
                         left: 0,
                         zIndex: 1,
                         display: "flex",
-                        flexDirection: "column",
-                        alignItems: "flex-start",
+                        alignItems: "center",
                         justifyContent: "center",
+                        gap: 1,
                         px: 1,
                         bgcolor: "background.paper",
                         borderRight: 1,
+                        border: 1,
                         borderColor: "divider",
                         overflow: "hidden",
                       }}
                     >
-                      <Typography variant="body2" noWrap>
+                      <Typography variant="body2" noWrap sx={{ flex: 1, minWidth: 0 }}>
                         {source.friendlyName}
                       </Typography>
                       {desiredOutputCount > 1 && (
@@ -374,6 +379,14 @@ export function CrosspointMatrix({
                         >
                           {desiredOutputCount} desired outputs
                         </Typography>
+                      )}
+                      {onPreview && (
+                        <Button size="small" variant="outlined" disabled={previewBusy}
+                          onClick={() => onPreview(source.id)}
+                          aria-label={`Preview input ${source.friendlyName}`}
+                          sx={{ flexShrink: 0, minWidth: 0 }}>
+                          Preview
+                        </Button>
                       )}
                     </Box>
                   </Tooltip>

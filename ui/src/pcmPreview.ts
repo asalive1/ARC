@@ -125,6 +125,9 @@ export class PcmPreviewStream {
       worker_session_unavailable: "The worker for this input is not connected.",
       worker_session_ended: "The worker connection ended.",
       preview_connection_timeout: "The worker did not connect in time.",
+      preview_audio_timeout: "No decoded audio arrived for 15 seconds. Check the sender, receiving port, multicast interface and input format.",
+      invalid_adts_frame: "The Zephyr TCP stream has invalid AAC framing for the selected input mode. Check AAC-LC, 48 kHz stereo and, for an interleaved sender, the control-record option, payload type and SSRC.",
+      worker_preview_failed: "The worker could not continue decoding this input. Check worker diagnostics for the source error.",
     };
     this.fail(new Error(reasons[event.reason] ??
       `Preview connection closed (${event.code})${event.reason ? `: ${event.reason}` : ""}`));

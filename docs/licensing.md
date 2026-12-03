@@ -14,7 +14,46 @@ deployment images change. Record what was added, removed, or changed, and
 distinguish planned components from those actually shipped. Refresh the
 full-graph inventory and release review when the dependency closure changes.
 
-On 2026-12-02 the test server replaced its Phase 3 software-GPIO images with
+The source-tree HLS idle-start lifecycle adds worker-control protocol 3 but
+changes no dependency manifests, production plugin selection or deployed
+images. Its disposable generated-media tests use the previously documented
+HLS/HTTP test stack; production packaging and license closure remain open.
+
+The Windows x86-64 developer build used an isolated MSYS2 UCRT64 toolchain
+and broad GStreamer 1.28.9 Base/Good/Bad test packages. The native WASAPI
+plugin reports LGPL in its metadata; this is not a review of its transitive
+DLLs or the broad package collection. No Windows runtime or plugin bundle is
+approved or distributed. A release must inventory the exact selected DLLs,
+plugins, dependencies, licenses, and notices and satisfy the existing
+media-stack GPL/AGPL exclusion before packaging.
+
+An isolated Windows x64 RTP-to-WASAPI experiment selected individual core,
+WASAPI, RTP, RTP manager, UDP, audio converter, app and test-tone plugins.
+Static import inspection of those test files and the worker found GStreamer,
+GLib, libffi, GCC runtime, gettext runtime, libiconv, ORC, PCRE2, winpthreads
+and zlib DLLs in addition to Windows imports. Package ownership was checked
+against the installed MSYS2 packages. The test-tone plugin and inspection
+tools are test-only, and this static inventory is not a complete runtime or
+distribution inventory: dynamically loaded modules, Rust dependencies,
+Windows components, source offers and notices still require review.
+
+The installed MSYS2 gettext-runtime package metadata lists GPL-3.0-or-later
+and LGPL-2.1-or-later; its `libintl-8.dll` is in the observed static closure.
+The libgcc and libstdc++ package metadata lists GPL-3.0-or-later with the
+GCC runtime exception. Package-level labels alone do not establish the terms
+of each shipped file or whether these components satisfy the project's
+media-stack exclusion. Resolve those questions against the actual files and
+project policy before selecting or distributing a Windows runtime.
+
+The 2026-12-02 validation-fix rollout uses
+`arc-validation-inputs-{api,ui}:20261202` and
+`arc-validation-inputs-worker:20261202a`. It changes no dependency manifests
+or production plugin selection. API and worker OS package inventories matched
+the earlier completion images; exact license/SBOM release closure remains open.
+The private rollout backup retains image identities and allowlisted source
+manifests, including uncommitted changes.
+
+Earlier on 2026-12-02 the test server replaced its Phase 3 software-GPIO images with
 `arc-phase3-completion-{api,ui,worker}:20261202`. This rollout adds no
 dependency-manifest change. Live license release review remains pending.
 
@@ -23,8 +62,46 @@ Shout/Icecast and platform sink elements. Distribution/plugin license metadata
 must be inventoried before those elements are shipped or enabled as production
 defaults.
 
-The undeployed UDP delay candidate uses the existing GStreamer core `queue`
-and `identity` elements; it adds no dependency or deployment image.
+The 2026-12-02 source-tree UDP/SRT pass-through correction uses existing
+UDP/SRT/core elements and removes unnecessary demux/mux from routing.
+Preview uses the existing MPEG-TS decoder branch. No manifests, production
+plugin allowlists or deployed images changed. Test-only distribution plugin
+bundles were installed in a disposable build container for generated AAC and
+regression fixtures; those bundles are not production license evidence.
+The byte-transport tests also pass against the unchanged packaged worker
+runtime libraries. HLS/Icecast plugin review and release closure remain open.
+
+The following source-tree streaming milestone selects the GStreamer
+`voaacenc` AAC-LC encoder for HLS, with `aacparse`, `hlssink2`, `mpegtsmux`,
+`splitmuxsink` and `giostreamsink`. HTTP input tests use `souphttpsrc`,
+`hlsdemux`, `decodebin` and the existing AAC/MP3/Opus decoders. In the
+disposable Debian test runtime, `gst-inspect-1.0` reports LGPL for the HLS,
+voaacenc and Shout plugin modules. This is plugin metadata, not dependency
+closure or approval of the broad test bundles. Inventory the encoder's
+`libvo-aacenc` dependency and the HTTP/HLS/muxer dependencies and notices
+before adding them to the production allowlist. No production Dockerfile,
+dependency manifest or deployed image changed. The shipped FFmpeg build
+remains AAC-decoder-only; no GPL FFmpeg encoder configuration is introduced.
+The next source-tree publishing milestone selects `lamemp3enc` plus
+`mpegaudioparse` for MP3 and `opusenc` plus `oggmux` for Ogg/Opus, both through
+`shout2send`. Disposable GStreamer 1.22 inspection reports LGPL for the LAME,
+Opus, Ogg and Shout plugin modules. Review the actual libmp3lame, libopus,
+libogg, libshout and transitive dependencies/notices before production
+allowlisting; factory presence or plugin metadata is not release approval.
+No Cargo manifests, production Dockerfiles or deployed images changed.
+
+Icecast 2.4.4 was installed solely as an isolated, loopback test-server
+executable and is not linked into, included with or selected as an ARC
+production dependency. Debian identifies that external test server as GPL-2;
+do not include it in the production media-stack allowlist or treat the broad
+test container as distributable worker packaging. The evaluated MPL-2.0
+`gst-plugin-icecast` 0.15.4 was not selected: its credential handling does not
+support all valid passwords. The user chose to defer AAC publishing rather
+than carry a patched publisher. Its disposable evaluation build is removed
+with the test container; it changes no ARC dependency closure.
+
+The deployed UDP delay candidate uses the existing GStreamer core `queue`
+and `identity` elements; it adds no media dependency.
 
 The 2026-12-01 software GPIO test deployment replaces the API, UI and worker
 images with `arc-phase3-software-gpio-{api,ui,worker}:32d118d3`. This feature

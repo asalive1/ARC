@@ -38,7 +38,7 @@ certificate validation remain enabled. An unreadable, empty, or invalid bundle
 prevents worker startup, and replacing the bundle requires a worker restart.
 
 After upgrade, the worker sends a JSON hello such as
-`{"kind":"hello","protocolVersion":2,"workerId":"<worker-uuid>"}` within five
+`{"kind":"hello","protocolVersion":3,"workerId":"<worker-uuid>"}` within five
 seconds. The API verifies that the version and identity match the authenticated
 request, then replies with a `welcome` message containing the protocol version
 and worker ID. The current message and frame limit is 64 KiB. This limit and
@@ -55,7 +55,7 @@ not mounted automatically by Compose.
 
 ## Versioned envelopes
 
-The shared Rust crate defines the protocol-v2 envelopes:
+The shared Rust crate defines the protocol-v3 envelopes:
 
 - `WorkerCommandEnvelope<T>` carries `protocolVersion`, `commandId`,
   authenticated `workerId`, `pipelineId`, `assignmentId`, `generation`, and a
@@ -79,7 +79,9 @@ generation and command ledger in PostgreSQL (migration 0005), with transactional
 generation updates and completed-command deduplication tested across store
 instances. The API dispatcher validates/fences a command before sending it,
 serializes dispatches for a pipeline within one API process, and marks a command
-complete only after a correlated `command_ack` with outcome `completed`. The
+complete only after a correlated `command_ack` with outcome `completed` or
+`starting`. The latter explicitly accepts an asynchronous HLS or Icecast Start without
+claiming audio readiness. The
 worker crate's receiver applies the same generation gate before invoking its
 injected handler. It returns `completed` only after the handler succeeds and the
 durable store marks the command complete; an already completed duplicate also
@@ -98,7 +100,7 @@ The acknowledgement message uses the normal camelCase envelope fields:
 `kind`, `protocolVersion`, `workerId`, `commandId`, and `outcome`. A stale
 acknowledgement also includes `currentGeneration`; a failed acknowledgement
 includes bounded `errorCode` and `errorMessage` fields. The dispatcher accepts
-`kind: "command_ack"` with `outcome: "completed"`, `"stale"`, or `"failed"`.
+`kind: "command_ack"` with `outcome: "completed"`, `"starting"`, `"stale"`, or `"failed"`.
 The worker
 client sends the authenticated worker ID and bearer credential, verifies the
 welcome identity and protocol version, and bounds messages and frames to 64 KiB.
@@ -124,6 +126,110 @@ identify a nonnil source and positive revision; the worker shares that source
 graph across destination pipelines on the same worker, while retaining a
 separately managed destination branch for each pipeline. Specifications
 without the field retain the independent-graph behavior.
+
+### Asynchronous HLS startup
+
+Protocol 3 adds `starting` acknowledgements and the dedicated
+`WorkerPipelineStatus` message. Deploy matching API and worker versions together:
+protocol 2 peers are rejected rather than interpreting an accepted idle Start
+as Running. This source-tree protocol change is not deployed.
+
+An idle HLS Start returns promptly with `starting`; its durable command is
+accepted, but the assignment and route remain Starting indefinitely until real
+audio completes preroll, an actual error occurs, or the operator stops the route.
+No silence is generated and no generic GStreamer state timeout is increased.
+Prepare alone does not register a pending Start.
+
+While a streaming assignment is tracked, the worker observes it every 250 ms without
+waiting for preroll in the command handler. It sends `kind: "pipeline_status"`,
+`protocolVersion`, `workerId`, `assignmentId`, and an `observation` containing
+`pipelineId`, `assignmentGeneration`, `state`, `healthReasons`, and `observedAt`.
+Observations use `preparing`, `running`, `degraded`, or `failed`; `preparing` maps
+to the API's `starting` state. The API validates the message and atomically
+checks the current durable worker-session lease, worker, assignment, pipeline,
+generation and desired Running state before persisting it and recording route
+observations. Duplicate or superseded observations cannot undo Stop. Failure
+reasons are logged explicitly, not stored in the assignment row.
+
+Both `completed` and `starting` HLS Start acknowledgements leave readiness to
+these observations; a batch item succeeding means its Start was accepted, not
+that HLS audio is already available. Duplicate Start remains idempotent.
+Stop removes tracking, and reconnect recovery registers recovered HLS starts
+instead of unconditionally marking them Running. Tracking continues after
+Running and Failed for HLS and Icecast; it is not a health stream for other
+pipeline types.
+
+The same unreleased protocol-3 startup mechanism now covers MP3 and Ogg/Opus
+Icecast outputs. A Playing GStreamer graph is not sufficient: the named
+`icecast_output` sink must report at least one successfully rendered buffer,
+which follows the Shout connection/authentication and send. Until then, the
+route stays Starting; recognized authentication errors become Failed observations
+with logged reasons instead of a false Running state. Pending acknowledgements
+are accepted only for HLS/Icecast Start commands, never Prepare or Stop.
+The same session/generation/desired-state fences and reconnect tracking apply.
+Recognized transient Shout connection errors return the route to Starting and
+trigger a rebuild after five seconds, repeating while the failure persists.
+Stop cancels pending recovery and fences in-flight recovery. A Shout login
+failure and unrecognized errors are terminal. A 401 during Shout's protocol
+discovery can instead be reported as a socket failure and retried; therefore
+terminal handling of every authentication rejection is not yet guaranteed.
+Retry scheduling runs only while the
+worker control session is connected; after a reconnect, the delay starts again.
+This control-disconnection limitation requires further design and acceptance.
+Reconnect reconciliation retains tracking for an already active streaming
+generation instead of restarting it or clearing a recovery failure. A
+durably Failed streaming assignment is stopped locally and remains Failed;
+reconciliation does not restart that generation.
+For workers using the assignment-recovery gate, streaming status and new
+retry scheduling also wait until reconciliation completes. Reconciliation
+of a requested Stop suppresses tracking before stopping the media pipeline,
+and removes it only after Stop succeeds; a failed Stop remains explicit.
+The media pipeline's generation tombstone still fences an already-running
+recovery. These measures do not replace the disconnected output ownership
+fence below.
+An isolated PostgreSQL/API/GStreamer test verifies that actual HLS media can
+become ready after reconnect without updating the durable route to Running
+until the new session's assignment recovery is confirmed.
+
+### Disconnected retry ownership design
+
+The selected direction is cross-platform ownership fencing. It is not yet
+implemented. Scheduling new retries pauses while control is disconnected;
+an already-running recovery can still finish. A control-session row,
+heartbeat, expiring database lease, or PostgreSQL advisory lock alone cannot
+prove that a disconnected worker has stopped sending: a partitioned or
+stalled process can continue after the database considers it gone. The
+Linux-only preview process fence is optional and is not a general worker or
+destination fence.
+
+The implementation must provide a durable, exclusive output claim tied to the
+worker process incarnation, destination, assignment and generation. Claims
+must survive control disconnects and database connection loss, and every
+start, retry, Stop, replacement and ownership transfer must respect them.
+Before each retry the owner must verify both its claim and the authoritative
+desired route and assignment under the same destination serialization used by
+route changes. A failed or unavailable check must not start a retry. A Stop
+request may still be recorded while the worker is disconnected, but must not
+be reported as completed or permit replacement until output quiescence is
+confirmed. Losing the database during an already-started media operation is an
+ambiguous outcome, not proof that the operation was cancelled.
+
+Neither claim expiration nor an unresponsive worker is sufficient to transfer
+ownership. Transfer requires confirmation that the old output is quiescent or
+an independently enforced destination fence; where neither can be proven,
+the claim remains blocked for operator recovery. Initial enrollment and mixed
+version rollout must likewise prevent unfenced old processes from publishing.
+This intentionally favors safety over availability and does not promise
+automatic takeover after a crash. A compatible publisher-side fence and
+platform-specific process evidence can improve availability later, but must
+not be assumed for every supported destination or operating system.
+
+Acceptance requires isolated multi-process tests for control and database
+partitions, concurrent Stop and replacement, worker crash or pause, stale
+generations, reconnect and failed cleanup, including an in-flight recovery
+that completes after database connectivity is lost. No second publisher may
+start until the prior output is confirmed quiescent or independently fenced.
+
 `POST /api/v1/routes/plan-assignment` continues to create
 a plan without executing it. `POST /api/v1/assignments/{assignmentId}/start`
 is the explicit lifecycle action: it verifies the generation, persists the

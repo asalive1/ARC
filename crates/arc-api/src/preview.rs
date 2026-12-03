@@ -198,7 +198,7 @@ async fn serve_browser(
         )),
     };
     let reason = match &result {
-        Ok(()) => None,
+        Ok(()) => Some(CloseFrame { code: close_code::NORMAL, reason: "Preview stopped".into() }),
         Err(error) => {
             tracing::warn!(code = error.code, message = %error.message, "preview ended with an error");
             Some(CloseFrame {
@@ -572,6 +572,8 @@ fn worker_error(code: &str, message: &str) -> PortError {
         "preview_source_inactive" => "preview_source_inactive",
         "preview_capacity_exhausted" => "preview_capacity_exhausted",
         "preview_unsupported" => "preview_unsupported",
+        "invalid_adts_frame" => "invalid_adts_frame",
+        "preview_audio_timeout" => "preview_audio_timeout",
         _ => "worker_preview_failed",
     };
     PortError {

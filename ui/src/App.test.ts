@@ -2,9 +2,47 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { GpioMonitorPanel, SectionHeading, SidebarBrand, validGpioProviderFields, validSoftwareGpioDebounce, validZephyrAudioBuffer, zephyrIdentityConfirmed } from "./App";
+import { DestinationFields, GpioMonitorPanel, SectionHeading, SidebarBrand, validGpioProviderFields, validSoftwareGpioDebounce, validZephyrAudioBuffer, zephyrIdentityConfirmed } from "./App";
 
 describe("workspace headings", () => {
+  it("edits native output devices without unrelated network fields", () => {
+    const props: Parameters<typeof DestinationFields>[0] = {
+      kind: "output", loading: false, error: "", records: [], onDelete: async () => {},
+      saveError: "", onEdit: () => {}, onCancelEdit: () => {}, validationError: "",
+      onValidate: () => {}, onSubmit: () => {}, name: "", onNameChange: () => {},
+      profileKind: "wasapi_l16", onProfileKindChange: () => {}, disabled: false,
+      destinationDevice: "{endpoint-id}", onDestinationDeviceChange: () => {},
+      destinationAddress: "127.0.0.1", onDestinationAddressChange: () => {},
+      destinationPort: "6000", onDestinationPortChange: () => {},
+      destinationPayloadType: "96", onDestinationPayloadTypeChange: () => {},
+      destinationLocation: "", onDestinationLocationChange: () => {},
+      destinationIcecastHost: "", onDestinationIcecastHostChange: () => {},
+      destinationIcecastMount: "", onDestinationIcecastMountChange: () => {},
+      destinationIcecastUsername: "", onDestinationIcecastUsernameChange: () => {},
+      destinationIcecastPassword: "", onDestinationIcecastPasswordChange: () => {},
+      destinationIcecastCodec: "mp3", onDestinationIcecastCodecChange: () => {},
+      destinationMode: "caller", onDestinationModeChange: () => {}, saving: false,
+    };
+    const wasapi = renderToStaticMarkup(createElement(DestinationFields, props));
+    expect(wasapi).toContain("Output profile");
+    expect(wasapi).toContain("WASAPI endpoint ID");
+    expect(wasapi).toContain("{endpoint-id}");
+    expect(wasapi).not.toContain("Destination port");
+    expect(wasapi).not.toContain("RTP payload type");
+    const alsa = renderToStaticMarkup(createElement(DestinationFields, {
+      ...props, profileKind: "alsa_l16", destinationDevice: "hw:1,0",
+    }));
+    expect(alsa).toContain("ALSA device");
+    expect(alsa).toContain("hw:1,0");
+    expect(alsa).not.toContain("Destination port");
+    const rtp = renderToStaticMarkup(createElement(DestinationFields, {
+      ...props, profileKind: "rtp_l16",
+    }));
+    expect(rtp).toContain("Destination port");
+    expect(rtp).toContain("RTP payload type");
+    expect(rtp).not.toContain("WASAPI endpoint ID");
+  });
+
   it("shows a centered, bold controller name without the ARC text heading", () => {
     const html = renderToStaticMarkup(createElement(SidebarBrand, { themeMode: "dark" }));
     expect(html).toContain("Audio Routing Controller");
@@ -116,18 +154,18 @@ describe("workspace headings", () => {
     const html = renderToStaticMarkup(createElement(GpioMonitorPanel, { snapshot }));
     expect(html).toContain("Software output 4: off");
     expect(html).toContain("Software output 1: unknown");
-    expect(html).toContain("unsynchronized");
+    expect(html).toContain("Audio alignment is not verified");
     expect(html).toContain("No physical equipment is controlled");
     expect(html).toContain("observed input pulse: 480 ms");
   });
 
-  it("uses the shortened crosspoint subtitle and no admin subtitle", () => {
+  it("shows page titles and subtitles for the top bar", () => {
     const workspace = renderToStaticMarkup(createElement(SectionHeading, { section: "workspace" }));
     expect(workspace).toContain("Route connections and signal flow.");
     expect(workspace).not.toContain("for this workspace");
 
     const admin = renderToStaticMarkup(createElement(SectionHeading, { section: "admin" }));
     expect(admin).toContain("Admin Settings");
-    expect(admin).not.toContain("<p");
+    expect(admin).toContain("Manage system settings, security and worker diagnostics.");
   });
 });

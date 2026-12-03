@@ -406,6 +406,7 @@ mod tests {
                 bind_address: ip,
                 port: 5004,
                 payload_type: 97,
+                multicast_interface: None,
             },
             DestinationMediaProfile::RtpL24 {
                 address: ip,

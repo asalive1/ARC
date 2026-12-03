@@ -217,6 +217,7 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
                         &pool,
                         media_pipeline.as_ref(),
                         worker_id,
+                        &recovery_control,
                     )
                     .await
                     .map_err(port_error)?;
@@ -253,6 +254,7 @@ async fn reconcile_runtime_assignments(
     pool: &PgPool,
     media_pipeline: &dyn MediaPipeline,
     worker_id: Uuid,
+    control: &WorkerControlClient,
 ) -> Result<(), arc_application::PortError> {
     for snapshot in assignments.list_runtime_for_worker(worker_id).await? {
         let Some(destination_id) = snapshot
@@ -300,23 +302,35 @@ async fn reconcile_runtime_assignments(
                 message: error.to_string(),
             })?;
         if snapshot.desired_state == "running" && !removed {
-            media_pipeline.prepare(&specification).await?;
-            media_pipeline
-                .start(
-                    specification.pipeline_id,
-                    specification.assignment_generation,
-                )
-                .await?;
-            assignments
-                .mark_started(snapshot.assignment.id, snapshot.assignment.generation)
-                .await?;
+            if matches!(specification.configuration["destination"]["kind"].as_str(), Some("hls" | "icecast")) {
+                control.reconcile_streaming_start(
+                    snapshot.assignment.id,
+                    specification,
+                    snapshot.observed_state == "failed",
+                ).await?;
+            } else {
+                media_pipeline.prepare(&specification).await?;
+                media_pipeline
+                    .start(
+                        specification.pipeline_id,
+                        specification.assignment_generation,
+                    )
+                    .await?;
+                assignments
+                    .mark_started(snapshot.assignment.id, snapshot.assignment.generation)
+                    .await?;
+            }
         } else if snapshot.desired_state == "stopped" && snapshot.observed_state == "stopping" {
-            media_pipeline
-                .stop(
-                    specification.pipeline_id,
-                    specification.assignment_generation,
-                )
-                .await?;
+            if matches!(specification.configuration["destination"]["kind"].as_str(), Some("hls" | "icecast")) {
+                control.reconcile_streaming_stop(snapshot.assignment.id, &specification).await?;
+            } else {
+                media_pipeline
+                    .stop(
+                        specification.pipeline_id,
+                        specification.assignment_generation,
+                    )
+                    .await?;
+            }
             assignments
                 .mark_stopped(snapshot.assignment.id, snapshot.assignment.generation)
                 .await?;

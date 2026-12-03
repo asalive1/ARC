@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const WORKER_PROTOCOL_VERSION: u16 = 2;
+pub const WORKER_PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +47,7 @@ pub struct WorkerSessionWelcome {
 #[serde(rename_all = "snake_case")]
 pub enum WorkerCommandOutcome {
     Completed,
+    Starting,
     Stale,
     Failed,
 }
@@ -84,7 +85,7 @@ impl WorkerCommandAcknowledgement {
             return Err(WorkerSessionValidationError::InvalidWorkerIdentity);
         }
         match (self.outcome, self.current_generation) {
-            (WorkerCommandOutcome::Completed, None)
+            (WorkerCommandOutcome::Completed | WorkerCommandOutcome::Starting, None)
                 if self.error_code.is_none() && self.error_message.is_none() => {}
             (WorkerCommandOutcome::Stale, Some(generation))
                 if generation > 0 && self.error_code.is_none() && self.error_message.is_none() => {}
@@ -253,6 +254,37 @@ mod tests {
         assert_eq!(value["kind"], "command_ack");
         assert_eq!(value["outcome"], "completed");
         assert!(value.get("commandId").is_some());
+    }
+
+    #[test]
+    fn pending_start_acknowledgement_is_explicit_and_version_fenced() {
+        let worker_id = Uuid::new_v4();
+        let mut acknowledgement = WorkerCommandAcknowledgement {
+            kind: WorkerSessionMessageKind::CommandAck,
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            worker_id,
+            command_id: Uuid::new_v4(),
+            outcome: WorkerCommandOutcome::Starting,
+            current_generation: None,
+            error_code: None,
+            error_message: None,
+        };
+        assert_eq!(acknowledgement.validate_for_worker(worker_id), Ok(()));
+        assert_eq!(
+            serde_json::to_value(&acknowledgement).unwrap()["outcome"],
+            "starting"
+        );
+        acknowledgement.protocol_version = 2;
+        assert_eq!(
+            acknowledgement.validate_for_worker(worker_id),
+            Err(WorkerSessionValidationError::UnsupportedProtocolVersion)
+        );
+        acknowledgement.protocol_version = WORKER_PROTOCOL_VERSION;
+        acknowledgement.current_generation = Some(1);
+        assert_eq!(
+            acknowledgement.validate_for_worker(worker_id),
+            Err(WorkerSessionValidationError::InvalidCommandIdentity)
+        );
     }
 
     #[test]

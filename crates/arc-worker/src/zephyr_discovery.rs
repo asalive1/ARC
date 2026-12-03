@@ -20,10 +20,20 @@ pub async fn discover_zephyr(
     port: u16,
     sender_address: IpAddr,
 ) -> PortResult<ZephyrDiscoveredIdentity> {
+    discover_zephyr_with_payload_type(bind_address, port, sender_address, 25).await
+}
+
+pub async fn discover_zephyr_with_payload_type(
+    bind_address: IpAddr,
+    port: u16,
+    sender_address: IpAddr,
+    gpio_payload_type: u8,
+) -> PortResult<ZephyrDiscoveredIdentity> {
     if port == 0
         || sender_address.is_unspecified()
         || sender_address.is_multicast()
         || bind_address.is_ipv4() != sender_address.is_ipv4()
+        || !matches!(gpio_payload_type, 25 | 99)
     {
         return Err(discovery_error(
             "zephyr_discovery_invalid_address",
@@ -36,17 +46,27 @@ pub async fn discover_zephyr(
             format!("The worker could not bind the receiving address and port: {error}"),
         )
     })?;
-    discover_on_socket(socket, sender_address, DISCOVERY_DURATION).await
+    discover_on_socket_with_payload_type(socket, sender_address, DISCOVERY_DURATION, gpio_payload_type).await
 }
 
+#[cfg(test)]
 async fn discover_on_socket(
     socket: UdpSocket,
     sender_address: IpAddr,
     duration: Duration,
 ) -> PortResult<ZephyrDiscoveredIdentity> {
+    discover_on_socket_with_payload_type(socket, sender_address, duration, 25).await
+}
+
+async fn discover_on_socket_with_payload_type(
+    socket: UdpSocket,
+    sender_address: IpAddr,
+    duration: Duration,
+    gpio_payload_type: u8,
+) -> PortResult<ZephyrDiscoveredIdentity> {
     let deadline = Instant::now() + duration;
     let mut buffer = vec![0; 65_535];
-    let mut observer = ZephyrIdentityObserver::default();
+    let mut observer = ZephyrIdentityObserver::default().with_gpio_payload_type(gpio_payload_type);
     loop {
         let received = match tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)).await {
             Ok(result) => result.map_err(|error| {
@@ -82,7 +102,7 @@ async fn discover_on_socket(
         )),
         Err(ZephyrIdentityError::MissingGpio) => Err(discovery_error(
             "zephyr_discovery_gpio_missing",
-            "Audio was observed, but valid Zephyr GPIO was not",
+            format!("Audio was observed, but no valid 13-byte GPIO payload was observed on RTP payload type {gpio_payload_type}. Check the GPIO payload-type setting, sender GPIO transmission and receiving UDP port; other control payload lengths are not GPIO."),
         )),
     }
 }
@@ -134,6 +154,34 @@ mod tests {
             }
         );
         UdpSocket::bind(address).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovers_shared_payload_type_only_when_explicitly_selected() {
+        let (receiver, address, sender) = setup().await;
+        let source_port = sender.local_addr().unwrap().port();
+        let task = tokio::spawn(discover_on_socket_with_payload_type(
+            receiver, Ipv4Addr::LOCALHOST.into(), Duration::from_millis(100), 99,
+        ));
+        let frame = [0xff, 0xf1, 0x4c, 0x80, 0x01, 0xbf, 0xfc, 0x42, 0x21, 0, 0, 0, 0];
+        for datagram in [
+            packet(99, 1, 123, &frame),
+            packet(99, 1, 456, &[0x19, 0, 0, 0, 1, 0, 0x34, 0x12, 0, 0, 0, 0, 0xff]),
+            packet(99, 2, 456, &[0; 15]),
+        ] {
+            sender.send_to(&datagram, address).await.unwrap();
+        }
+        assert_eq!(task.await.unwrap().unwrap(), ZephyrDiscoveredIdentity {
+            source_port, audio_ssrc: 123, gpio_ssrc: 456,
+        });
+
+        let (receiver, address, sender) = setup().await;
+        let task = tokio::spawn(discover_on_socket(
+            receiver, Ipv4Addr::LOCALHOST.into(), Duration::from_millis(100),
+        ));
+        sender.send_to(&packet(99, 1, 123, &frame), address).await.unwrap();
+        sender.send_to(&packet(99, 1, 456, &[0; 13]), address).await.unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err().code, "zephyr_discovery_gpio_missing");
     }
 
     #[tokio::test]

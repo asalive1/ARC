@@ -361,6 +361,7 @@ export function RoutingWorkspace({
           </Alert>
         )}
         <CrosspointMatrix sources={sources} destinations={destinations}
+          onPreview={onPreview} previewBusy={preview?.busy}
           routes={routes} routesLoading={routesLoading} routesError={routesError}
           selectedSourceId="" selectedDestinationId="" selections={selections} selectionOnly={salvos}
           onSelect={select} onContextMenu={salvos ? undefined : openMenu} />

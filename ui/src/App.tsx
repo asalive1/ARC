@@ -128,7 +128,7 @@ export function GpioMonitorPanel({ snapshot }: { snapshot: GpioMonitorSnapshot |
         <>
           <Typography variant="subtitle1">Software-only logical outputs</Typography>
           <Typography variant="body2">
-            Immediate, unsynchronized test actions only. No physical equipment is controlled.
+            Software-only diagnostic actions. Audio alignment is not verified. No physical equipment is controlled.
           </Typography>
           <Stack direction="row" spacing={1} flexWrap="wrap">
             {snapshot.softwareOutputs.states.map((state, pin) => (
@@ -220,21 +220,22 @@ const sectionTitles: Record<Section, string> = {
 
 const sectionDescriptions: Partial<Record<Section, string>> = {
   workspace: "Route connections and signal flow.",
-  inputs: "Configure and validate audio sources.",
-  outputs: "Configure and validate audio destinations.",
+  inputs: "Configure audio sources. Configuration checks run automatically on save.",
+  outputs: "Configure audio destinations. Configuration checks run automatically on save.",
   gpio: "Configure GPIO devices and signal mappings.",
   salvos: "Save and take groups of crosspoint routes.",
+  admin: "Manage system settings, security and worker diagnostics.",
 };
 
 export function SectionHeading({ section }: { section: Section }) {
   const description = sectionDescriptions[section];
   return (
     <Box>
-      <Typography variant="h4" component="h1" sx={{ fontWeight: 650 }}>
+      <Typography variant="h5" component="h1" sx={{ fontWeight: 650 }}>
         {sectionTitles[section]}
       </Typography>
       {description && (
-        <Typography color="text.secondary" sx={{ mt: 0.5 }}>
+        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
           {description}
         </Typography>
       )}
@@ -612,11 +613,14 @@ function WorkspaceApp({
   const [sourceBindAddress, setSourceBindAddress] = useState("0.0.0.0");
   const [sourcePort, setSourcePort] = useState("5000");
   const [sourcePayloadType, setSourcePayloadType] = useState("96");
+  const [sourceMulticastInterface, setSourceMulticastInterface] = useState("");
+  const [sourceTcpControlEnabled, setSourceTcpControlEnabled] = useState(false);
   const [sourceInterfaceId, setSourceInterfaceId] = useState("");
   const [sourceAllowedAddress, setSourceAllowedAddress] = useState("");
   const [sourceAllowedPort, setSourceAllowedPort] = useState("");
   const [sourceAudioSsrc, setSourceAudioSsrc] = useState("");
   const [sourceGpioSsrc, setSourceGpioSsrc] = useState("");
+  const [sourceGpioPayloadType, setSourceGpioPayloadType] = useState(25);
   const [sourceAutoRelearn, setSourceAutoRelearn] = useState(false);
   const [sourceMode, setSourceMode] = useState<"caller" | "listener">(
     "caller",
@@ -625,17 +629,18 @@ function WorkspaceApp({
   const [editingDestinationId, setEditingDestinationId] = useState<string>();
   const [destinationKind, setDestinationKind] =
     useState<DestinationMediaProfile["kind"]>("srt_mpeg_ts");
+  const [destinationDevice, setDestinationDevice] = useState("");
   const [destinationAddress, setDestinationAddress] =
     useState("127.0.0.1");
   const [destinationPort, setDestinationPort] = useState("6000");
   const [destinationPayloadType, setDestinationPayloadType] = useState("96");
-  const [destinationLocation, setDestinationLocation] = useState("/var/lib/arc/hls");
+  const [destinationLocation, setDestinationLocation] = useState("/var/lib/arc/hls/segment%05d.ts");
   const [destinationIcecastHost, setDestinationIcecastHost] = useState("127.0.0.1");
   const [destinationIcecastMount, setDestinationIcecastMount] = useState("/arc");
   const [destinationIcecastUsername, setDestinationIcecastUsername] = useState("source");
   const [destinationIcecastPassword, setDestinationIcecastPassword] = useState("");
   const [destinationIcecastCodec, setDestinationIcecastCodec] =
-    useState<"aac" | "mp3" | "opus">("aac");
+    useState<"aac" | "mp3" | "opus">("mp3");
   const [destinationMode, setDestinationMode] =
     useState<"caller" | "listener">("caller");
   const [sourceId, setSourceId] = useState("");
@@ -780,8 +785,8 @@ function WorkspaceApp({
       queryClient.invalidateQueries({ queryKey: ["sources"] }),
   });
   const zephyrDiscovery = useMutation({
-    mutationFn: (input: { bindAddress: string; port: number; senderAddress: string }) =>
-      discoverZephyr(input.bindAddress, input.port, input.senderAddress, apiBaseUrl),
+    mutationFn: (input: { bindAddress: string; port: number; senderAddress: string; gpioPayloadType: number }) =>
+      discoverZephyr(input.bindAddress, input.port, input.senderAddress, input.gpioPayloadType, apiBaseUrl),
   });
   const destinationValidation = useMutation({
     mutationFn: (id: string) => validateDestination(id, apiBaseUrl),
@@ -815,6 +820,8 @@ function WorkspaceApp({
 
     if ("sourceType" in record) {
       setEditingSourceId(record.id);
+      setSourceMulticastInterface("");
+      setSourceTcpControlEnabled(false);
       setSourceAdts(undefined);
       setSourceGpio(undefined);
       setSourceSoftwarePins([null, null, null, null, null]);
@@ -845,10 +852,16 @@ function WorkspaceApp({
           record.configuration.kind === "rtp_l24"
         ) {
           setSourcePayloadType(String(record.configuration.payloadType));
+          if (record.configuration.kind === "rtp_l24") {
+            setSourceMulticastInterface(record.configuration.multicastInterface ?? "");
+          }
         } else if (record.configuration.kind === "zephyr_connect_tcp") {
           setSourceInterfaceId(record.configuration.interfaceId);
           setSourceAllowedAddress(record.configuration.allowedSourceAddress);
           setSourceAdts(record.configuration.adts);
+          setSourceTcpControlEnabled(!!record.configuration.interleavedGpio);
+          setSourceGpioPayloadType(record.configuration.interleavedGpio?.payloadType ?? 99);
+          setSourceGpioSsrc(record.configuration.interleavedGpio ? String(record.configuration.interleavedGpio.ssrc) : "");
         } else if (record.configuration.kind === "zephyr_connect_rtp") {
           setSourceInterfaceId(record.configuration.interfaceId);
           setSourceBindAddress(record.configuration.bindAddress);
@@ -857,6 +870,7 @@ function WorkspaceApp({
           setSourceAllowedPort(String(record.configuration.allowedSourcePort));
           setSourceAudioSsrc(String(record.configuration.audioSsrc));
           setSourceGpioSsrc(String(record.configuration.gpioSsrc));
+          setSourceGpioPayloadType(record.configuration.gpioPayloadType);
           setSourceAutoRelearn(record.configuration.autoRelearnIdentity ?? false);
           setSourceAdts(record.configuration.adts);
           setSourceGpio(record.configuration.gpio);
@@ -891,7 +905,7 @@ function WorkspaceApp({
       setDestinationIcecastPassword(record.configuration.password);
       setDestinationIcecastCodec(record.configuration.codec);
     } else if (record.configuration.kind === "alsa_l16" || record.configuration.kind === "wasapi_l16") {
-      setSourceDevice(record.configuration.device);
+      setDestinationDevice(record.configuration.device);
     } else {
       setDestinationAddress(record.configuration.address);
       setDestinationPort(String(record.configuration.port));
@@ -922,11 +936,14 @@ function WorkspaceApp({
     setSourceBindAddress("0.0.0.0");
     setSourcePort("5000");
     setSourcePayloadType("96");
+    setSourceMulticastInterface("");
+    setSourceTcpControlEnabled(false);
     setSourceInterfaceId("");
     setSourceAllowedAddress("");
     setSourceAllowedPort("");
     setSourceAudioSsrc("");
     setSourceGpioSsrc("");
+    setSourceGpioPayloadType(25);
     setSourceAutoRelearn(false);
     setSourceMode("caller");
   }
@@ -941,6 +958,7 @@ function WorkspaceApp({
     setEditingDestinationId(undefined);
     setDestinationName("");
     setDestinationKind("srt_mpeg_ts");
+    setDestinationDevice("");
     setDestinationAddress("127.0.0.1");
     setDestinationPort("6000");
     setDestinationPayloadType("96");
@@ -1004,6 +1022,7 @@ function WorkspaceApp({
           bindAddress: sourceBindAddress,
           port: Number(sourcePort),
           payloadType: Number(sourcePayloadType),
+          multicastInterface: sourceMulticastInterface.trim() || undefined,
         };
       }
       if (sourceKind === "zephyr_connect_tcp") {
@@ -1013,6 +1032,9 @@ function WorkspaceApp({
           bindAddress: sourceBindAddress,
           port: Number(sourcePort),
           allowedSourceAddress: sourceAllowedAddress,
+          interleavedGpio: sourceTcpControlEnabled
+            ? { payloadType: sourceGpioPayloadType, ssrc: Number(sourceGpioSsrc) }
+            : undefined,
           adts: sourceAdts ?? {
             expectedSampleRateHz: 48000,
             expectedChannels: 2,
@@ -1029,7 +1051,7 @@ function WorkspaceApp({
           allowedSourceAddress: sourceAllowedAddress,
           allowedSourcePort: Number(sourceAllowedPort),
           audioPayloadType: 99,
-          gpioPayloadType: 25,
+          gpioPayloadType: sourceGpioPayloadType,
           audioSsrc: Number(sourceAudioSsrc),
           gpioSsrc: Number(sourceGpioSsrc),
           autoRelearnIdentity: sourceAutoRelearn,
@@ -1110,10 +1132,10 @@ function WorkspaceApp({
         };
       }
       if (destinationKind === "alsa_l16") {
-        return { kind: "alsa_l16", device: sourceDevice };
+        return { kind: "alsa_l16", device: destinationDevice };
       }
       if (destinationKind === "wasapi_l16") {
-        return { kind: "wasapi_l16", device: sourceDevice };
+        return { kind: "wasapi_l16", device: destinationDevice };
       }
       return {
         kind: destinationKind,
@@ -1208,14 +1230,17 @@ function WorkspaceApp({
               px: { xs: 2, md: 3 },
               display: "flex",
               alignItems: "center",
-              justifyContent: "flex-end",
+              justifyContent: "space-between",
               gap: 2,
+              py: 1.5,
+              flexWrap: "wrap",
               borderBottom: 1,
               borderColor: "divider",
               bgcolor: "background.paper",
             }}
           >
-            <Stack direction="row" spacing={2} alignItems="center">
+            <SectionHeading section={section} />
+            <Stack direction="row" spacing={2} alignItems="center" sx={{ ml: "auto", flexShrink: 0 }}>
               <Stack direction="row" spacing={1} alignItems="center">
                 <Box
                   aria-hidden="true"
@@ -1281,31 +1306,9 @@ function WorkspaceApp({
                   It will not be shown again: <strong>{recoveryToken}</strong>
                 </Alert>
               )}
-              <Stack
-                direction={{ xs: "column", md: "row" }}
-                alignItems={{ xs: "flex-start", md: "center" }}
-                justifyContent="space-between"
-                spacing={1}
-              >
-                <SectionHeading section={section} />
-                {section === "inputs" && (
-                  <Chip
-                    size="small"
-                    label={`${sources.data?.length ?? 0} inputs`}
-                    variant="outlined"
-                  />
-                )}
-                {section === "outputs" && (
-                  <Chip
-                    size="small"
-                    label={`${destinations.data?.length ?? 0} outputs`}
-                    variant="outlined"
-                  />
-                )}
-              </Stack>
-
-              <Box hidden={section !== "workspace"}>
+              <Box hidden={section !== "workspace" && section !== "admin"}>
                 <WorkspaceView
+                  showDiagnostics={section === "admin"}
                   sources={sources.data ?? []}
                   destinations={destinations.data ?? []}
                   routes={routes.data ?? []}
@@ -1343,6 +1346,11 @@ function WorkspaceApp({
                   routesError={routes.isError ? routes.error.message : ""}
                   sourceError={sources.isError ? sources.error.message : ""}
                   destinationError={destinations.isError ? destinations.error.message : ""}
+                  preview={{ name: preview.state.name, levels: preview.state.levels, busy: preview.state.phase !== "idle" }}
+                  onPreview={(id) => {
+                    const source = sources.data?.find((item) => item.id === id);
+                    if (source) preview.start(source.id, source.friendlyName);
+                  }}
                 />
               </Box>
 
@@ -1389,6 +1397,14 @@ function WorkspaceApp({
                   profileKind={sourceKind}
                   onProfileKindChange={(kind) => {
                     if (kind !== sourceKind) {
+                      if (kind === "wasapi_l16") {
+                        setSourceDevice("");
+                      } else if (kind === "alsa_l16") {
+                        setSourceDevice("hw:1,0");
+                      }
+                      setSourceMulticastInterface("");
+                      setSourceTcpControlEnabled(false);
+                      setSourceGpioPayloadType(kind === "zephyr_connect_tcp" ? 99 : 25);
                       setSourceInterfaceId("");
                       setSourceAllowedAddress("");
                       setSourceAllowedPort("");
@@ -1433,6 +1449,10 @@ function WorkspaceApp({
                   }}
                   sourcePayloadType={sourcePayloadType}
                   onSourcePayloadTypeChange={setSourcePayloadType}
+                  sourceMulticastInterface={sourceMulticastInterface}
+                  onSourceMulticastInterfaceChange={setSourceMulticastInterface}
+                  sourceTcpControlEnabled={sourceTcpControlEnabled}
+                  onSourceTcpControlEnabledChange={setSourceTcpControlEnabled}
                   sourceInterfaceId={sourceInterfaceId}
                   onSourceInterfaceIdChange={(value) => {
                     setSourceInterfaceId(value);
@@ -1452,6 +1472,15 @@ function WorkspaceApp({
                     zephyrDiscovery.reset();
                   }}
                   sourceAllowedPort={sourceAllowedPort}
+                  sourceGpioPayloadType={sourceGpioPayloadType}
+                  onSourceGpioPayloadTypeChange={(value) => {
+                    setSourceGpioPayloadType(value);
+                    setSourceAllowedPort("");
+                    setSourceAudioSsrc("");
+                    setSourceGpioSsrc("");
+                    setSourceAutoRelearn(false);
+                    zephyrDiscovery.reset();
+                  }}
                   onSourceAllowedPortChange={(value) => {
                     setSourceAllowedPort(value);
                     setSourceAutoRelearn(false);
@@ -1487,6 +1516,7 @@ function WorkspaceApp({
                     bindAddress: sourceBindAddress,
                     port: Number(sourcePort),
                     senderAddress: sourceAllowedAddress,
+                    gpioPayloadType: sourceGpioPayloadType,
                   })}
                   onConfirmDiscovery={() => {
                     const identity = zephyrDiscovery.data;
@@ -1557,6 +1587,8 @@ function WorkspaceApp({
                   onProfileKindChange={(kind) =>
                     setDestinationKind(kind as DestinationMediaProfile["kind"])
                   }
+                  destinationDevice={destinationDevice}
+                  onDestinationDeviceChange={setDestinationDevice}
                   destinationAddress={destinationAddress}
                   onDestinationAddressChange={setDestinationAddress}
                   destinationPort={destinationPort}
@@ -1670,6 +1702,7 @@ function NavigationItem({
 }
 
 function WorkspaceView({
+  showDiagnostics,
   sources,
   destinations,
   routes,
@@ -1688,6 +1721,7 @@ function WorkspaceView({
   onPreview,
   preview,
 }: {
+  showDiagnostics: boolean;
   sources: SourceRecord[];
   destinations: DestinationRecord[];
   routes: RouteRecord[];
@@ -1957,6 +1991,7 @@ function WorkspaceView({
 
   return (
     <Stack spacing={2.5}>
+      <Box hidden={showDiagnostics}>
       <RoutingWorkspace
         apiBaseUrl={apiBaseUrl}
         mode="routes"
@@ -1974,8 +2009,9 @@ function WorkspaceView({
           onDestinationChange(destinationId);
         }}
       />
-      <Accordion>
-        <AccordionSummary>Advanced routing diagnostics</AccordionSummary>
+      </Box>
+      <Accordion hidden={!showDiagnostics}>
+        <AccordionSummary>Worker assignment and routing diagnostics</AccordionSummary>
         <AccordionDetails>
           <Stack spacing={2.5}>
       <Card>
@@ -2413,11 +2449,17 @@ type ResourceWorkspaceProps =
       onSourcePortChange: (value: string) => void;
       sourcePayloadType: string;
       onSourcePayloadTypeChange: (value: string) => void;
+      sourceMulticastInterface: string;
+      onSourceMulticastInterfaceChange: (value: string) => void;
+      sourceTcpControlEnabled: boolean;
+      onSourceTcpControlEnabledChange: (value: boolean) => void;
       sourceInterfaceId: string;
       onSourceInterfaceIdChange: (value: string) => void;
       sourceAllowedAddress: string;
       onSourceAllowedAddressChange: (value: string) => void;
       sourceAllowedPort: string;
+      sourceGpioPayloadType: number;
+      onSourceGpioPayloadTypeChange: (value: number) => void;
       onSourceAllowedPortChange: (value: string) => void;
       sourceAudioSsrc: string;
       onSourceAudioSsrcChange: (value: string) => void;
@@ -2462,6 +2504,8 @@ type ResourceWorkspaceProps =
       onNameChange: (value: string) => void;
       profileKind: DestinationMediaProfile["kind"];
       onProfileKindChange: (kind: DestinationMediaProfile["kind"]) => void;
+      destinationDevice: string;
+      onDestinationDeviceChange: (value: string) => void;
       destinationAddress: string;
       onDestinationAddressChange: (value: string) => void;
       destinationPort: string;
@@ -2534,7 +2578,7 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
               (props.sourceSoftwarePins.some((pin) => pin !== null) &&
                 !validSoftwareGpioDebounce(props.sourceDebounceMs))))}>
           {props.saving ? "Saving..." : props.editingId
-            ? `Save ${props.kind} changes` : `Create ${props.kind} draft`}
+            ? `Save ${props.kind} changes` : `Create ${props.kind}`}
         </Button>
         {props.editingId && (
           <Button type="button" disabled={busy} onClick={props.onCancelEdit}>Cancel</Button>
@@ -2545,10 +2589,10 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
   return (
     <Stack spacing={2.5}>
       <Alert severity="info">
-        New and edited resources are drafts. Validate the saved configuration
-        before routing; this does not test the connection or start audio.
+        Configuration checks run automatically when you save.
+        Saving does not test the connection or start audio.
         Active means the configuration is ready for routing, not that audio is
-        flowing. Expand a row to edit, validate or delete it. Resources in use
+        flowing. Expand a row to edit or delete it. Resources in use
         cannot be edited or deleted;
         referenced resources cannot be deleted, including those retained in
         route history or salvos.
@@ -2588,7 +2632,7 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
             ) : props.records.length === 0 ? (
               <Typography color="text.secondary">No {props.kind}s configured yet.</Typography>
             ) : props.records.map((record) => (
-              <Stack key={record.id} direction="row" spacing={1} alignItems="flex-start">
+              <Box key={record.id} sx={{ position: "relative" }}>
               <Accordion
                 sx={{ flex: 1, minWidth: 0 }}
                 disableGutters
@@ -2600,6 +2644,7 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
                 }}
               >
                 <AccordionSummary
+                  sx={{ pr: props.kind === "input" ? 13 : 2 }}
                   expandIcon={arrow}
                   disabled={busy}
                   aria-label={`Edit ${props.kind} ${record.friendlyName}`}
@@ -2633,10 +2678,10 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
                 </AccordionDetails>
               </Accordion>
               {props.kind === "input" && (
-                <Button variant="outlined" sx={{ mt: 1 }} disabled={props.previewBusy} onClick={() => props.onPreview(record.id)}
+                <Button variant="outlined" size="small" sx={{ position: "absolute", top: 10, right: 36 }} disabled={props.previewBusy} onClick={() => props.onPreview(record.id)}
                   aria-label={`Preview input ${record.friendlyName}`}>Preview</Button>
               )}
-              </Stack>
+              </Box>
             ))}
           </Stack>
         </CardContent>
@@ -2719,9 +2764,10 @@ function SourceFields(
           48 kHz stereo linear PCM · dynamic RTP payload type
         </Typography>
       )}
-      {props.profileKind === "alsa_l16" ? (
+      {(props.profileKind === "alsa_l16" || props.profileKind === "wasapi_l16") ? (
         <TextField
-          label="ALSA device"
+          label={props.profileKind === "alsa_l16" ? "ALSA device" : "WASAPI endpoint ID"}
+          helperText={props.profileKind === "wasapi_l16" ? "WASAPI input routing is not yet supported." : undefined}
           disabled={props.disabled}
           value={props.sourceDevice}
           onChange={(event) => props.onSourceDeviceChange(event.target.value)}
@@ -2784,11 +2830,35 @@ function SourceFields(
                 value={props.sourceInterfaceId} onChange={(event) => props.onSourceInterfaceIdChange(event.target.value)} required />
               <TextField label="Allowed sender IP" disabled={props.disabled}
                 value={props.sourceAllowedAddress} onChange={(event) => props.onSourceAllowedAddressChange(event.target.value)} required />
+              <FormControlLabel label="Accept interleaved Zephyr control records (audio only)"
+                control={<Switch disabled={props.disabled} checked={props.sourceTcpControlEnabled}
+                  onChange={(event) => props.onSourceTcpControlEnabledChange(event.target.checked)} />} />
+              {props.sourceTcpControlEnabled && (
+                <>
+                  <TextField select label="TCP control RTP payload type" disabled={props.disabled}
+                    value={props.sourceGpioPayloadType}
+                    onChange={(event) => props.onSourceGpioPayloadTypeChange(Number(event.target.value))}>
+                    <MenuItem value={25}>25</MenuItem>
+                    <MenuItem value={99}>99 (observed alternate sender)</MenuItem>
+                  </TextField>
+                  <TextField label="TCP control SSRC (decimal)" type="number" disabled={props.disabled}
+                    value={props.sourceGpioSsrc} onChange={(event) => props.onSourceGpioSsrcChange(event.target.value)}
+                    inputProps={{ min: 0, max: 4294967295, step: 1 }} required
+                    helperText="Confirm the sender's control SSRC. Only matching 13-byte GPIO and 15-byte ancillary records are skipped; unknown framing is rejected." />
+                </>
+              )}
               <Typography variant="caption" color="text.secondary">
-                TCP accepts 48 kHz stereo AAC-LC audio. GPIO is not supported on TCP.
+                TCP accepts 48 kHz stereo AAC-LC audio. Optional control filtering does not enable TCP GPIO monitoring or actions.
                 IP filtering is not authentication.
               </Typography>
             </>
+          )}
+          {props.profileKind === "rtp_l24" && (
+            <TextField label="Multicast interface (optional)" disabled={props.disabled}
+              value={props.sourceMulticastInterface}
+              onChange={(event) => props.onSourceMulticastInterfaceChange(event.target.value)}
+              inputProps={{ maxLength: 255 }}
+              helperText="Worker network interface used to join multicast, for example enp7s0. Blank preserves automatic interface selection." />
           )}
           {props.profileKind === "zephyr_connect_rtp" && (
             <>
@@ -2816,6 +2886,13 @@ function SourceFields(
                 }
                 required
               />
+              <TextField select label="GPIO RTP payload type" disabled={props.disabled}
+                value={props.sourceGpioPayloadType}
+                onChange={(event) => props.onSourceGpioPayloadTypeChange(Number(event.target.value))}
+                helperText="Use 25 for the reference profile. Select 99 only for a confirmed alternate sender; audio and GPIO must have different SSRCs.">
+                <MenuItem value={25}>25 (reference profile)</MenuItem>
+                <MenuItem value={99}>99 (alternate sender profile)</MenuItem>
+              </TextField>
               <Button type="button" variant="outlined" onClick={props.onDiscover}
                 disabled={props.disabled || !props.sourceBindAddress || !props.sourceAllowedAddress ||
                   !Number.isInteger(Number(props.sourcePort)) ||
@@ -2901,9 +2978,16 @@ function SourceFields(
                 ))}
               </Stack>
               <Typography variant="subtitle1">Software-only GPIO test outputs</Typography>
+              <Alert severity="info">
+                Map an input pin below to a software output, then save. Start an audio route
+                or preview for this input and leave it running. In the Zephyr GPIO monitor below,
+                wait for a valid baseline, toggle that pin at the sender, and compare the input
+                and software-output states and action history. The initial baseline creates no
+                action. These tests do not operate hardware or verify audio alignment.
+              </Alert>
               <Typography variant="caption" color="text.secondary">
-                Optional, per-source logical outputs only; no physical control. Mapped transitions
-                use arrival timing with no offset and are not synchronized to audio. Configured
+                Optional, per-source logical outputs only; no physical control or verified audio
+                alignment. Configured
                 debounce suppresses transitions that do not remain stable. Each output may be mapped once.
               </Typography>
               <TextField label="Software GPIO debounce (ms)" type="number" disabled={props.disabled}
@@ -2954,7 +3038,7 @@ function SourceFields(
   );
 }
 
-function DestinationFields(
+export function DestinationFields(
   props: Extract<ResourceWorkspaceProps, { kind: "output" }> & { disabled: boolean },
 ) {
   return (
@@ -2982,6 +3066,7 @@ function DestinationFields(
       {props.profileKind === "hls" && (
         <TextField
           label="HLS segment location"
+          helperText="Use one %05d or %d placeholder, ending in .ts. The worker directory must exist and be writable. Playlist: segment path + .m3u8."
           disabled={props.disabled}
           value={props.destinationLocation}
           onChange={(event) => props.onDestinationLocationChange(event.target.value)}
@@ -3004,10 +3089,11 @@ function DestinationFields(
             onChange={(event) => props.onDestinationIcecastPasswordChange(event.target.value)} required />
           <TextField select label="Codec" disabled={props.disabled}
             value={props.destinationIcecastCodec}
+            helperText="MP3 and Ogg/Opus publishing are supported. AAC publishing is not yet available."
             onChange={(event) => props.onDestinationIcecastCodecChange(event.target.value as "aac" | "mp3" | "opus")}>
-            <MenuItem value="aac">AAC</MenuItem>
+            <MenuItem value="aac" disabled>AAC (not yet supported)</MenuItem>
             <MenuItem value="mp3">MP3</MenuItem>
-            <MenuItem value="opus">Opus</MenuItem>
+            <MenuItem value="opus">Ogg/Opus</MenuItem>
           </TextField>
         </>
       )}
@@ -3016,58 +3102,71 @@ function DestinationFields(
           48 kHz stereo linear PCM · dynamic RTP payload type
         </Typography>
       )}
-      <TextField
-        label={props.profileKind === "srt_mpeg_ts"
-          ? (props.destinationMode === "listener" ? "Local listen address" : "Remote SRT host")
-          : "Address"}
-        helperText={props.profileKind === "srt_mpeg_ts"
-          ? (props.destinationMode === "listener"
-            ? "Use an address on the worker host, not the receiver's address."
-            : "Use the address of the remote SRT listener.")
-          : undefined}
-        disabled={props.disabled}
-        value={props.destinationAddress}
-        onChange={(event) =>
-          props.onDestinationAddressChange(event.target.value)
-        }
-        required
-      />
-      <TextField
-        label="Destination port"
-        disabled={props.disabled}
-        type="number"
-        value={props.destinationPort}
-        onChange={(event) => props.onDestinationPortChange(event.target.value)}
-        inputProps={{ min: 1, max: 65535 }}
-        required
-      />
-      {props.profileKind !== "srt_mpeg_ts" ? (
+      {(props.profileKind === "alsa_l16" || props.profileKind === "wasapi_l16") ? (
         <TextField
-          label="RTP payload type"
+          label={props.profileKind === "alsa_l16" ? "ALSA device" : "WASAPI endpoint ID"}
+          helperText={props.profileKind === "wasapi_l16" ? "Use the Windows audio endpoint ID, not its display name." : undefined}
           disabled={props.disabled}
-          type="number"
-          value={props.destinationPayloadType}
-          onChange={(event) =>
-            props.onDestinationPayloadTypeChange(event.target.value)
-          }
-          inputProps={{ min: 96, max: 127 }}
+          value={props.destinationDevice}
+          onChange={(event) => props.onDestinationDeviceChange(event.target.value)}
           required
         />
       ) : (
-        <TextField
-          select
-          label="SRT mode"
-          disabled={props.disabled}
-          value={props.destinationMode}
-          onChange={(event) =>
-            props.onDestinationModeChange(
-              event.target.value as "caller" | "listener",
-            )
-          }
-        >
-          <MenuItem value="caller">Caller</MenuItem>
-          <MenuItem value="listener">Listener</MenuItem>
-        </TextField>
+        <>
+          <TextField
+            label={props.profileKind === "srt_mpeg_ts"
+              ? (props.destinationMode === "listener" ? "Local listen address" : "Remote SRT host")
+              : "Address"}
+            helperText={props.profileKind === "srt_mpeg_ts"
+              ? (props.destinationMode === "listener"
+                ? "Use an address on the worker host, not the receiver's address."
+                : "Use the address of the remote SRT listener.")
+              : undefined}
+            disabled={props.disabled}
+            value={props.destinationAddress}
+            onChange={(event) =>
+              props.onDestinationAddressChange(event.target.value)
+            }
+            required
+          />
+          <TextField
+            label="Destination port"
+            disabled={props.disabled}
+            type="number"
+            value={props.destinationPort}
+            onChange={(event) => props.onDestinationPortChange(event.target.value)}
+            inputProps={{ min: 1, max: 65535 }}
+            required
+          />
+          {props.profileKind !== "srt_mpeg_ts" ? (
+            <TextField
+              label="RTP payload type"
+              disabled={props.disabled}
+              type="number"
+              value={props.destinationPayloadType}
+              onChange={(event) =>
+                props.onDestinationPayloadTypeChange(event.target.value)
+              }
+              inputProps={{ min: 96, max: 127 }}
+              required
+            />
+          ) : (
+            <TextField
+              select
+              label="SRT mode"
+              disabled={props.disabled}
+              value={props.destinationMode}
+              onChange={(event) =>
+                props.onDestinationModeChange(
+                  event.target.value as "caller" | "listener",
+                )
+              }
+            >
+              <MenuItem value="caller">Caller</MenuItem>
+              <MenuItem value="listener">Listener</MenuItem>
+            </TextField>
+          )}
+        </>
       )}
     </>
   );
@@ -3081,22 +3180,21 @@ export function ResourceRow({
   return (
     <Box
       sx={{
-        px: 1.5,
-        py: 1.25,
+        py: 0.25,
         display: "flex",
-        justifyContent: "space-between",
+        flex: 1,
+        minWidth: 0,
+        flexWrap: "wrap",
         alignItems: "center",
-        gap: 1.5,
+        gap: 1,
       }}
     >
-      <Box sx={{ minWidth: 0 }}>
-        <Typography variant="body2" sx={{ fontWeight: 600 }} noWrap>
+        <Typography variant="body2" sx={{ fontWeight: 600, border: 1, borderColor: "divider", borderRadius: 1, px: 1, py: 0.5, overflowWrap: "anywhere" }}>
           {record.friendlyName}
         </Typography>
         <Typography variant="caption" color="text.secondary">
           {record.configuration.kind} · Revision {record.currentRevision}
         </Typography>
-        <Stack direction="row" spacing={0.75} sx={{ mt: 0.75 }}>
           <Chip
             size="small"
             label={
@@ -3109,8 +3207,6 @@ export function ResourceRow({
             color={record.lifecycle === "validated" || record.lifecycle === "active" ? "success" : "default"}
             variant="outlined"
           />
-        </Stack>
-      </Box>
     </Box>
   );
 }

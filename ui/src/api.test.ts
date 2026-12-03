@@ -311,6 +311,7 @@ describe("catalog and route API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           friendlyName: "RTP input",
+          validateOnSave: true,
           profile: {
             kind: "rtp_mp2t",
             bindAddress: "0.0.0.0",
@@ -467,7 +468,7 @@ describe("catalog and route API", () => {
     );
   });
 
-  it("updates a source by creating a new draft revision", async () => {
+  it("updates a source and requests validation in the same save", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify({ id: "source-1" }), { status: 200 }),
     );
@@ -475,7 +476,7 @@ describe("catalog and route API", () => {
     await updateSource(
       "source/1",
       "Edited input",
-      { kind: "rtp_l24", bindAddress: "0.0.0.0", port: 5004, payloadType: 96 },
+      { kind: "rtp_l24", bindAddress: "0.0.0.0", port: 5004, payloadType: 96, multicastInterface: "enp7s0" },
       "http://arc-api:8080",
       fetcher,
     );
@@ -487,11 +488,13 @@ describe("catalog and route API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           friendlyName: "Edited input",
+          validateOnSave: true,
           profile: {
             kind: "rtp_l24",
             bindAddress: "0.0.0.0",
             port: 5004,
             payloadType: 96,
+            multicastInterface: "enp7s0",
           },
         }),
       },
@@ -553,6 +556,7 @@ describe("catalog and route API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           friendlyName: "Edited output",
+          validateOnSave: true,
           profile: {
             kind: "srt_mpeg_ts",
             host: "192.0.2.10",
@@ -850,7 +854,7 @@ describe("catalog and route API", () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify(identity), { status: 200 }),
     );
-    await expect(discoverZephyr("192.168.87.155", 9150, "192.168.87.149", "", fetcher))
+    await expect(discoverZephyr("192.168.87.155", 9150, "192.168.87.149", 99, "", fetcher))
       .resolves.toEqual(identity);
     expect(fetcher).toHaveBeenCalledWith(
       "/api/v1/sources/zephyr-discovery",
@@ -858,6 +862,7 @@ describe("catalog and route API", () => {
         method: "POST",
         body: JSON.stringify({
           bindAddress: "192.168.87.155", port: 9150, senderAddress: "192.168.87.149",
+          gpioPayloadType: 99,
         }),
       }),
     );

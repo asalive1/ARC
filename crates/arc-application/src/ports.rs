@@ -50,7 +50,7 @@ pub struct AdapterConfiguration {
     pub configuration: serde_json::Value,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineSpecification {
     pub pipeline_id: Uuid,
@@ -68,7 +68,7 @@ pub struct PipelineSourceIdentity {
     pub source_revision: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineObservedState {
     Preparing,
@@ -257,6 +257,18 @@ pub trait MediaPipeline: Send + Sync {
     async fn start(&self, pipeline_id: Uuid, generation: i64) -> PortResult<()>;
     async fn stop(&self, pipeline_id: Uuid, generation: i64) -> PortResult<()>;
     async fn observe(&self, pipeline_id: Uuid) -> PortResult<PipelineObservation>;
+
+    fn streaming_failure_is_retryable(&self, _pipeline_id: Uuid, _generation: i64) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Return `stream_recovery_transient` only when a failed recovery remains retryable.
+    async fn recover_stream(&self, _specification: &PipelineSpecification) -> PortResult<()> {
+        Err(PortError {
+            code: "stream_recovery_unsupported",
+            message: "this worker does not support streaming recovery".to_owned(),
+        })
+    }
 
     fn supports_gpio_monitor(&self) -> bool {
         false

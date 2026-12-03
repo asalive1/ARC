@@ -16,10 +16,11 @@ pub use control_client::{
     WorkerControlClientConfig, WorkerPreviewControl, WorkerPreviewEventKind, WorkerPreviewFinished,
     WorkerZephyrDiscovery, WorkerZephyrDiscoveryFinished, WorkerZephyrDiscoveryKind,
     WorkerGpioMonitor, WorkerGpioMonitorFinished, WorkerGpioMonitorKind,
+    WorkerPipelineStatus, WorkerPipelineStatusKind,
     MAX_PREVIEW_ERROR_CODE_BYTES, MAX_PREVIEW_ERROR_MESSAGE_BYTES,
 };
 pub use preview::{relay_preview, send_preview_over_websocket, PreviewEnd, PreviewRelayReport};
-pub use zephyr_discovery::{discover_zephyr, ZephyrDiscoveredIdentity};
+pub use zephyr_discovery::{discover_zephyr, discover_zephyr_with_payload_type, ZephyrDiscoveredIdentity};
 #[cfg(target_os = "linux")]
 pub use process_fence::{ProcessFenceIdentity, WorkerProcessFence};
 

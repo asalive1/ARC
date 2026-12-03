@@ -31,8 +31,8 @@ struct AudioCandidate {
     valid_packets: u32,
 }
 
-#[derive(Default)]
 pub struct ZephyrIdentityObserver {
+    gpio_payload_type: u8,
     gpio_profile: ZephyrGpioProfile,
     candidates: HashMap<(u16, u32), AudioCandidate>,
     audio: Option<(u16, u32)>,
@@ -42,9 +42,29 @@ pub struct ZephyrIdentityObserver {
     ambiguous: bool,
 }
 
+impl Default for ZephyrIdentityObserver {
+    fn default() -> Self {
+        Self {
+            gpio_payload_type: 25,
+            gpio_profile: ZephyrGpioProfile::default(),
+            candidates: HashMap::new(),
+            audio: None,
+            gpio: None,
+            gpio_sequence: SequenceHealth::default(),
+            gpio_packets: 0,
+            ambiguous: false,
+        }
+    }
+}
+
 impl ZephyrIdentityObserver {
     pub fn with_gpio_profile(gpio_profile: ZephyrGpioProfile) -> Self {
         Self { gpio_profile, ..Self::default() }
+    }
+
+    pub fn with_gpio_payload_type(mut self, payload_type: u8) -> Self {
+        self.gpio_payload_type = payload_type;
+        self
     }
 
     pub fn observe(&mut self, source_port: u16, datagram: &[u8]) {
@@ -57,7 +77,22 @@ impl ZephyrIdentityObserver {
         let payload = &datagram[header.payload_offset..header.payload_end];
         let identity = (source_port, header.ssrc);
         match header.payload_type {
+            pt if pt == self.gpio_payload_type
+                && !(pt == 99 && payload.len() >= 2 && payload[0] == 0xff && payload[1] & 0xf6 == 0xf0)
+                && parse_gpio_payload(payload, &self.gpio_profile).is_ok() => {
+                if self.gpio.is_some_and(|existing| existing != identity) {
+                    self.ambiguous = true;
+                    return;
+                }
+                self.gpio = Some(identity);
+                if self.gpio_sequence.observe(header.sequence) {
+                    self.gpio_packets = self.gpio_packets.saturating_add(1);
+                }
+            }
             99 => {
+                if payload.first() != Some(&0xff) && !self.candidates.contains_key(&identity) {
+                    return;
+                }
                 if !self.candidates.contains_key(&identity)
                     && self.candidates.len() >= MAX_AUDIO_CANDIDATES
                 {
@@ -89,16 +124,6 @@ impl ZephyrIdentityObserver {
                     self.audio = Some(identity);
                 }
             }
-            25 if parse_gpio_payload(payload, &self.gpio_profile).is_ok() => {
-                if self.gpio.is_some_and(|existing| existing != identity) {
-                    self.ambiguous = true;
-                    return;
-                }
-                self.gpio = Some(identity);
-                if self.gpio_sequence.observe(header.sequence) {
-                    self.gpio_packets = self.gpio_packets.saturating_add(1);
-                }
-            }
             _ => {}
         }
     }
@@ -109,7 +134,7 @@ impl ZephyrIdentityObserver {
         }
         match (self.audio, self.gpio) {
             (Some((audio_port, audio_ssrc)), Some((gpio_port, gpio_ssrc)))
-                if audio_port == gpio_port =>
+                if audio_port == gpio_port && audio_ssrc != gpio_ssrc =>
             {
                 Ok(ZephyrStreamIdentity {
                     source_port: audio_port,

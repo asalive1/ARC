@@ -46,6 +46,7 @@ export type SourceMediaProfile =
       bindAddress: string;
       port: number;
       payloadType: number;
+      multicastInterface?: string;
     }
   | {
       kind: "zephyr_connect_tcp";
@@ -53,6 +54,7 @@ export type SourceMediaProfile =
       bindAddress: string;
       port: number;
       allowedSourceAddress: string;
+      interleavedGpio?: { payloadType: number; ssrc: number };
       adts: {
         expectedSampleRateHz: number;
         expectedChannels: number;
@@ -610,6 +612,7 @@ export function discoverZephyr(
   bindAddress: string,
   port: number,
   senderAddress: string,
+  gpioPayloadType = 25,
   baseUrl = "",
   fetcher: typeof fetch = globalThis.fetch,
 ): Promise<ZephyrDiscoveredIdentity> {
@@ -618,7 +621,7 @@ export function discoverZephyr(
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ bindAddress, port, senderAddress }),
+      body: JSON.stringify({ bindAddress, port, senderAddress, gpioPayloadType }),
     },
     baseUrl,
     fetcher,
@@ -636,7 +639,7 @@ export function createSource(
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ friendlyName, profile }),
+      body: JSON.stringify({ friendlyName, validateOnSave: true, profile }),
     },
     baseUrl,
     fetcher,
@@ -655,7 +658,7 @@ export function updateSource(
     {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ friendlyName, profile }),
+      body: JSON.stringify({ friendlyName, validateOnSave: true, profile }),
     },
     baseUrl,
     fetcher,
@@ -878,7 +881,7 @@ export function createDestination(
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ friendlyName, profile }),
+      body: JSON.stringify({ friendlyName, validateOnSave: true, profile }),
     },
     baseUrl,
     fetcher,
@@ -897,7 +900,7 @@ export function updateDestination(
     {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ friendlyName, profile }),
+      body: JSON.stringify({ friendlyName, validateOnSave: true, profile }),
     },
     baseUrl,
     fetcher,

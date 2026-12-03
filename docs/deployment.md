@@ -9,8 +9,24 @@ persists in the `postgres_data` named volume.
 
 The Phase 3 API, UI and fenced worker are deployed for live audio testing, not
 production acceptance. The deployed images are
-`arc-phase3-software-gpio-api:32d118d3`, `arc-phase3-software-gpio-ui:32d118d3`
-and `arc-phase3-software-gpio-worker:32d118d3`. The API is healthy and the worker has
+`arc-validation-inputs-api:20261202`, `arc-validation-inputs-ui:20261202`
+and `arc-validation-inputs-worker:20261202a`. These include the compact UI,
+automatic configuration checks on save, explicit GPIO PT 99 selection, RTP
+L24 multicast-interface selection, and opt-in mixed TCP framing. Catalog
+profiles retain their prior settings until explicitly edited and saved.
+
+The rollout verified checksummed image/source transfers, a private PostgreSQL
+dump and retained rollback images, old worker host-process exit, a new control
+session with a matching process fence, and unchanged route, assignment ID /
+generation / state, and command-ledger snapshots. All three running assignments
+recovered. Both existing RTP outputs carried nonzero payload in a bounded
+capture; this is not receiver playback or soak acceptance. Backups and exact
+source manifests are in the private
+`backup/validation-fixes-20261202-32d118d3` tree.
+
+The following recovery evidence
+describes the earlier software-GPIO rollout, not a fully verified recovery
+check for the completion images. The API is healthy and the worker has
 a fresh heartbeat, a matching process fence and the `zephyr_connect_rtp`,
 `zephyr_connect_tcp`,
 `aac-lc` and `zephyr_gpio` capabilities. After the software GPIO worker restart,
@@ -30,7 +46,11 @@ The UDP-label UI-only update retained its prior image and Compose override in
 restarted.
 
 Open the UI through the existing SSH tunnel and hard-refresh it (or use
-`http://127.0.0.1:4180/?phase3=tcp-20261201`) to avoid a cached older UI.
+`http://127.0.0.1:4180/?validation=inputs-20261202`) to avoid a cached older UI.
+For **MASTER Station**, edit its RTP L24 profile, set **Multicast interface**
+to `enp7s0`, and save. Live multicast arrives on that NIC; automatic interface
+selection produced no PCM. The corrected application preview path produced
+nonzero decoded PCM throughout a bounded 65-second probe.
 Under Inputs, choose **Zephyr Connect (UDP/RTP)**. Enter the worker's local bind
 address, the UDP destination port configured on the Zephyr channel, a stable
 interface ID, and the Zephyr audio sender's IP. On the test host, `enp1s0`
@@ -39,22 +59,33 @@ on the audio network. The Zephyr audio sender IP must be confirmed; the
 previously supplied audio IP contained a typo.
 
 With the Zephyr channel transmitting, select **Discover Zephyr stream**.
+Select GPIO RTP payload type 99 for the
+confirmed alternate test sender, or leave 25 for the reference profile.
 The worker listens for 10 seconds and requires both valid audio and GPIO
 packets. Confirm the observed identity belongs to that channel, then create
-and validate the source and route it to an RTP L16 output and a configured
+the source (configuration checks run automatically on save) and
+route it to an RTP L16 output and a configured
 receiver. Discovery must run before the port is occupied by a route; active
 previews also block discovery. Confirmation enables bounded automatic
 identity relearning from the configured sender IP. IP filtering is not
 authentication, and relearned values are runtime-only. Manual identities
 remain fixed unless rediscovered. The current profile supports audio PT 99
-and GPIO PT 25, AAC-LC ADTS at 48 kHz stereo. Validation does not prove
+and GPIO PT 25 by default or explicitly selected PT 99, AAC-LC ADTS at 48 kHz stereo. Validation does not prove
 sender connectivity.
 
 For the observed TCP test stream, select **Zephyr Connect (TCP/AAC)** and
 enter bind address `192.168.50.155`, TCP port `9150`, stable interface ID
 `enp1s0`, and allowed sender IP `192.168.50.149`. Configure Zephyr to send
-TCP AAC-LC stereo at 48 kHz to `192.168.50.155:9150`, then create and
-validate the input and route it to an RTP L16 output. The interface ID is an
+TCP AAC-LC stereo at 48 kHz to `192.168.50.155:9150`, then save
+the input and route it to an RTP L16 output. This sender also inserts RTP
+control records between AAC frames. For **ZC-Detroit-TCP**, explicitly enable
+**Accept interleaved Zephyr control records (audio only)**, select PT 99 and
+control SSRC `113566752` (`0x06c4e420`), and save. Only the confirmed 13-byte
+GPIO and 15-byte ancillary envelopes are filtered; unknown framing still
+fails. Strict AAC-only remains the default. Neither filtering mode produces
+TCP GPIO actions. A 65-second application preview probe produced nonzero
+decoded PCM without a framing failure. This is not browser speaker acceptance.
+The interface ID is an
 ARC identifier, not a Zephyr setting. These addresses apply only to the
 observed bus-network test; use the actual audio-network addresses if the
 sender uses that interface instead. TCP does not require discovery or SSRCs.
@@ -68,8 +99,10 @@ the updated revision before inspecting it. Open the source edit form while
 the receiver is active to see input states, software output states and recent
 actions. The initial packet establishes a baseline without an action. After
 staleness, overflow or identity change, output states become unknown rather
-than OFF. These volatile actions use arrival timing, no debounce or offset,
-are not synchronized with audio, and do not control physical equipment. TCP
+than OFF. Optional debounce and provisional receive-clock timing are deployed,
+but decoded-audio alignment and scheduler correctness remain open; see the
+[software-only test procedure](zc-adapter-design.md#software-only-gpio-validation).
+These actions do not control physical equipment. TCP
 has no GPIO monitor. Live UDP routing, sustained five-channel output,
 simulator/soak and release licensing review remain open. Device Server
 integration is deferred to the backlog.
@@ -563,6 +596,61 @@ and still require operator calibration. CPU and memory ratios must be from
 operating system cannot provide a metric, that metric remains unknown and its
 pressure guard is unbounded; the worker logs a startup warning when no value is
 available.
+
+### Windows worker development build
+
+The UI remains browser-based and the API/PostgreSQL remain separate services;
+the Windows native component is the media worker. This is not yet a Windows
+installer or deployment package. A Windows x86-64 development build was
+verified in debug and release profiles with an isolated MSYS2 UCRT64 toolchain
+(Rust 1.100.1, GCC 16.2.0, GStreamer 1.28.9). Its GStreamer Base, Good and
+Bad packages were used only for development tests and are not an approved
+runtime or license inventory.
+
+From a local copy of the workspace, with the matching UCRT64 Rust, GCC,
+pkg-config, GStreamer and GStreamer Base development libraries installed, a
+PowerShell session can build the worker without changing system-wide settings:
+
+```powershell
+$root = 'C:\path\to\msys64\ucrt64'
+$env:PATH = "$root\bin;$env:PATH"
+$env:PKG_CONFIG_PATH = "$root\lib\pkgconfig"
+cargo build --locked -p arc-worker --bin arc-worker --features gstreamer-runtime
+cargo test --locked -p arc-gstreamer wasapi_output_endpoint_is_preserved_in_native_graphs
+```
+
+The second command also requires the Windows WASAPI, RTP, UDP and
+`audioconvert` GStreamer plugins. These commands produce and test a developer
+executable; they do not bundle its dependent DLLs or plugins. The factory test
+does not open a sound device. Release packaging must select a license-reviewed
+runtime and its complete DLL/notice closure rather than copying the broad
+development plugin collection. The project's own license texts and final
+distribution review also remain open.
+
+An isolated Windows x64 runtime experiment used only the GStreamer core,
+WASAPI, RTP, RTP manager, UDP, audio converter, app and test-tone plugins.
+With a private plugin path, registry, scanner and DLL search path, the
+source-tree WASAPI graph and RTP PCM byte-conversion tests passed; the worker
+also loaded and rejected an intentionally missing `DATABASE_URL`. An
+unselected `shout2send` factory was not visible. The test-tone plugin and
+inspection tools are test-only. This is a narrow RTP-to-WASAPI experiment,
+not evidence that other worker media profiles work or that the static DLL
+inventory captures dynamically loaded dependencies. It did not open a sound
+device or connect to a controller. Plugin and registry isolation must also be
+enforced by any eventual launcher, not merely assumed from these test settings.
+
+The source-tree worker uses control protocol 3; the current live test server
+uses protocol 2. They cannot be mixed. A coordinated API/worker rollout and
+unique worker ID/token are required before connection. The Windows worker
+also needs securely reachable PostgreSQL and trusted WSS, and Windows process
+fencing for reserved-input preview is not implemented. Do not reuse the live
+worker identity or open database access merely to test this build.
+
+The source-tree output editor accepts a WASAPI endpoint ID, not a display
+name. The GStreamer `gst-device-monitor-1.0 Audio/Sink` utility may list device
+properties on the target machine; for a specific device use its full
+`device.id` rather than a default-role identifier. Only RTP L16 to WASAPI
+output is currently planned. A Windows physical-device test remains necessary.
 
 `docker compose down` stops and removes the containers but preserves database
 data. `docker compose down --volumes` also permanently removes the local

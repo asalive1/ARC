@@ -134,6 +134,17 @@ pub async fn create_source(
     source_type: &str,
     configuration: Value,
 ) -> Result<SourceRecord, sqlx::Error> {
+    create_source_with_validation(pool, friendly_name, source_type, configuration, false).await
+}
+
+pub async fn create_source_with_validation(
+    pool: &PgPool,
+    friendly_name: &str,
+    source_type: &str,
+    configuration: Value,
+    validate_on_save: bool,
+) -> Result<SourceRecord, sqlx::Error> {
+    let lifecycle = if validate_on_save { "validated" } else { "draft" };
     let id = Uuid::new_v4();
     let revision_id = Uuid::new_v4();
     let mut transaction = pool.begin().await?;
@@ -150,11 +161,12 @@ pub async fn create_source(
 
     sqlx::query(
         "INSERT INTO source_revisions (id, source_id, revision, lifecycle, configuration) \
-         VALUES ($1, $2, 1, 'draft', $3)",
+         VALUES ($1, $2, 1, $4, $3)",
     )
     .bind(revision_id)
     .bind(id)
     .bind(&configuration)
+    .bind(lifecycle)
     .execute(&mut *transaction)
     .await?;
 
@@ -167,7 +179,7 @@ pub async fn create_source(
         desired_state: "disabled".to_owned(),
         current_revision: 1,
         revision_id,
-        lifecycle: "draft".to_owned(),
+        lifecycle: lifecycle.to_owned(),
         configuration,
     })
 }
@@ -192,6 +204,18 @@ pub async fn update_source(
     source_type: &str,
     configuration: Value,
 ) -> Result<SourceRecord, ResourceUpdateError> {
+    update_source_with_validation(pool, source_id, friendly_name, source_type, configuration, false).await
+}
+
+pub async fn update_source_with_validation(
+    pool: &PgPool,
+    source_id: Uuid,
+    friendly_name: &str,
+    source_type: &str,
+    configuration: Value,
+    validate_on_save: bool,
+) -> Result<SourceRecord, ResourceUpdateError> {
+    let lifecycle = if validate_on_save { "validated" } else { "draft" };
     let mut transaction = pool.begin().await?;
     let desired_state = sqlx::query_scalar::<_, String>(
         "SELECT desired_state FROM sources WHERE id = $1 FOR UPDATE",
@@ -224,12 +248,13 @@ pub async fn update_source(
 
     sqlx::query(
         "INSERT INTO source_revisions (id, source_id, revision, lifecycle, configuration) \
-         VALUES ($1, $2, $3, 'draft', $4)",
+         VALUES ($1, $2, $3, $5, $4)",
     )
     .bind(revision_id)
     .bind(source_id)
     .bind(revision)
     .bind(&configuration)
+    .bind(lifecycle)
     .execute(&mut *transaction)
     .await?;
 
@@ -253,7 +278,7 @@ pub async fn update_source(
         desired_state,
         current_revision: revision,
         revision_id,
-        lifecycle: "draft".to_owned(),
+        lifecycle: lifecycle.to_owned(),
         configuration,
     })
 }
@@ -300,6 +325,17 @@ pub async fn create_destination(
     destination_type: &str,
     configuration: Value,
 ) -> Result<DestinationRecord, sqlx::Error> {
+    create_destination_with_validation(pool, friendly_name, destination_type, configuration, false).await
+}
+
+pub async fn create_destination_with_validation(
+    pool: &PgPool,
+    friendly_name: &str,
+    destination_type: &str,
+    configuration: Value,
+    validate_on_save: bool,
+) -> Result<DestinationRecord, sqlx::Error> {
+    let lifecycle = if validate_on_save { "validated" } else { "draft" };
     let id = Uuid::new_v4();
     let revision_id = Uuid::new_v4();
     let mut transaction = pool.begin().await?;
@@ -318,11 +354,12 @@ pub async fn create_destination(
     sqlx::query(
         "INSERT INTO destination_revisions \
          (id, destination_id, revision, lifecycle, configuration) \
-         VALUES ($1, $2, 1, 'draft', $3)",
+         VALUES ($1, $2, 1, $4, $3)",
     )
     .bind(revision_id)
     .bind(id)
     .bind(&configuration)
+    .bind(lifecycle)
     .execute(&mut *transaction)
     .await?;
 
@@ -335,7 +372,7 @@ pub async fn create_destination(
         desired_state: "disabled".to_owned(),
         current_revision: 1,
         revision_id,
-        lifecycle: "draft".to_owned(),
+        lifecycle: lifecycle.to_owned(),
         configuration,
     })
 }
@@ -360,6 +397,18 @@ pub async fn update_destination(
     destination_type: &str,
     configuration: Value,
 ) -> Result<DestinationRecord, ResourceUpdateError> {
+    update_destination_with_validation(pool, destination_id, friendly_name, destination_type, configuration, false).await
+}
+
+pub async fn update_destination_with_validation(
+    pool: &PgPool,
+    destination_id: Uuid,
+    friendly_name: &str,
+    destination_type: &str,
+    configuration: Value,
+    validate_on_save: bool,
+) -> Result<DestinationRecord, ResourceUpdateError> {
+    let lifecycle = if validate_on_save { "validated" } else { "draft" };
     let mut transaction = pool.begin().await?;
     let desired_state = sqlx::query_scalar::<_, String>(
         "SELECT desired_state FROM destinations WHERE id = $1 FOR UPDATE",
@@ -384,12 +433,13 @@ pub async fn update_destination(
 
     sqlx::query(
         "INSERT INTO destination_revisions (id, destination_id, revision, lifecycle, configuration) \
-         VALUES ($1, $2, $3, 'draft', $4)",
+         VALUES ($1, $2, $3, $5, $4)",
     )
     .bind(revision_id)
     .bind(destination_id)
     .bind(revision)
     .bind(&configuration)
+    .bind(lifecycle)
     .execute(&mut *transaction)
     .await?;
 
@@ -413,7 +463,7 @@ pub async fn update_destination(
         desired_state,
         current_revision: revision,
         revision_id,
-        lifecycle: "draft".to_owned(),
+        lifecycle: lifecycle.to_owned(),
         configuration,
     })
 }

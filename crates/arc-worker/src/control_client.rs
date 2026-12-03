@@ -6,14 +6,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
 
 use arc_application::{
     AssignmentGenerationStore, AudioPreview, GpioMonitorSnapshot, MediaPipeline, PipelineSourceIdentity,
-    PipelineSpecification, PortError, PortResult,
+    PipelineSpecification, PipelineObservation, PipelineObservedState, PortError, PortResult,
 };
 use arc_domain::SourceMediaProfile;
 use arc_shared::{
@@ -37,7 +37,7 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::{
-    discover_zephyr, ZephyrDiscoveredIdentity,
+    discover_zephyr_with_payload_type, ZephyrDiscoveredIdentity,
     preview::MAX_PREVIEW_INBOUND_BYTES, receive_worker_command, send_preview_over_websocket,
     PreviewEnd, PreviewRelayReport,
 };
@@ -48,6 +48,7 @@ const WORKER_PREVIEW_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_CONTROL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_SESSION_PREVIEWS: usize = 8;
 const MAX_SESSION_DISCOVERIES: usize = 4;
+const ICECAST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 pub const MAX_PREVIEW_ERROR_CODE_BYTES: usize = 128;
 pub const MAX_PREVIEW_ERROR_MESSAGE_BYTES: usize = 4096;
 
@@ -156,6 +157,22 @@ pub enum WorkerCommand {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerPipelineStatus {
+    pub kind: WorkerPipelineStatusKind,
+    pub protocol_version: u16,
+    pub worker_id: Uuid,
+    pub assignment_id: Uuid,
+    pub observation: PipelineObservation,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerPipelineStatusKind {
+    PipelineStatus,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -207,6 +224,8 @@ pub struct WorkerZephyrDiscovery {
     pub bind_address: IpAddr,
     pub port: u16,
     pub sender_address: IpAddr,
+    #[serde(default)]
+    pub gpio_payload_type: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -283,6 +302,52 @@ pub struct WorkerControlClient {
     require_assignment_recovery: bool,
     session_generation: Arc<AtomicU64>,
     recovered_generation: Arc<AtomicU64>,
+    pending_streaming: Arc<Mutex<HashMap<Uuid, PendingStreamingStart>>>,
+    streaming_recoveries: Arc<Mutex<HashSet<(Uuid, i64)>>>,
+}
+
+#[derive(Clone)]
+struct PendingStreamingStart {
+    assignment_id: Uuid,
+    generation: i64,
+    specification: PipelineSpecification,
+    recovery_error: Option<String>,
+    stopping: bool,
+}
+
+struct StreamingRecoveryGuard {
+    inflight: Arc<Mutex<HashSet<(Uuid, i64)>>>,
+    tracked: Arc<Mutex<HashMap<Uuid, PendingStreamingStart>>>,
+    key: (Uuid, i64),
+}
+
+impl Drop for StreamingRecoveryGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            match self.tracked.lock() {
+                Ok(mut tracked) => {
+                    if let Some(start) = tracked.get_mut(&self.key.0).filter(|start| start.generation == self.key.1) {
+                        start.recovery_error = Some("Icecast recovery task panicked".to_owned());
+                    }
+                }
+                Err(error) => {
+                    #[cfg(feature = "gstreamer-runtime")]
+                    tracing::error!(%error, "streaming recovery tracking lock is poisoned");
+                    #[cfg(not(feature = "gstreamer-runtime"))]
+                    eprintln!("streaming recovery tracking lock is poisoned: {error}");
+                }
+            }
+        }
+        match self.inflight.lock() {
+            Ok(mut inflight) => { inflight.remove(&self.key); }
+            Err(error) => {
+                #[cfg(feature = "gstreamer-runtime")]
+                tracing::error!(%error, "streaming recovery tracking lock is poisoned");
+                #[cfg(not(feature = "gstreamer-runtime"))]
+                eprintln!("streaming recovery tracking lock is poisoned: {error}");
+            }
+        }
+    }
 }
 
 impl WorkerControlClient {
@@ -321,9 +386,115 @@ impl WorkerControlClient {
             require_assignment_recovery: false,
             session_generation: Arc::new(AtomicU64::new(0)),
             recovered_generation: Arc::new(AtomicU64::new(0)),
+            pending_streaming: Arc::new(Mutex::new(HashMap::new())),
+            streaming_recoveries: Arc::new(Mutex::new(HashSet::new())),
         };
         client.websocket_request()?;
         Ok(client)
+    }
+
+    pub fn track_streaming_start(
+        &self,
+        assignment_id: Uuid,
+        specification: PipelineSpecification,
+    ) -> PortResult<()> {
+        let pipeline_id = specification.pipeline_id;
+        let generation = specification.assignment_generation;
+        let mut tracked = self.pending_streaming
+            .lock()
+            .map_err(|error| {
+                worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+            })?;
+        if let Some(current) = tracked.get(&pipeline_id) {
+            if generation < current.generation {
+                return Err(worker_client_error("stale_pipeline_generation", "streaming tracking generation is stale"));
+            }
+            if generation == current.generation {
+                if current.assignment_id != assignment_id || current.specification != specification {
+                    return Err(worker_client_error("worker_pipeline_tracking_failed", "streaming assignment conflicts with the tracked generation"));
+                }
+                if current.stopping {
+                    return Err(worker_client_error("worker_pipeline_stopping", "streaming assignment is stopping"));
+                }
+                return Ok(());
+            }
+        }
+        tracked.insert(pipeline_id, PendingStreamingStart {
+                assignment_id,
+                generation,
+                specification,
+                recovery_error: None,
+                stopping: false,
+            });
+        Ok(())
+    }
+
+    pub async fn reconcile_streaming_start(
+        &self,
+        assignment_id: Uuid,
+        specification: PipelineSpecification,
+        terminal_failure: bool,
+    ) -> PortResult<()> {
+        let pipeline_id = specification.pipeline_id;
+        let generation = specification.assignment_generation;
+        if terminal_failure {
+            return self.reconcile_streaming_stop(assignment_id, &specification).await;
+        }
+        {
+            let tracked = self.pending_streaming.lock().map_err(|error| {
+                worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+            })?;
+            if let Some(current) = tracked.get(&pipeline_id) {
+                if current.generation == generation {
+                    if current.assignment_id != assignment_id || current.specification != specification {
+                        return Err(worker_client_error("worker_pipeline_tracking_failed", "streaming assignment conflicts with the tracked generation"));
+                    }
+                    if current.stopping {
+                        return Err(worker_client_error("worker_pipeline_stopping", "streaming assignment is stopping"));
+                    }
+                    return Ok(());
+                }
+                if current.generation > generation {
+                    return Err(worker_client_error("stale_pipeline_generation", "streaming reconciliation generation is stale"));
+                }
+            }
+        }
+        self.media_pipeline.prepare(&specification).await?;
+        self.media_pipeline.start(pipeline_id, generation).await?;
+        self.track_streaming_start(assignment_id, specification)
+    }
+
+    pub async fn reconcile_streaming_stop(
+        &self,
+        assignment_id: Uuid,
+        specification: &PipelineSpecification,
+    ) -> PortResult<()> {
+        let pipeline_id = specification.pipeline_id;
+        let generation = specification.assignment_generation;
+        {
+            let mut tracked = self.pending_streaming.lock().map_err(|error| {
+                worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+            })?;
+            if let Some(current) = tracked.get_mut(&pipeline_id) {
+                if current.generation > generation {
+                    return Err(worker_client_error("stale_pipeline_generation", "streaming reconciliation generation is stale"));
+                }
+                if current.generation == generation
+                    && (current.assignment_id != assignment_id || current.specification != *specification)
+                {
+                    return Err(worker_client_error("worker_pipeline_tracking_failed", "streaming assignment conflicts with the tracked generation"));
+                }
+                current.stopping = true;
+            }
+        }
+        self.media_pipeline.stop(pipeline_id, generation).await?;
+        let mut tracked = self.pending_streaming.lock().map_err(|error| {
+            worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+        })?;
+        if tracked.get(&pipeline_id).is_some_and(|current| current.generation <= generation) {
+            tracked.remove(&pipeline_id);
+        }
+        Ok(())
     }
 
     pub fn with_preview_finalizer(mut self, finalizer: Arc<dyn PreviewSessionFinalizer>) -> Self {
@@ -448,9 +619,182 @@ impl WorkerControlClient {
         let mut gpio_queries: JoinSet<(WorkerGpioMonitor, PortResult<Option<GpioMonitorSnapshot>>)> = JoinSet::new();
         let mut active_gpio_queries = HashSet::new();
         let mut fence_required = false;
+        let mut reported_streaming = HashMap::<Uuid, (i64, PipelineObservedState)>::new();
+        let mut retry_deadlines = HashMap::<(Uuid, i64), tokio::time::Instant>::new();
+        let mut recoveries: JoinSet<(Uuid, i64, PortResult<()>, bool)> = JoinSet::new();
+        let mut readiness = tokio::time::interval(Duration::from_millis(250));
+        readiness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let session_result = async {
         loop {
             let message = tokio::select! {
+                _ = readiness.tick() => {
+                    if !self.assignment_recovery_complete() {
+                        continue;
+                    }
+                    let pending = self.pending_streaming.lock().map_err(|error| {
+                        worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+                    })?.clone();
+                    for (pipeline_id, start) in pending {
+                        let PendingStreamingStart { assignment_id, generation, specification, stopping, .. } = start;
+                        if stopping {
+                            continue;
+                        }
+                        let key = (pipeline_id, generation);
+                        let in_flight = self.streaming_recoveries.lock().map_err(|error| {
+                            worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+                        })?.contains(&key);
+                        let recovery_error = {
+                            let tracked = self.pending_streaming.lock().map_err(|error| {
+                                worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+                            })?;
+                            let Some(current) = tracked.get(&pipeline_id).filter(|current| current.generation == generation && !current.stopping) else {
+                                continue;
+                            };
+                            current.recovery_error.clone()
+                        };
+                        let mut observation = if let Some(error) = &recovery_error {
+                            PipelineObservation {
+                                pipeline_id,
+                                assignment_generation: generation,
+                                state: PipelineObservedState::Failed,
+                                health_reasons: vec![error.clone()],
+                                observed_at: chrono::Utc::now(),
+                            }
+                        } else if in_flight {
+                            PipelineObservation {
+                                pipeline_id,
+                                assignment_generation: generation,
+                                state: PipelineObservedState::Preparing,
+                                health_reasons: vec!["Icecast connection recovery is in progress".to_owned()],
+                                observed_at: chrono::Utc::now(),
+                            }
+                        } else {
+                            self.media_pipeline.observe(pipeline_id).await?
+                        };
+                        if observation.assignment_generation != generation {
+                            return Err(worker_client_error("worker_pipeline_tracking_failed", "pending streaming generation changed unexpectedly"));
+                        }
+                        if let Some(error) = recovery_error {
+                            observation.state = PipelineObservedState::Failed;
+                            observation.health_reasons = vec![error];
+                        } else if !in_flight && matches!(observation.state, PipelineObservedState::Failed)
+                            && self.media_pipeline.streaming_failure_is_retryable(pipeline_id, generation)?
+                        {
+                            observation.state = PipelineObservedState::Preparing;
+                            observation.health_reasons = vec!["Icecast connection lost; retrying in five seconds".to_owned()];
+                            let deadline = retry_deadlines.entry(key)
+                                .or_insert_with(|| tokio::time::Instant::now() + ICECAST_RETRY_INTERVAL);
+                            if !in_flight && tokio::time::Instant::now() >= *deadline {
+                                let can_start = {
+                                    let tracked = self.pending_streaming.lock().map_err(|error| {
+                                        worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+                                    })?;
+                                    if tracked.get(&pipeline_id).is_some_and(|current| current.generation == generation && !current.stopping && current.recovery_error.is_none()) {
+                                        self.streaming_recoveries.lock().map_err(|error| {
+                                            worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+                                        })?.insert(key)
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if can_start {
+                                    let guard = StreamingRecoveryGuard {
+                                        inflight: Arc::clone(&self.streaming_recoveries),
+                                        tracked: Arc::clone(&self.pending_streaming),
+                                        key,
+                                    };
+                                    let media = Arc::clone(&self.media_pipeline);
+                                    let tracked = Arc::clone(&self.pending_streaming);
+                                    let runtime = tokio::runtime::Handle::current();
+                                    recoveries.spawn(async move {
+                                        let result = tokio::task::spawn_blocking(move || {
+                                            let _guard = guard;
+                                            let result = runtime.block_on(media.recover_stream(&specification));
+                                            let mut retryable = false;
+                                            if let Err(error) = &result {
+                                                #[cfg(feature = "gstreamer-runtime")]
+                                                tracing::error!(code = error.code, message = %error.message, %pipeline_id, "Icecast recovery failed");
+                                                #[cfg(not(feature = "gstreamer-runtime"))]
+                                                eprintln!("Icecast recovery failed for {pipeline_id}: {}: {}", error.code, error.message);
+                                                retryable = error.code == "stream_recovery_transient";
+                                                if !retryable {
+                                                    match tracked.lock() {
+                                                        Ok(mut tracked) => {
+                                                            if let Some(start) = tracked.get_mut(&pipeline_id).filter(|start| start.generation == generation) {
+                                                                start.recovery_error = Some(format!("Icecast recovery failed: {}", error.code));
+                                                            }
+                                                        }
+                                                        Err(error) => {
+                                                            #[cfg(feature = "gstreamer-runtime")]
+                                                            tracing::error!(%error, "streaming recovery tracking lock is poisoned");
+                                                            #[cfg(not(feature = "gstreamer-runtime"))]
+                                                            eprintln!("streaming recovery tracking lock is poisoned: {error}");
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            (result, retryable)
+                                        }).await.unwrap_or_else(|error| {
+                                            (Err(worker_client_error("stream_recovery_task_failed", error.to_string())), false)
+                                        });
+                                        (pipeline_id, generation, result.0, result.1)
+                                    });
+                                }
+                            }
+                        } else if !in_flight {
+                            retry_deadlines.remove(&key);
+                        }
+                        if reported_streaming.get(&pipeline_id).is_some_and(|(reported_generation, state)| {
+                            *reported_generation == generation && *state == observation.state
+                        }) {
+                            continue;
+                        }
+                        if !matches!(observation.state, PipelineObservedState::Preparing | PipelineObservedState::Running | PipelineObservedState::Degraded | PipelineObservedState::Failed) {
+                            return Err(worker_client_error("worker_pipeline_tracking_failed", "tracked streaming pipeline entered an unexpected state"));
+                        }
+                        let observed_state = observation.state.clone();
+                        let event = WorkerPipelineStatus {
+                            kind: WorkerPipelineStatusKind::PipelineStatus,
+                            protocol_version: WORKER_PROTOCOL_VERSION,
+                            worker_id: self.config.worker_id,
+                            assignment_id,
+                            observation,
+                        };
+                        let message = serde_json::to_string(&event).map_err(|error| {
+                            worker_client_error("worker_control_protocol_error", error.to_string())
+                        })?;
+                        socket.send(Message::Text(message.into())).await.map_err(|_| {
+                            worker_client_error("worker_control_connection_failed", "streaming readiness could not be sent")
+                        })?;
+                        let pending = self.pending_streaming.lock().map_err(|error| {
+                            worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+                        })?;
+                        if pending.get(&pipeline_id).is_some_and(|start| start.generation == generation) {
+                            reported_streaming.insert(pipeline_id, (generation, observed_state));
+                        }
+                    }
+                    continue;
+                }
+                completed = recoveries.join_next(), if !recoveries.is_empty() => {
+                    let (pipeline_id, generation, result, retryable) = completed.expect("streaming recovery task exists")
+                        .map_err(|error| worker_client_error("stream_recovery_task_failed", error.to_string()))?;
+                    retry_deadlines.remove(&(pipeline_id, generation));
+                    if let Err(error) = result {
+                        if !retryable {
+                            let mut tracked = self.pending_streaming.lock().map_err(|error| {
+                                worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+                            })?;
+                            if let Some(start) = tracked.get_mut(&pipeline_id).filter(|start| start.generation == generation) {
+                                start.recovery_error = Some(format!("Icecast recovery failed: {}", error.code));
+                            }
+                        }
+                        #[cfg(feature = "gstreamer-runtime")]
+                        tracing::warn!(%pipeline_id, code = error.code, "streaming recovery did not complete");
+                        #[cfg(not(feature = "gstreamer-runtime"))]
+                        eprintln!("streaming recovery did not complete for {pipeline_id}: {}", error.code);
+                    }
+                    continue;
+                }
                 completed = gpio_queries.join_next(), if !gpio_queries.is_empty() => {
                     let (query, result) = completed.expect("GPIO query task exists")
                         .map_err(|error| worker_client_error("gpio_monitor_task_failed", error.to_string()))?;
@@ -683,8 +1027,9 @@ impl WorkerControlClient {
                         } else {
                             active_discoveries.insert(control.discovery_id);
                             discoveries.spawn(async move {
-                                (control.discovery_id, discover_zephyr(
+                                (control.discovery_id, discover_zephyr_with_payload_type(
                                     control.bind_address, control.port, control.sender_address,
+                                    control.gpio_payload_type.unwrap_or(25),
                                 ).await)
                             });
                         }
@@ -793,7 +1138,17 @@ impl WorkerControlClient {
                             &mut socket, &mut discoveries, &mut active_discoveries, self.config.worker_id,
                         ).await?;
                     }
-                    let acknowledgement = receive_worker_command(
+                    let streaming_start = match &command.payload {
+                        WorkerCommand::Start { specification }
+                            if matches!(specification.configuration["destination"]["kind"].as_str(), Some("hls" | "icecast")) =>
+                            Some(specification.clone()),
+                        _ => None,
+                    };
+                    let stopped = matches!(&command.payload, WorkerCommand::Stop);
+                    let pipeline_id = command.pipeline_id;
+                    let assignment_id = command.assignment_id;
+                    let generation = command.generation;
+                    let mut acknowledgement = receive_worker_command(
                         self.generation_store.as_ref(),
                         self.config.worker_id,
                         command,
@@ -805,6 +1160,21 @@ impl WorkerControlClient {
                         },
                     )
                     .await?;
+                    if acknowledgement.outcome == arc_shared::WorkerCommandOutcome::Completed {
+                        if let Some(specification) = streaming_start {
+                            let observation = self.media_pipeline.observe(pipeline_id).await?;
+                            if matches!(observation.state, PipelineObservedState::Preparing) {
+                                acknowledgement.outcome = arc_shared::WorkerCommandOutcome::Starting;
+                            }
+                            self.track_streaming_start(assignment_id, specification)?;
+                        } else if stopped {
+                            self.pending_streaming.lock().map_err(|error| {
+                                worker_client_error("worker_pipeline_tracking_failed", error.to_string())
+                            })?.remove(&pipeline_id);
+                            reported_streaming.remove(&pipeline_id);
+                            retry_deadlines.remove(&(pipeline_id, generation));
+                        }
+                    }
                     let acknowledgement =
                         serde_json::to_string(&acknowledgement).map_err(|error| {
                             worker_client_error(
@@ -1377,6 +1747,7 @@ mod tests {
         prepared: AtomicUsize,
         started: AtomicUsize,
         stopped: AtomicUsize,
+        fail_stop: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1393,6 +1764,9 @@ mod tests {
 
         async fn stop(&self, _: Uuid, _: i64) -> PortResult<()> {
             self.stopped.fetch_add(1, Ordering::SeqCst);
+            if self.fail_stop.load(Ordering::SeqCst) {
+                return Err(worker_client_error("injected_stop_failure", "injected stop failure"));
+            }
             Ok(())
         }
 
@@ -1405,6 +1779,460 @@ mod tests {
                 observed_at: chrono::Utc::now(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_reconciliation_preserves_tracking_and_terminal_failure() {
+        let media = Arc::new(TestMediaPipeline::default());
+        let control = client(
+            "ws://127.0.0.1:8080/api/v1/workers/control".to_owned(),
+            Uuid::new_v4(),
+            Arc::new(TestGenerationStore::default()),
+            media.clone(),
+            true,
+        );
+        let assignment_id = Uuid::new_v4();
+        let pipeline_id = Uuid::new_v4();
+        let spec = specification(pipeline_id, 1);
+        control.reconcile_streaming_start(assignment_id, spec.clone(), false).await.unwrap();
+        assert_eq!(media.prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(media.started.load(Ordering::SeqCst), 1);
+
+        control.pending_streaming.lock().unwrap().get_mut(&pipeline_id).unwrap().recovery_error =
+            Some("terminal failure".to_owned());
+        control.track_streaming_start(assignment_id, spec.clone()).unwrap();
+        control.reconcile_streaming_start(assignment_id, spec.clone(), false).await.unwrap();
+        assert_eq!(media.started.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            control.pending_streaming.lock().unwrap()[&pipeline_id].recovery_error.as_deref(),
+            Some("terminal failure"),
+        );
+        let mut conflict = spec.clone();
+        conflict.configuration = serde_json::json!({"different": true});
+        assert_eq!(
+            control.reconcile_streaming_start(assignment_id, conflict, false).await.unwrap_err().code,
+            "worker_pipeline_tracking_failed",
+        );
+        control.reconcile_streaming_start(assignment_id, spec, true).await.unwrap();
+        assert_eq!(media.stopped.load(Ordering::SeqCst), 1);
+        assert!(!control.pending_streaming.lock().unwrap().contains_key(&pipeline_id));
+        assert_eq!(media.started.load(Ordering::SeqCst), 1);
+        control.reconcile_streaming_start(Uuid::new_v4(), specification(Uuid::new_v4(), 1), true).await.unwrap();
+        assert_eq!(media.stopped.load(Ordering::SeqCst), 2);
+        assert_eq!(media.started.load(Ordering::SeqCst), 1);
+        control.reconcile_streaming_start(assignment_id, specification(pipeline_id, 2), false).await.unwrap();
+        assert_eq!(media.started.load(Ordering::SeqCst), 2);
+
+        assert_eq!(
+            control.reconcile_streaming_start(assignment_id, specification(pipeline_id, 1), false).await.unwrap_err().code,
+            "stale_pipeline_generation",
+        );
+        assert_eq!(
+            control.reconcile_streaming_start(assignment_id, specification(pipeline_id, 1), true).await.unwrap_err().code,
+            "stale_pipeline_generation",
+        );
+        assert_eq!(
+            control.reconcile_streaming_start(Uuid::new_v4(), specification(pipeline_id, 2), true).await.unwrap_err().code,
+            "worker_pipeline_tracking_failed",
+        );
+        assert_eq!(media.stopped.load(Ordering::SeqCst), 2);
+        media.fail_stop.store(true, Ordering::SeqCst);
+        assert_eq!(
+            control.reconcile_streaming_start(assignment_id, specification(pipeline_id, 2), true).await.unwrap_err().code,
+            "injected_stop_failure",
+        );
+        assert_eq!(control.pending_streaming.lock().unwrap()[&pipeline_id].generation, 2);
+        assert_eq!(
+            control.reconcile_streaming_start(assignment_id, specification(pipeline_id, 2), false).await.unwrap_err().code,
+            "worker_pipeline_stopping",
+        );
+        assert_eq!(media.started.load(Ordering::SeqCst), 2);
+        media.fail_stop.store(false, Ordering::SeqCst);
+        control.reconcile_streaming_stop(assignment_id, &specification(pipeline_id, 3)).await.unwrap();
+        assert!(!control.pending_streaming.lock().unwrap().contains_key(&pipeline_id));
+    }
+
+    struct BlockingStopMedia {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaPipeline for BlockingStopMedia {
+        async fn prepare(&self, _: &PipelineSpecification) -> PortResult<()> { Ok(()) }
+        async fn start(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+        async fn stop(&self, _: Uuid, _: i64) -> PortResult<()> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+        async fn observe(&self, _: Uuid) -> PortResult<PipelineObservation> {
+            unreachable!("this test does not observe media")
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_reconciled_stop_preserves_newer_tracking() {
+        let media = Arc::new(BlockingStopMedia {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let control = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint: "ws://127.0.0.1:8080/api/v1/workers/control".to_owned(),
+                ca_certificates_file: None,
+                worker_id: Uuid::new_v4(),
+                bearer_token: test_token(),
+                bearer_token_file: None,
+                allow_insecure_loopback: true,
+            },
+            Arc::new(TestGenerationStore::default()),
+            media.clone(),
+        ).unwrap();
+        let assignment_id = Uuid::new_v4();
+        let pipeline_id = Uuid::new_v4();
+        let old_spec = specification(pipeline_id, 1);
+        control.track_streaming_start(assignment_id, old_spec.clone()).unwrap();
+        let stop_client = control.clone();
+        let stop = tokio::spawn(async move {
+            stop_client.reconcile_streaming_stop(assignment_id, &old_spec).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), media.entered.notified()).await.unwrap();
+        control.track_streaming_start(assignment_id, specification(pipeline_id, 2)).unwrap();
+        media.release.notify_one();
+        stop.await.unwrap().unwrap();
+        assert_eq!(control.pending_streaming.lock().unwrap()[&pipeline_id].generation, 2);
+    }
+
+    struct StreamingTestMedia(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl MediaPipeline for StreamingTestMedia {
+        async fn prepare(&self, _: &PipelineSpecification) -> PortResult<()> { Ok(()) }
+        async fn start(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+        async fn stop(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+        async fn observe(&self, pipeline_id: Uuid) -> PortResult<PipelineObservation> {
+            let state = match self.0.load(Ordering::SeqCst) {
+                0 => PipelineObservedState::Preparing,
+                1 => PipelineObservedState::Running,
+                2 => PipelineObservedState::Degraded,
+                _ => PipelineObservedState::Failed,
+            };
+            Ok(PipelineObservation {
+                pipeline_id,
+                assignment_generation: 1,
+                state,
+                health_reasons: Vec::new(),
+                observed_at: chrono::Utc::now(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_status_continues_after_start_and_is_resent_on_reconnect() {
+        let worker_id = Uuid::new_v4();
+        let assignment_id = Uuid::new_v4();
+        let pipeline_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                assert!(matches!(socket.next().await.unwrap().unwrap(), Message::Text(_)));
+                let welcome = WorkerSessionWelcome {
+                    kind: WorkerSessionMessageKind::Welcome,
+                    protocol_version: WORKER_PROTOCOL_VERSION,
+                    worker_id,
+                    session_id: Some(Uuid::new_v4()),
+                };
+                socket.send(Message::Text(serde_json::to_string(&welcome).unwrap().into())).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if let Message::Text(text) = message {
+                        let event: WorkerPipelineStatus = serde_json::from_str(&text).unwrap();
+                        events.send(event).unwrap();
+                    }
+                }
+            }
+        });
+        let media = Arc::new(StreamingTestMedia(AtomicUsize::new(0)));
+        let client = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint,
+                ca_certificates_file: None,
+                worker_id,
+                bearer_token: test_token(),
+                bearer_token_file: None,
+                allow_insecure_loopback: true,
+            },
+            Arc::new(TestGenerationStore::default()),
+            media.clone(),
+        ).unwrap();
+        client.track_streaming_start(assignment_id, specification(pipeline_id, 1)).unwrap();
+        let first = tokio::spawn({ let client = client.clone(); async move { client.run_session().await } });
+        for (value, expected) in [
+            (0, PipelineObservedState::Preparing),
+            (1, PipelineObservedState::Running),
+            (2, PipelineObservedState::Degraded),
+            (3, PipelineObservedState::Failed),
+        ] {
+            media.0.store(value, Ordering::SeqCst);
+            let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+            assert_eq!(event.assignment_id, assignment_id);
+            assert_eq!(event.observation.state, expected);
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(600), received.recv()).await.is_err());
+        first.abort();
+        let _ = first.await;
+        let second = tokio::spawn(async move { client.run_session().await });
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event.observation.state, PipelineObservedState::Failed);
+        second.abort();
+        let _ = second.await;
+        server.await.unwrap();
+    }
+
+    struct RecoveryTestMedia {
+        state: AtomicUsize,
+        recoveries: AtomicUsize,
+        block_next: AtomicBool,
+        panic_next: AtomicBool,
+        fail_next: AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaPipeline for RecoveryTestMedia {
+        async fn prepare(&self, _: &PipelineSpecification) -> PortResult<()> { Ok(()) }
+        async fn start(&self, _: Uuid, _: i64) -> PortResult<()> { Ok(()) }
+        async fn stop(&self, _: Uuid, _: i64) -> PortResult<()> {
+            self.state.store(2, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn observe(&self, pipeline_id: Uuid) -> PortResult<PipelineObservation> {
+            Ok(PipelineObservation {
+                pipeline_id,
+                assignment_generation: 1,
+                state: match self.state.load(Ordering::SeqCst) {
+                    0 => PipelineObservedState::Running,
+                    1 => PipelineObservedState::Failed,
+                    _ => PipelineObservedState::Stopped,
+                },
+                health_reasons: Vec::new(),
+                observed_at: chrono::Utc::now(),
+            })
+        }
+        fn streaming_failure_is_retryable(&self, _: Uuid, _: i64) -> PortResult<bool> { Ok(true) }
+        async fn recover_stream(&self, _: &PipelineSpecification) -> PortResult<()> {
+            self.recoveries.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.panic_next.swap(false, Ordering::SeqCst), "injected recovery panic");
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(worker_client_error("stream_recovery_transient", "injected connection failure"));
+            }
+            if self.block_next.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+                if self.state.load(Ordering::SeqCst) == 2 {
+                    return Err(worker_client_error("stream_recovery_stale", "route was stopped"));
+                }
+            }
+            self.state.store(0, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_gates_streaming_retries_and_clears_stopped_tracking() {
+        let worker_id = Uuid::new_v4();
+        let assignment_id = Uuid::new_v4();
+        let pipeline_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap();
+            let welcome = WorkerSessionWelcome {
+                kind: WorkerSessionMessageKind::Welcome,
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                session_id: Some(Uuid::new_v4()),
+            };
+            socket.send(Message::Text(serde_json::to_string(&welcome).unwrap().into())).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if let Message::Text(text) = message {
+                    events.send(serde_json::from_str::<serde_json::Value>(&text).unwrap()).unwrap();
+                }
+            }
+        });
+        let media = Arc::new(RecoveryTestMedia {
+            state: AtomicUsize::new(1), recoveries: AtomicUsize::new(0),
+            block_next: AtomicBool::new(false), panic_next: AtomicBool::new(false),
+            fail_next: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let client = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint, ca_certificates_file: None, worker_id, bearer_token: test_token(),
+                bearer_token_file: None, allow_insecure_loopback: true,
+            },
+            Arc::new(TestGenerationStore::default()),
+            media.clone(),
+        ).unwrap().with_assignment_recovery_gate();
+        let spec = specification(pipeline_id, 1);
+        client.track_streaming_start(assignment_id, spec.clone()).unwrap();
+        let mut connection = client.connection_status();
+        let session_client = client.clone();
+        let task = tokio::spawn(async move { session_client.run_session().await });
+        tokio::time::timeout(Duration::from_secs(3), connection.changed()).await.unwrap().unwrap();
+        assert!(*connection.borrow());
+        assert!(tokio::time::timeout(Duration::from_millis(5500), received.recv()).await.is_err());
+        assert_eq!(media.recoveries.load(Ordering::SeqCst), 0);
+
+        client.reconcile_streaming_stop(assignment_id, &spec).await.unwrap();
+        assert!(!client.pending_streaming.lock().unwrap().contains_key(&pipeline_id));
+        client.confirm_assignment_recovery(client.assignment_recovery_generation());
+        assert!(tokio::time::timeout(Duration::from_millis(750), received.recv()).await.is_err());
+        assert!(!task.is_finished());
+        assert_eq!(media.recoveries.load(Ordering::SeqCst), 0);
+
+        media.state.store(0, Ordering::SeqCst);
+        client.track_streaming_start(Uuid::new_v4(), specification(Uuid::new_v4(), 1)).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "running");
+        task.abort();
+        server.abort();
+        let _ = task.await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn streaming_retries_after_delay_and_stop_cancels_the_next_retry() {
+        let worker_id = Uuid::new_v4();
+        let assignment_id = Uuid::new_v4();
+        let pipeline_id = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<WorkerCommandEnvelope<WorkerCommand>>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap();
+            let welcome = WorkerSessionWelcome {
+                kind: WorkerSessionMessageKind::Welcome,
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                worker_id,
+                session_id: Some(Uuid::new_v4()),
+            };
+            socket.send(Message::Text(serde_json::to_string(&welcome).unwrap().into())).await.unwrap();
+            loop {
+                tokio::select! {
+                    Some(command) = outgoing.recv() => socket.send(Message::Text(serde_json::to_string(&command).unwrap().into())).await.unwrap(),
+                    Some(Ok(message)) = socket.next() => {
+                        if let Message::Text(text) = message {
+                            events.send(serde_json::from_str::<serde_json::Value>(&text).unwrap()).unwrap();
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+        let media = Arc::new(RecoveryTestMedia {
+            state: AtomicUsize::new(0), recoveries: AtomicUsize::new(0),
+            block_next: AtomicBool::new(false), panic_next: AtomicBool::new(false),
+            fail_next: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let client = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint, ca_certificates_file: None, worker_id, bearer_token: test_token(),
+                bearer_token_file: None, allow_insecure_loopback: true,
+            },
+            Arc::new(TestGenerationStore::default()),
+            media.clone(),
+        ).unwrap();
+        client.track_streaming_start(assignment_id, specification(pipeline_id, 1)).unwrap();
+        let session_client = client.clone();
+        let task = tokio::spawn(async move { session_client.run_session().await });
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "running");
+        media.fail_next.store(true, Ordering::SeqCst);
+        media.state.store(1, Ordering::SeqCst);
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "preparing");
+        let started = tokio::time::Instant::now();
+        let event = tokio::time::timeout(Duration::from_secs(14), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "running");
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        assert_eq!(media.recoveries.load(Ordering::SeqCst), 2);
+        media.state.store(1, Ordering::SeqCst);
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "preparing");
+        commands.send(command(worker_id, pipeline_id, assignment_id, 1, WorkerCommand::Stop)).unwrap();
+        let acknowledgement = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(acknowledgement["outcome"], "completed");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(media.recoveries.load(Ordering::SeqCst), 2);
+        let second_pipeline = Uuid::new_v4();
+        let second_assignment = Uuid::new_v4();
+        media.state.store(0, Ordering::SeqCst);
+        client.track_streaming_start(second_assignment, specification(second_pipeline, 1)).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "running");
+        media.block_next.store(true, Ordering::SeqCst);
+        media.state.store(1, Ordering::SeqCst);
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "preparing");
+        tokio::time::timeout(Duration::from_secs(8), media.entered.notified()).await.unwrap();
+        commands.send(command(worker_id, second_pipeline, second_assignment, 1, WorkerCommand::Stop)).unwrap();
+        let acknowledgement = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(acknowledgement["outcome"], "completed");
+        media.release.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(media.state.load(Ordering::SeqCst), 2);
+        assert_eq!(media.recoveries.load(Ordering::SeqCst), 3);
+        assert!(tokio::time::timeout(Duration::from_secs(1), received.recv()).await.is_err());
+        let reconciled_pipeline = Uuid::new_v4();
+        let reconciled_assignment = Uuid::new_v4();
+        let reconciled_spec = specification(reconciled_pipeline, 1);
+        media.state.store(0, Ordering::SeqCst);
+        client.track_streaming_start(reconciled_assignment, reconciled_spec.clone()).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "running");
+        media.block_next.store(true, Ordering::SeqCst);
+        media.state.store(1, Ordering::SeqCst);
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "preparing");
+        tokio::time::timeout(Duration::from_secs(8), media.entered.notified()).await.unwrap();
+        client.reconcile_streaming_stop(reconciled_assignment, &reconciled_spec).await.unwrap();
+        media.release.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(media.state.load(Ordering::SeqCst), 2);
+        assert!(!client.pending_streaming.lock().unwrap().contains_key(&reconciled_pipeline));
+        assert!(tokio::time::timeout(Duration::from_secs(1), received.recv()).await.is_err());
+        let third_pipeline = Uuid::new_v4();
+        let third_assignment = Uuid::new_v4();
+        media.state.store(0, Ordering::SeqCst);
+        client.track_streaming_start(third_assignment, specification(third_pipeline, 1)).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "running");
+        media.panic_next.store(true, Ordering::SeqCst);
+        media.state.store(1, Ordering::SeqCst);
+        let event = tokio::time::timeout(Duration::from_secs(3), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "preparing");
+        let event = tokio::time::timeout(Duration::from_secs(8), received.recv()).await.unwrap().unwrap();
+        assert_eq!(event["observation"]["state"], "failed");
+        assert_eq!(media.recoveries.load(Ordering::SeqCst), 5);
+        task.abort();
+        server.abort();
+        let _ = task.await;
+        let _ = server.await;
     }
 
     #[tokio::test]
@@ -1958,6 +2786,7 @@ mod tests {
                 bind_address: bind_address.ip(),
                 port: bind_address.port(),
                 sender_address: "127.0.0.1".parse().unwrap(),
+                gpio_payload_type: None,
             };
             socket.send(Message::Text(serde_json::to_string(&control).unwrap().into())).await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -2032,6 +2861,7 @@ mod tests {
                 bind_address: bind_address.ip(),
                 port: bind_address.port(),
                 sender_address: "127.0.0.1".parse().unwrap(),
+                gpio_payload_type: None,
             };
             socket.send(Message::Text(serde_json::to_string(&discovery).unwrap().into())).await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -2107,6 +2937,7 @@ mod tests {
                 bind_address: "127.0.0.1".parse().unwrap(),
                 port: 9150,
                 sender_address: "127.0.0.1".parse().unwrap(),
+                gpio_payload_type: None,
             };
             socket.send(Message::Text(serde_json::to_string(&discovery).unwrap().into())).await.unwrap();
             let Message::Text(event) = socket.next().await.unwrap().unwrap() else {

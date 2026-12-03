@@ -6,11 +6,13 @@ use std::{
 
 use arc_application::{AssignmentGenerationStore, GpioMonitorSnapshot, GpioMonitorState, PipelineSourceIdentity, PortError, PortResult, WorkerAuthenticator};
 use arc_shared::{WorkerCommandAcknowledgement, WorkerCommandEnvelope, WorkerCommandOutcome};
+use arc_infrastructure::assignments::PgAssignments;
 use arc_worker::{
     dispatch_if_fresh, CommandDispatchResult, WorkerPreviewControl, WorkerPreviewEventKind,
     WorkerPreviewFinished, WorkerZephyrDiscovery, WorkerZephyrDiscoveryFinished,
     WorkerZephyrDiscoveryKind, ZephyrDiscoveredIdentity, MAX_PREVIEW_ERROR_CODE_BYTES,
     WorkerGpioMonitor, WorkerGpioMonitorFinished, WorkerGpioMonitorKind,
+    WorkerPipelineStatus,
     MAX_PREVIEW_ERROR_MESSAGE_BYTES, WORKER_PROTOCOL_VERSION,
 };
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket};
@@ -273,7 +275,11 @@ impl WorkerCommandDispatcher {
                     };
                     let message = match command {
                         PendingCommand::Route { command_id, message, completion } => {
-                            pending.insert(command_id, completion);
+                            let accepts_starting = serde_json::from_str::<WorkerCommandEnvelope<arc_worker::WorkerCommand>>(&message)
+                                .is_ok_and(|command| matches!(command.payload,
+                                    arc_worker::WorkerCommand::Start { specification }
+                                    if matches!(specification.configuration["destination"]["kind"].as_str(), Some("hls" | "icecast"))));
+                            pending.insert(command_id, (accepts_starting, completion));
                             message
                         }
                         PendingCommand::PreviewStart { preview_id, message, completion } => {
@@ -373,6 +379,46 @@ impl WorkerCommandDispatcher {
                                 }
                                 continue;
                             }
+                            if serde_json::from_str::<serde_json::Value>(text.as_str()).ok()
+                                .is_some_and(|value| value["kind"] == "pipeline_status")
+                            {
+                                let event = serde_json::from_str::<WorkerPipelineStatus>(text.as_str());
+                                let Ok(event) = event else {
+                                    break Some("invalid worker pipeline status");
+                                };
+                                if event.protocol_version != WORKER_PROTOCOL_VERSION
+                                    || event.worker_id != worker_id || event.assignment_id.is_nil()
+                                    || event.observation.pipeline_id.is_nil()
+                                    || event.observation.assignment_generation <= 0
+                                    || !matches!(event.observation.state,
+                                        arc_application::PipelineObservedState::Preparing
+                                        | arc_application::PipelineObservedState::Running
+                                        | arc_application::PipelineObservedState::Degraded
+                                        | arc_application::PipelineObservedState::Failed)
+                                    || event.observation.health_reasons.len() > 8
+                                    || event.observation.health_reasons.iter().any(|reason| reason.is_empty() || reason.len() > 1024)
+                                {
+                                    break Some("invalid worker pipeline status");
+                                }
+                                let Some(pool) = &self.lease_pool else {
+                                    break Some("pipeline observation persistence unavailable");
+                                };
+                                match PgAssignments::new(pool.clone()).record_streaming_start_observation(
+                                    worker_id, session.session_id, event.assignment_id, &event.observation,
+                                ).await {
+                                    Ok(true) => {
+                                        if matches!(event.observation.state, arc_application::PipelineObservedState::Failed) {
+                                            tracing::warn!(%worker_id, assignment_id = %event.assignment_id, reasons = ?event.observation.health_reasons, "streaming pipeline failed");
+                                        }
+                                    }
+                                    Ok(false) => tracing::debug!(%worker_id, assignment_id = %event.assignment_id, "ignored duplicate or superseded streaming observation"),
+                                    Err(error) => {
+                                        tracing::warn!(%worker_id, code = error.code, message = %error.message, "could not persist streaming startup observation");
+                                        break Some("pipeline observation persistence failed");
+                                    }
+                                }
+                                continue;
+                            }
                             let acknowledgement =
                                 serde_json::from_str::<WorkerCommandAcknowledgement>(text.as_str());
                             let Ok(acknowledgement) = acknowledgement else {
@@ -382,11 +428,18 @@ impl WorkerCommandDispatcher {
                             {
                                 break Some("invalid worker command acknowledgement");
                             }
-                            let Some(completion) = pending.remove(&acknowledgement.command_id) else {
+                            let Some((accepts_starting, completion)) = pending.remove(&acknowledgement.command_id) else {
                                 break Some("unknown worker command acknowledgement");
                             };
+                            if acknowledgement.outcome == WorkerCommandOutcome::Starting && !accepts_starting {
+                                let _ = completion.send(Err(session_error(
+                                    "invalid_worker_command_acknowledgement",
+                                    "only HLS and Icecast Start commands may report starting",
+                                )));
+                                break Some("invalid pending-start acknowledgement");
+                            }
                             let result = match acknowledgement.outcome {
-                                WorkerCommandOutcome::Completed => Ok(()),
+                                WorkerCommandOutcome::Completed | WorkerCommandOutcome::Starting => Ok(()),
                                 WorkerCommandOutcome::Stale => Err(session_error(
                                     "stale_worker_command",
                                     "worker rejected a stale command generation",
@@ -421,7 +474,7 @@ impl WorkerCommandDispatcher {
         if let Some(reason) = close_reason {
             close_worker_control(socket, reason).await;
         }
-        for (_, completion) in pending {
+        for (_, (_, completion)) in pending {
             let _ = completion.send(Err(session_error(
                 "worker_session_ended",
                 "worker control session ended before command completion",
@@ -487,6 +540,7 @@ impl WorkerCommandDispatcher {
         bind_address: std::net::IpAddr,
         port: u16,
         sender_address: std::net::IpAddr,
+        gpio_payload_type: u8,
     ) -> PortResult<ZephyrDiscoveredIdentity> {
         let (worker_id, session_id, commands) = {
             let sessions = self.sessions.lock().await;
@@ -520,6 +574,7 @@ impl WorkerCommandDispatcher {
             bind_address,
             port,
             sender_address,
+            gpio_payload_type: Some(gpio_payload_type),
         };
         let message = serde_json::to_string(&control)
             .map_err(|error| session_error("invalid_zephyr_discovery_command", error.to_string()))?;

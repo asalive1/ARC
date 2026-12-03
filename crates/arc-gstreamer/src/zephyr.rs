@@ -1,6 +1,6 @@
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc},
     time::{Duration, Instant},
 };
 
@@ -118,6 +118,7 @@ struct IdentityObservation {
 struct IdentityRelearner {
     observation: Option<IdentityObservation>,
     gpio_profile: arc_domain::ZephyrGpioProfile,
+    gpio_payload_type: Option<u8>,
 }
 
 impl IdentityRelearner {
@@ -129,19 +130,21 @@ impl IdentityRelearner {
         now: Instant,
         current: &ZephyrStreamIdentity,
     ) -> Option<ZephyrStreamIdentity> {
-        let expected_ssrc = match header.payload_type {
-            99 => current.audio_ssrc,
-            25 => current.gpio_ssrc,
-            _ => return None,
-        };
-        let matches_current = port == current.source_port && header.ssrc == expected_ssrc;
+        let gpio_payload_type = self.gpio_payload_type.unwrap_or(25);
+        if header.payload_type != 99 && header.payload_type != gpio_payload_type {
+            return None;
+        }
+        let matches_current = port == current.source_port
+            && ((header.payload_type == 99 && header.ssrc == current.audio_ssrc)
+                || (header.payload_type == gpio_payload_type && header.ssrc == current.gpio_ssrc));
         if self.observation.is_none() {
             if matches_current {
                 return None;
             }
             self.observation = Some(IdentityObservation {
                 started: now,
-                observer: ZephyrIdentityObserver::with_gpio_profile(self.gpio_profile),
+                observer: ZephyrIdentityObserver::with_gpio_profile(self.gpio_profile)
+                    .with_gpio_payload_type(gpio_payload_type),
             });
         }
         let observation = self.observation.as_mut().expect("observation initialized");
@@ -649,6 +652,7 @@ pub struct ZephyrReceiver {
     gpio_tx: mpsc::Sender<SignalEvent>,
     gpio_monitor: Option<watch::Sender<GpioMonitorSnapshot>>,
     gpio_epoch: Arc<AtomicU64>,
+    gpio_executor_disabled: Arc<AtomicBool>,
     gpio_origin: Instant,
 }
 
@@ -667,6 +671,7 @@ impl ZephyrReceiver {
                 gpio_tx,
                 gpio_monitor: None,
                 gpio_epoch: Arc::new(AtomicU64::new(0)),
+                gpio_executor_disabled: Arc::new(AtomicBool::new(false)),
                 gpio_origin: Instant::now(),
             },
             audio_rx,
@@ -688,6 +693,7 @@ impl ZephyrReceiver {
                 gpio_tx,
                 gpio_monitor: None,
                 gpio_epoch: Arc::new(AtomicU64::new(0)),
+                gpio_executor_disabled: Arc::new(AtomicBool::new(false)),
                 gpio_origin: Instant::now(),
             },
             audio_rx,
@@ -702,6 +708,10 @@ impl ZephyrReceiver {
 
     pub(crate) fn gpio_epoch(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.gpio_epoch)
+    }
+
+    pub(crate) fn gpio_executor_disabled(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.gpio_executor_disabled)
     }
 
     pub(crate) fn gpio_origin(&self) -> Instant {
@@ -745,10 +755,10 @@ impl ZephyrReceiver {
         listener: TcpListener,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> PortResult<ZephyrReceiverStatistics> {
-        let (allowed_source_address, adts) = match &self.profile {
+        let (allowed_source_address, adts, interleaved_gpio) = match &self.profile {
             SourceMediaProfile::ZephyrConnectTcp {
-                allowed_source_address, adts, ..
-            } => (*allowed_source_address, *adts),
+                allowed_source_address, adts, interleaved_gpio, ..
+            } => (*allowed_source_address, *adts, *interleaved_gpio),
             _ => return Err(zephyr_error("invalid_zephyr_profile", "source profile is not Zephyr TCP")),
         };
         let mut statistics = ZephyrReceiverStatistics::default();
@@ -794,6 +804,24 @@ impl ZephyrReceiver {
                 if size == 0 { break; }
                 pending.extend_from_slice(&buffer[..size]);
                 while pending.len() >= 7 {
+                    if let Some(control) = interleaved_gpio.filter(|_| pending[0] == 0x80) {
+                        if pending.len() < 12 { break; }
+                        if pending[1] & 0x7f != control.payload_type
+                            || pending[8..12] != control.ssrc.to_be_bytes()
+                        {
+                            return Err(zephyr_error("invalid_adts_frame", "Zephyr TCP control identity does not match the selected profile"));
+                        }
+                        if pending.len() < 13 { break; }
+                        let record_length = match pending[12] {
+                            0x19 => 25,
+                            0x1b => 27,
+                            _ => return Err(zephyr_error("invalid_adts_frame", "Zephyr TCP control payload is not a supported GPIO or ancillary record")),
+                        };
+                        if pending.len() < record_length { break; }
+                        // Only the two observed fixed envelopes are skipped; ancillary records never become GPIO events.
+                        pending.drain(..record_length);
+                        continue;
+                    }
                     if pending[0] != 0xff || pending[1] & 0xf6 != 0xf0 {
                         return Err(zephyr_error("invalid_adts_frame", "Zephyr TCP stream contains invalid ADTS framing"));
                     }
@@ -906,7 +934,7 @@ impl ZephyrReceiver {
             audio_ssrc,
             gpio_ssrc,
         };
-        let mut relearner = IdentityRelearner { gpio_profile, ..IdentityRelearner::default() };
+        let mut relearner = IdentityRelearner { gpio_profile, gpio_payload_type: Some(gpio_payload_type), ..IdentityRelearner::default() };
         let mut audio_sequence = SequenceHealth::default();
         let mut audio_reassembler =
             TimestampedAdtsReassembler::new(adts_profile.max_reassembly_bytes);
@@ -929,6 +957,9 @@ impl ZephyrReceiver {
         loop {
             if *shutdown.borrow() {
                 break;
+            }
+            if self.gpio_executor_disabled.load(Ordering::SeqCst) {
+                gpio_disabled = true;
             }
             let timeout_ms = if gpio_timeout_stage == 0 {
                 gpio_profile.heartbeat_warning_ms
@@ -1089,10 +1120,10 @@ impl ZephyrReceiver {
                                 continue;
                             }
                             if auto_relearn_identity
-                                && ((header.payload_type == audio_payload_type
-                                    && header.ssrc != identity.audio_ssrc)
+                                && !((header.payload_type == audio_payload_type
+                                    && header.ssrc == identity.audio_ssrc)
                                     || (header.payload_type == gpio_payload_type
-                                        && header.ssrc != identity.gpio_ssrc))
+                                        && header.ssrc == identity.gpio_ssrc))
                             {
                                 statistics.rejected_rtp += 1;
                                 continue;
@@ -1254,6 +1285,10 @@ impl ZephyrReceiver {
             return Ok(());
         }
         if header.payload_type == gpio_payload_type && header.ssrc == gpio_ssrc {
+            if gpio_payload_type == 99 && payload.len() == 15 && payload[0] == 0x1b {
+                tracing::debug!(source_id = %self.source_id, "Ignoring confirmed alternate Zephyr ancillary control record");
+                return Ok(());
+            }
             let packet_fields = if payload.len() >= 10 {
                 let mut provider_fields = [0; 7];
                 provider_fields.copy_from_slice(&payload[1..8]);
@@ -1850,6 +1885,7 @@ mod tests {
             port: address.port(),
             allowed_source_address: address.ip(),
             adts: AdtsProfile::default(),
+            interleaved_gpio: None,
         };
         let (receiver, mut audio, _gpio) = ZephyrReceiver::channels(Uuid::new_v4(), profile);
         let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -1886,6 +1922,7 @@ mod tests {
             port: address.port(),
             allowed_source_address: address.ip(),
             adts: AdtsProfile::default(),
+            interleaved_gpio: None,
         };
         let (receiver, mut audio, _gpio) =
             ZephyrReceiver::channels_with_discontinuities(Uuid::new_v4(), profile);
@@ -1925,6 +1962,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_explicit_control_mode_preserves_audio_across_fragmented_control_records() {
+        use tokio::{io::AsyncWriteExt, net::TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let profile = SourceMediaProfile::ZephyrConnectTcp {
+            interface_id: "test".to_owned(), bind_address: address.ip(), port: address.port(),
+            allowed_source_address: address.ip(), adts: AdtsProfile::default(),
+            interleaved_gpio: Some(arc_domain::ZephyrTcpControlProfile { payload_type: 99, ssrc: 0x06c4e420 }),
+        };
+        let (receiver, mut audio, mut gpio) = ZephyrReceiver::channels(Uuid::new_v4(), profile);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(receiver.run_with_tcp_listener(listener, shutdown));
+        let control = rtp_packet(99, 0x06c4e420, 1, 123, &[0x19, 0, 0, 0, 1, 0, 0x34, 0x12, 0xbe, 5, 0, 0, 0xff]);
+        let ancillary = rtp_packet(99, 0x06c4e420, 2, 123, &[0x1b, 0, 0, 0, 1, 0x20, 0x34, 0x12, 0x63, 6, 0, 0, 0xff, 0, 1]);
+        let frame = build_zephyr_adts_payload(1);
+        let mut sender = TcpStream::connect(address).await.unwrap();
+        for chunk in [control.clone(), ancillary.clone()].concat().chunks(3) {
+            sender.write_all(chunk).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        sender.write_all(&[frame.clone(), control, frame.clone(), ancillary, frame.clone()].concat()).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), audio.recv()).await.unwrap().unwrap(), frame);
+        }
+        assert!(matches!(gpio.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        stop.send(true).unwrap();
+        assert_eq!(task.await.unwrap().unwrap().adts_frames, 3);
+    }
+
+    #[tokio::test]
+    async fn tcp_control_records_require_opt_in_and_matching_fixed_envelopes() {
+        use tokio::{io::AsyncWriteExt, net::TcpStream};
+        let valid = rtp_packet(99, 0x06c4e420, 1, 123, &[0x19, 0, 0, 0, 1, 0, 0x34, 0x12, 0xbe, 5, 0, 0, 0xff]);
+        let mut wrong_ssrc = valid.clone();
+        wrong_ssrc[8] ^= 1;
+        let mut wrong_type = valid.clone();
+        wrong_type[1] = 96;
+        let mut wrong_signature = valid.clone();
+        wrong_signature[12] = 0x17;
+        let mut extension = valid.clone();
+        extension[0] = 0x90;
+        for (enabled, packet) in [(false, valid), (true, wrong_ssrc), (true, wrong_type), (true, wrong_signature), (true, extension)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let profile = SourceMediaProfile::ZephyrConnectTcp {
+                interface_id: "test".to_owned(), bind_address: address.ip(), port: address.port(),
+                allowed_source_address: address.ip(), adts: AdtsProfile::default(),
+                interleaved_gpio: enabled.then_some(arc_domain::ZephyrTcpControlProfile { payload_type: 99, ssrc: 0x06c4e420 }),
+            };
+            let (receiver, _audio, _gpio) = ZephyrReceiver::channels(Uuid::new_v4(), profile);
+            let (_stop, shutdown) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(receiver.run_with_tcp_listener(listener, shutdown));
+            let mut sender = TcpStream::connect(address).await.unwrap();
+            sender.write_all(&packet).await.unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap_err();
+            assert_eq!(error.code, "invalid_adts_frame");
+        }
+    }
+
+    #[tokio::test]
     async fn tcp_rejects_non_adts_streams() {
         use tokio::{io::AsyncWriteExt, net::TcpStream};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1935,6 +2032,7 @@ mod tests {
             port: address.port(),
             allowed_source_address: address.ip(),
             adts: AdtsProfile::default(),
+            interleaved_gpio: None,
         };
         let (receiver, _audio, _gpio) = ZephyrReceiver::channels(Uuid::new_v4(), profile);
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
@@ -2037,6 +2135,54 @@ mod tests {
             send(99, 3, 3, &frame, 10),
             Some(ZephyrStreamIdentity { source_port: 2000, audio_ssrc: 3, gpio_ssrc: 2 })
         );
+    }
+
+    #[tokio::test]
+    async fn receiver_demultiplexes_shared_payload_type_by_confirmed_ssrc() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let profile = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(), bind_address: address.ip(), port: address.port(),
+            allowed_source_address: address.ip(), allowed_source_port: sender.local_addr().unwrap().port(),
+            audio_payload_type: 99, gpio_payload_type: 99, audio_ssrc: 1, gpio_ssrc: 2,
+            auto_relearn_identity: true, audio_buffer_ms: 500,
+            adts: AdtsProfile::default(), gpio: ZephyrGpioProfile::default(),
+        };
+        let source_id = Uuid::new_v4();
+        let (receiver, mut audio, mut gpio) = ZephyrReceiver::channels(source_id, profile);
+        let (monitor_tx, monitor) = watch::channel(GpioMonitorSnapshot {
+            source_id, source_revision: 1, instance_id: Uuid::new_v4(),
+            state: GpioMonitorState::Awaiting, logical_mask: None, last_received_at: None,
+            recent_events: Vec::new(), history_dropped: 0, last_packet_fields: None,
+            software_outputs: None,
+        });
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(receiver.with_gpio_monitor(monitor_tx).run_with_socket(socket, shutdown));
+        let frame = build_zephyr_adts_payload(1);
+        for packet in [
+            rtp_packet(99, 2, 1, 0, &build_zephyr_gpio_payload(12, 0, 0x1f)),
+            rtp_packet(99, 1, 1, 0, &frame),
+            rtp_packet(99, 2, 2, 0, &[0; 15]),
+            rtp_packet(99, 2, 3, 0, &build_zephyr_gpio_payload(12, 0, 0x1e)),
+            rtp_packet(99, 2, 4, 0, &[0x1b, 0, 0, 0, 1, 0x20, 0x34, 0x12, 0x63, 6, 0, 0, 0xff, 0, 1]),
+            rtp_packet(99, 1, 2, 1024, &frame),
+        ] {
+            sender.send_to(&packet, address).await.unwrap();
+        }
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), audio.recv()).await.unwrap().unwrap(), frame);
+        let event = tokio::time::timeout(Duration::from_secs(2), gpio.recv()).await.unwrap().unwrap();
+        assert_eq!(event.logical_state, Some(true));
+        assert_eq!(event.attributes["pin"], 0);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), audio.recv()).await.unwrap().unwrap(), frame);
+        assert_eq!(monitor.borrow().state, GpioMonitorState::Healthy);
+        assert_eq!(monitor.borrow().last_packet_fields.as_ref().unwrap().field0, 0x19);
+        stop.send(true).unwrap();
+        let statistics = task.await.unwrap().unwrap();
+        assert_eq!(statistics.audio_packets, 2);
+        assert_eq!(statistics.gpio_packets, 2);
+        assert_eq!(statistics.gpio_transitions, 1);
+        assert_eq!(statistics.rejected_rtp, 1);
     }
 
     #[tokio::test]
@@ -2421,6 +2567,35 @@ mod tests {
         let stats = task.await.unwrap().unwrap();
         assert_eq!(stats.gpio_transitions, 63);
         assert_eq!(stats.gpio_transitions_dropped, 2);
+    }
+
+    #[tokio::test]
+    async fn disabled_gpio_executor_preserves_audio_and_ignores_transitions() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let profile = SourceMediaProfile::ZephyrConnectRtp {
+            interface_id: "test".to_owned(), bind_address: address.ip(), port: address.port(),
+            allowed_source_address: address.ip(), allowed_source_port: sender.local_addr().unwrap().port(),
+            audio_payload_type: 99, gpio_payload_type: 25, audio_ssrc: 1, gpio_ssrc: 2,
+            auto_relearn_identity: false, audio_buffer_ms: 500, adts: AdtsProfile::default(),
+            gpio: ZephyrGpioProfile::default(),
+        };
+        let (receiver, mut audio, mut gpio) = ZephyrReceiver::channels(Uuid::new_v4(), profile);
+        let disabled = receiver.gpio_executor_disabled();
+        disabled.store(true, Ordering::SeqCst);
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(receiver.run_with_socket(socket, shutdown));
+        for (sequence, mask) in [(1, 0x1f), (2, 0x1e)] {
+            let payload = build_zephyr_gpio_payload(1, sequence, mask);
+            sender.send_to(&rtp_packet(25, 2, sequence, 0, &payload), address).await.unwrap();
+        }
+        let frame = build_zephyr_adts_payload(1);
+        sender.send_to(&rtp_packet(99, 1, 1, 0, &frame), address).await.unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), audio.recv()).await.unwrap().unwrap(), frame);
+        assert!(gpio.try_recv().is_err());
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

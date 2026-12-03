@@ -201,6 +201,21 @@ describe("PCM preview playback", () => {
 });
 
 describe("PCM preview stream", () => {
+  it.each([
+    ["invalid_adts_frame", "invalid AAC framing"],
+    ["preview_audio_timeout", "No decoded audio arrived"],
+  ])("explains worker failure %s instead of a generic disconnect", async (reason, message) => {
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const socket = new WebSocket("ws://localhost");
+    const output = new FakeOutput();
+    const failure = vi.fn();
+    new PcmPreviewStream(socket, new PcmPreviewPlayer(output), failure);
+    FakeWebSocket.current.disconnect(1011, reason);
+    await vi.waitFor(() => expect(failure).toHaveBeenCalledTimes(1));
+    expect(failure.mock.calls[0][0].message).toContain(message);
+    expect(output.closed).toBe(true);
+  });
+
   it("plays binary packets and closes the socket and player only once", async () => {
     vi.stubGlobal("WebSocket", FakeWebSocket);
     const socket = new WebSocket("ws://localhost");

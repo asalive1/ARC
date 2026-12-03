@@ -261,6 +261,11 @@ paths:
                 senderAddress:
                   type: string
                   description: Specific Zephyr audio sender IP address.
+                gpioPayloadType:
+                  type: integer
+                  enum: [25, 99]
+                  default: 25
+                  description: Explicit GPIO payload type; 99 is an alternate profile requiring distinct audio and GPIO SSRCs.
       responses:
         "200":
           description: Observed, not yet confirmed, stream identities.
@@ -1438,6 +1443,10 @@ components:
       type: object
       required: [friendlyName, profile]
       properties:
+        validateOnSave:
+          type: boolean
+          default: false
+          description: Atomically mark the saved configuration validated after profile checks. Does not test connectivity or start audio.
         friendlyName:
           type: string
           minLength: 1
@@ -1448,6 +1457,10 @@ components:
       type: object
       required: [friendlyName, profile]
       properties:
+        validateOnSave:
+          type: boolean
+          default: false
+          description: Atomically mark the saved configuration validated after profile checks. Does not test connectivity or start audio.
         friendlyName:
           type: string
           minLength: 1
@@ -1591,6 +1604,11 @@ components:
               const: rtp_l24
             bindAddress:
               type: string
+            multicastInterface:
+              type: string
+              minLength: 1
+              maxLength: 255
+              description: Optional worker network interface for multicast membership. Omit for existing automatic selection.
             port:
               type: integer
               minimum: 1
@@ -1605,6 +1623,19 @@ components:
             kind:
               type: string
               const: zephyr_connect_tcp
+            interleavedGpio:
+              type: object
+              additionalProperties: false
+              required: [payloadType, ssrc]
+              description: Explicit alternate TCP framing. Skip only matching fixed RTP headers plus 13-byte GPIO (tag 0x19) or 15-byte ancillary (tag 0x1b) records between ADTS frames. Does not enable TCP GPIO actions.
+              properties:
+                payloadType:
+                  type: integer
+                  enum: [25, 99]
+                ssrc:
+                  type: integer
+                  minimum: 0
+                  maximum: 4294967295
             interfaceId:
               type: string
               minLength: 1
@@ -1667,7 +1698,8 @@ components:
               const: 99
             gpioPayloadType:
               type: integer
-              const: 25
+              enum: [25, 99]
+              description: Defaults to the reference profile value 25 in the UI. Select 99 only for a confirmed alternate sender.
             audioSsrc:
               type: integer
               minimum: 0
@@ -1789,7 +1821,11 @@ components:
           required: [kind, location]
           properties:
             kind: {type: string, const: hls}
-            location: {type: string, minLength: 1}
+            location:
+              type: string
+              minLength: 1
+              description: Worker-local segment path ending in .ts, with exactly one %05d or %d placeholder in the filename. The directory must exist and be writable. Playlist is written at this path plus .m3u8; serve the directory separately over HTTP.
+              example: /var/lib/arc/hls/segment%05d.ts
         - type: object
           required: [kind, host, port, mount, username, password, codec]
           properties:
@@ -1799,7 +1835,10 @@ components:
             mount: {type: string, minLength: 1}
             username: {type: string, minLength: 1}
             password: {type: string, minLength: 1}
-            codec: {type: string, enum: [aac, mp3, opus]}
+            codec:
+              type: string
+              enum: [aac, mp3, opus]
+              description: MP3 and Ogg/Opus publishing are supported when installed on the worker. AAC is reserved in the schema but rejected explicitly until a compatible publisher is available.
         - type: object
           required: [kind, device]
           properties:

@@ -3,7 +3,10 @@ use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{
+    tungstenite::{protocol::{frame::coding::CloseCode, CloseFrame}, Message},
+    WebSocketStream,
+};
 
 const MAX_PACKET_BYTES: usize = 4096;
 const MAX_DELIVERY_PACKETS: usize = 16;
@@ -107,7 +110,11 @@ where
     } else if transport_result.is_err() {
         Ok(())
     } else {
-        send_preview_message(&mut socket, Message::Close(None)).await
+        let frame = match &relay_result {
+            Ok(_) => CloseFrame { code: CloseCode::Normal, reason: "Preview stopped".into() },
+            Err(error) => CloseFrame { code: CloseCode::Error, reason: error.code.into() },
+        };
+        send_preview_message(&mut socket, Message::Close(Some(frame))).await
     };
     match (transport_result, relay_result, close_result) {
         (Ok(()), Ok(report), Ok(())) => Ok(report),
@@ -460,6 +467,22 @@ mod tests {
             client.next().await.unwrap().unwrap(),
             Message::Close(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn websocket_preserves_source_errors_in_its_close_frame() {
+        let (preview, source, _received, closed) = preview(false);
+        let (server, mut client) = websocket_pair(8192).await;
+        let (_stop, cancel) = watch::channel(false);
+        let relay = tokio::spawn(send_preview_over_websocket(Box::new(preview), server, cancel));
+        drop(source);
+        let message = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await.unwrap().unwrap().unwrap();
+        let Message::Close(Some(frame)) = message else { panic!("expected an explicit close frame") };
+        assert_eq!(frame.code, CloseCode::Error);
+        assert_eq!(frame.reason, "preview_source_ended");
+        assert_eq!(relay.await.unwrap().unwrap_err().code, "preview_source_ended");
+        assert!(closed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

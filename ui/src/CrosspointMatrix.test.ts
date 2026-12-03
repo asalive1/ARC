@@ -50,6 +50,19 @@ describe("Salvo matrix display", () => {
     selectedSourceId: "", selectedDestinationId: "", onSelect: () => {},
   };
 
+  it("keeps an accessible preview button inside each input header in both grids", () => {
+    for (const selectionOnly of [false, true]) {
+      const html = renderToStaticMarkup(createElement(CrosspointMatrix, {
+        ...props, selectionOnly, onPreview: () => {}, previewBusy: true,
+      }));
+      for (const source of sources) {
+        const header = html.slice(html.indexOf('role="rowheader" aria-label="' + source.friendlyName));
+        expect(header.slice(0, header.indexOf("</button>"))).toContain(`aria-label="Preview input ${source.friendlyName}"`);
+        expect(header.slice(0, header.indexOf("</button>"))).toContain("disabled");
+      }
+    }
+  });
+
   it("places enlarged output and input labels at opposite corners of the matrix header", () => {
     const html = renderToStaticMarkup(createElement(CrosspointMatrix, props));
     expect(html).toContain("OUTPUT →");

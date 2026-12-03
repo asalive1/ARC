@@ -3,22 +3,177 @@
 **Status:** Approved architecture baseline; protocol profile values follow Master Prompt V6
 and must not be generalized to unverified provider variants.
 
+## Validation-fix deployment (experimental)
+
+The test deployment uses `arc-validation-inputs-{api,ui}:20261202` and
+`arc-validation-inputs-worker:20261202a`.
+Existing catalog profiles are not silently changed. For Master Station, set
+the RTP L24 **Multicast interface** to `enp7s0`: live packets arrived on that
+NIC, while automatic selection produced no decoded audio. A bounded 65-second
+probe of the corrected preview path decoded 12,477,120 bytes of nonzero PCM.
+
+The Detroit TCP sender interleaves raw AAC-LC ADTS frames with complete RTP
+control records on the same connection. Enable **Accept interleaved Zephyr
+control records (audio only)** only for that confirmed sender, choosing PT 99
+and control SSRC `113566752` (`0x06c4e420`). The parser accepts only fixed RTP
+headers matching that identity and the observed 13-byte GPIO payload tagged
+`0x19` or 15-byte ancillary payload tagged `0x1b`. Unknown tags, identities and
+framing still fail explicitly. The ancillary records are never GPIO events;
+neither kind enables TCP GPIO monitoring or actuation. Omitted
+`interleavedGpio` preserves strict AAC-only behavior. A 65-second probe of this
+mode decoded 11,456,512 bytes of nonzero PCM without a framing failure.
+These probes used the application media implementation and packaged runtime,
+not an authenticated browser-to-speaker acceptance test.
+
+The operator approved an explicit alternate GPIO RTP payload type on 2026-12-02.
+The reference default remains 25; select 99 only for a confirmed alternate
+sender. Discovery and runtime reception use that selection and require distinct
+audio and GPIO SSRCs, a common sender socket, and the existing 13-byte GPIO
+profile. The observed 15-byte ancillary messages are not interpreted as GPIO.
+Confirmation is still required; no sender variant is silently enabled.
+A 20-second live UDP probe decoded 3,747,840 bytes of nonzero PCM and reported
+a healthy logical GPIO baseline with no rejected-control warnings. Recognized
+15-byte ancillary records on the confirmed alternate PT 99 identity do not
+alter GPIO state, packet-field diagnostics or heartbeat. No sender pin changes
+were observed: software outputs correctly remained unknown at baseline, so
+this does not validate transition actions, debounce or timing.
+
+The test-host feed was observed carrying audio and 13-byte GPIO-shaped messages
+on PT 99 with different SSRCs. This establishes the envelope mismatch behind
+discovery failure, not GPIO transition/timing acceptance or provider-field
+semantics. The later dual-interface observation above supersedes the earlier
+single-interface observation that saw no Master Station packets.
+
+Preview now sends explicit WebSocket close codes and worker failure reasons,
+and reports a 15-second decoded-audio timeout. The earlier TCP framing failure
+was reproduced at an interleaved control record; the opt-in handling above
+addresses that observed envelope rather than resynchronizing over arbitrary
+bytes or weakening the default parser.
+
+### Software-only GPIO validation
+
+1. Stop previews/routes using the input before editing it. Discover with the
+   matching GPIO payload type and confirm the identities.
+2. Expand the input and map **Input pin 1 software output** to **Software output
+   1**. Leave other pins disabled and start with debounce 0 ms. Save; configuration
+   checks run automatically. Saving alone does not start reception.
+3. Start a preview or route for that input and leave it running. Expand its input
+   row to view **Zephyr GPIO monitor**. Wait for healthy GPIO and a valid pin
+   baseline. A baseline does not create a software action; an output may remain
+   unknown until a subsequent transition.
+4. Toggle pin 1 at the sender, then release it. Compare input state, software
+   output state and recent action history. Repeated unchanged heartbeat packets
+   must not create actions. Repeat for other pins/mappings as needed.
+5. To test debounce, stop reception, edit/save a nonzero interval, and restart.
+   Hold each state longer than that interval. Shorter changes should not
+   execute. A stale input becomes unknown; it must not fabricate an OFF action.
+
+These are logical mapping tests, not physical GPIO or audio-alignment tests.
+The provisional receive-clock scheduler is not a decoded-playout clock. Do not
+treat successful toggles as timing acceptance or describe Phase 3 as fully
+complete.
+
+The undeployed source tree separates input debounce from output scheduling:
+zero-debounce transitions can wait for a future target, and multiple eligible
+edges remain ordered instead of replacing one another. The schedule is limited
+to 256 actions. An overflow or scheduling error disables GPIO until source
+restart, marks software outputs unknown and leaves audio running. Audio
+discontinuities invalidate pending synchronized actions. The existing
+arrival-time fallback when a synchronized clock is unavailable is not a
+decoded-playout guarantee; clock-loss handling and measured alignment remain
+open. These source changes have not been tested on the live deployment.
+
+### Preparing a live timing marker
+
+The operator can use an Axia GPIO node or Broadcast Tools ACS8X2 on the
+automation/Zephyr side; neither needs to connect physically to the ARC server.
+Configure one automation event to begin a clearly identifiable 1 kHz tone and
+close one Zephyr GPIO input, hold both for one second, then end the tone and
+open the contact. Repeat at least 20 times with several seconds between events.
+Use debounce zero initially and record the selected pin and audio path. An
+automation command alone does not establish that its audio and contact edges
+occur simultaneously.
+
+For quantitative validation, use a common-clock, two-channel measurement
+device such as an oscilloscope or suitable audio/logic capture. Measure tone
+onset and contact closure at the Zephyr input first, then measure ARC's audio
+and GPIO outputs using the same method. Use an appropriately isolated,
+professionally installed contact interface; do not connect a dry contact
+directly to a powered audio input. For each matching event, compare the
+output edge difference against the measured input edge difference. Report
+sample count, missing/extra events, offset and maximum absolute error; the
+live POC target is within +/-50 ms after tuning. Repeat for release if its
+timing is required. Human perception, screenshots and software action
+timestamps alone do not establish this threshold.
+
+ARC currently provides software-only GPIO actions, not a physical output
+driver, and has no verified common-clock decoded-audio/action measurement.
+The marker and input reference can be prepared now, but physical-output and
+end-to-end timing acceptance require those missing pieces. Do not disturb live
+routes to perform this test without a coordinated deployment and test window.
+
+On 2026-12-03, a bounded passive capture observed the operator's repeated
+1 kHz marker and Pin 1 closures on the Detroit UDP feed. During the repeat
+with approximately ten seconds between triggers, 28 complete GPIO ON/OFF
+cycles and 28 corresponding tone-detection intervals were observed between
+02:27:40 and 02:32:15 UTC. The capture ended at its five-minute limit, so
+these counts do not establish the total number sent. GPIO closure intervals
+were approximately one second. A separate earlier rapid-trigger attempt
+produced many short GPIO changes and one continuous detected tone interval;
+its individual triggers cannot be matched reliably.
+
+The tone detector decoded a passive copy of the input using a separate
+GStreamer pipeline and analyzed 20 ms windows; no audio was stored. Its
+buffering, detection threshold and processing delay were not calibrated, and
+the measurement was not taken at ARC's output. These observations confirm
+input activity, not source-edge simultaneity, actual playout timing, physical
+output operation or the +/-50 ms acceptance target.
+
+On 2026-12-02, the operator saved the Detroit UDP source using
+`192.168.50.155:9151`, `enp1s0`, sender `192.168.50.149`, and GPIO PT 99;
+discovery and TCP preview then worked. During an operator-reported automation
+pin test, a passive capture of 13-byte control records showed the supported
+mask remaining `0x0000ff`, with no captured change in its five monitored bits.
+The operator identified the target as codec 2, pin group 9, actual pin index
+60, controlled through Device Server. The relationship between that target
+and ARC's five monitored bits is not established. The capture does not prove
+whether the command reached the intended encoder or whether another record
+format carries it; do not infer provider field or group semantics from it.
+Confirm the Zephyr GPIO mode, target direction, channel and mapping before
+repeating live transition validation.
+
+The operator subsequently corrected the automation configuration to start at
+pin 41 instead of 61 and reported that incoming pins and mapped software
+on/off actions appeared. This establishes operator-observed logical actions,
+not decoded-audio timing or physical-output acceptance. Codec 2 transmit port
+1 was configured as GPIO 9 with iPort enhanced/I/O Emulation; the relationship
+between provider packet fields and group identifiers remains unverified.
+
+On 2026-12-02, a passive 3,604-second capture of that UDP flow observed
+170,399 matching packets, including 724 GPIO-sized packets; the largest gap
+between GPIO-sized packets was 5.015 seconds. The capture reported zero kernel
+drops, but did not check RTP sequence continuity or retain audio payload.
+Separate one-minute samples showed no UDP preview reservation from 19:41
+through 19:44 UTC and one from 19:45 through 20:24 UTC. These observations
+do not establish a continuous one-hour preview, decoded playback, GPIO actions,
+physical outputs, or audio/GPIO alignment.
+
 The deployed worker adds opt-in software-only logical output mappings for
-UDP inputs. They execute immediately without debounce, offset or audio
-synchronization; they do not control a Device Server or hardware. Baselines do
+UDP inputs, optional debounce and provisional receive-clock timing. They are
+not verified against decoded audio and do not control a Device Server or hardware. Baselines do
 not create actions. Staleness, overflow and identity changes invalidate output
 states and fence queued transitions; recovery establishes a new baseline. State
 and the latest 32 actions are volatile. Live validation remains open.
-The source-tree candidate adds completed input-pulse duration to transition
+The deployed candidate adds completed input-pulse duration to transition
 and software action diagnostics, measured between packet receives on a
 monotonic clock. It resets incomplete pulses on discontinuities and does not
-infer output pulse width or audio alignment. It is not yet deployed.
-The source-tree candidate also debounces each software-mapped input separately:
+infer output pulse width or audio alignment.
+The deployed candidate also debounces each software-mapped input separately:
 an input must remain in its new state for the configured interval; returning
 to the previous state cancels the pending action. Zero preserves immediate
 execution. Staleness, overflow, identity changes and shutdown fence pending
-actions. This candidate is not yet deployed or audio-synchronized.
-The source-tree candidate also permits optional expected byte values at GPIO
+actions. This candidate is not audio-synchronized.
+The deployed candidate also permits optional expected byte values at GPIO
 payload offsets 1-7 and a configured group-field offset among them. A selected
 group offset requires an expected value; no field values or group location are
 assumed by default. A mismatching or malformed packet is rejected, recorded
@@ -28,17 +183,15 @@ fields, expected values, length validity, byte 0 and opaque bytes 8-9.
 Automatic identity relearning applies those GPIO checks, while its existing
 audio-only recovery may retain the prior GPIO SSRC. Initial discovery has no
 configured profile and still requires operator confirmation.
-Authoritative provider field and group values remain unverified. This
-candidate is not deployed.
-The source-tree receiver also carries a provisional audio RTP timestamp with
+Authoritative provider field and group values remain unverified.
+The deployed receiver also carries a provisional audio RTP timestamp with
 each reassembled AAC frame through its internal delivery queue. For multiple
 frames it advances by the ADTS sample count; fragmented frames retain a
 timestamp only when the fragment timestamps agree. Resynchronization or
 ambiguous fragments leave the timestamp unknown rather than guessing. This
 assumes a packet timestamp identifies its first AAC frame, as in the
 simulator; live sender behavior has not been verified. The delivery path does
-not yet apply these timestamps to GStreamer or synchronize GPIO, and the
-candidate is not deployed.
+not yet apply these timestamps to GStreamer or synchronize GPIO.
 
 The candidate marks the first delivered AAC frame after a sequence gap,
 reassembly error, audio timeout, or identity change as discontinuous. The
@@ -46,7 +199,7 @@ marker survives incomplete fragments and queue drops; sequence-number wrap
 alone does not mark a discontinuity. This resets decoder continuity but is
 not yet a fence for an audio-synchronized GPIO scheduler.
 
-The undeployed UDP source candidate adds `audioBufferMs` (default 500,
+The deployed UDP source candidate adds `audioBufferMs` (default 500,
 range 0-5000) to every Zephyr UDP profile, including legacy profiles that omit
 it. A bounded decoded-audio queue followed by a clock-synchronized GStreamer
 identity delays output by the configured interval; TCP retains its existing

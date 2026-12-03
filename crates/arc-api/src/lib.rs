@@ -1776,6 +1776,8 @@ struct ZephyrDiscoveryRequest {
     bind_address: std::net::IpAddr,
     port: u16,
     sender_address: std::net::IpAddr,
+    #[serde(default)]
+    gpio_payload_type: Option<u8>,
 }
 
 async fn discover_zephyr(
@@ -1786,13 +1788,14 @@ async fn discover_zephyr(
         || request.sender_address.is_unspecified()
         || request.sender_address.is_multicast()
         || request.bind_address.is_ipv4() != request.sender_address.is_ipv4()
+        || !matches!(request.gpio_payload_type.unwrap_or(25), 25 | 99)
     {
         return Err(ApiError::invalid_request(
             "A receiving port and a specific sender IP of the same address family are required",
         ));
     }
     dispatcher
-        .discover_zephyr(request.bind_address, request.port, request.sender_address)
+        .discover_zephyr(request.bind_address, request.port, request.sender_address, request.gpio_payload_type.unwrap_or(25))
         .await
         .map(Json)
         .map_err(|error| ApiError {
@@ -1843,6 +1846,8 @@ async fn gpio_monitor(
 struct CreateSourceRequest {
     friendly_name: String,
     profile: SourceMediaProfile,
+    #[serde(default)]
+    validate_on_save: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1850,6 +1855,8 @@ struct CreateSourceRequest {
 struct CreateDestinationRequest {
     friendly_name: String,
     profile: DestinationMediaProfile,
+    #[serde(default)]
+    validate_on_save: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1989,11 +1996,12 @@ async fn create_source(
     let configuration =
         serde_json::to_value(&request.profile).map_err(ApiError::serialize_profile)?;
 
-    let source = catalog::create_source(
+    let source = catalog::create_source_with_validation(
         &pool,
         request.friendly_name.trim(),
         request.profile.adapter_id(),
         configuration,
+        request.validate_on_save,
     )
     .await
     .map_err(|error| ApiError::database("create source", error))?;
@@ -2011,12 +2019,13 @@ async fn update_source(
     let configuration =
         serde_json::to_value(&request.profile).map_err(ApiError::serialize_profile)?;
 
-    catalog::update_source(
+    catalog::update_source_with_validation(
         &pool,
         source_id,
         request.friendly_name.trim(),
         request.profile.adapter_id(),
         configuration,
+        request.validate_on_save,
     )
     .await
     .map(Json)
@@ -2297,11 +2306,12 @@ async fn create_destination(
     let configuration =
         serde_json::to_value(&request.profile).map_err(ApiError::serialize_profile)?;
 
-    let destination = catalog::create_destination(
+    let destination = catalog::create_destination_with_validation(
         &pool,
         request.friendly_name.trim(),
         request.profile.adapter_id(),
         configuration,
+        request.validate_on_save,
     )
     .await
     .map_err(|error| ApiError::database("create destination", error))?;
@@ -2319,12 +2329,13 @@ async fn update_destination(
     let configuration =
         serde_json::to_value(&request.profile).map_err(ApiError::serialize_profile)?;
 
-    catalog::update_destination(
+    catalog::update_destination_with_validation(
         &pool,
         destination_id,
         request.friendly_name.trim(),
         request.profile.adapter_id(),
         configuration,
+        request.validate_on_save,
     )
     .await
     .map(Json)
@@ -2627,6 +2638,15 @@ async fn start_assignment_for(
     };
 
     match result {
+        CommandDispatchResult::Applied | CommandDispatchResult::Duplicate
+            if snapshot.assignment.route.as_ref().is_some_and(|route| matches!(route.configuration["destination"]["kind"].as_str(), Some("hls" | "icecast"))) =>
+        {
+            assignments.get_by_id(assignment_id).await.map_err(ApiError::assignment)?
+                .ok_or_else(|| ApiError::assignment(PortError {
+                    code: "assignment_not_found",
+                    message: "streaming assignment disappeared after Start was accepted".to_owned(),
+                }))
+        }
         CommandDispatchResult::Applied | CommandDispatchResult::Duplicate => assignments
             .mark_started(assignment_id, generation)
             .await
@@ -3536,7 +3556,7 @@ mod tests {
         assert!(matches!(socket.next().await.unwrap().unwrap(), ClientMessage::Text(_)));
         let task = tokio::spawn(async move {
             dispatcher.discover_zephyr(
-                "127.0.0.1".parse().unwrap(), 9150, "127.0.0.2".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(), 9150, "127.0.0.2".parse().unwrap(), 25,
             ).await
         });
         let ClientMessage::Text(start) = socket.next().await.unwrap().unwrap() else {
@@ -3867,7 +3887,7 @@ mod tests {
         socket.send(ClientMessage::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
         assert!(matches!(socket.next().await.unwrap().unwrap(), ClientMessage::Text(_)));
         let error = dispatcher.discover_zephyr(
-            "127.0.0.1".parse().unwrap(), 9150, "127.0.0.2".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(), 9150, "127.0.0.2".parse().unwrap(), 25,
         ).await.unwrap_err();
         assert_eq!(error.code, "zephyr_discovery_worker_unsupported");
         socket.send(ClientMessage::Ping(vec![1].into())).await.unwrap();
@@ -4197,7 +4217,22 @@ mod tests {
                 .is_err()
         );
 
-        socket.close(None).await.expect("worker session closes");
+        let stop_id = Uuid::new_v4();
+        let stop = arc_shared::WorkerCommandEnvelope {
+            protocol_version: arc_shared::WORKER_PROTOCOL_VERSION,
+            command_id: stop_id, worker_id, pipeline_id, assignment_id, generation: 1,
+            payload: arc_worker::WorkerCommand::Stop,
+        };
+        let stopped = tokio::spawn(async move { dispatcher.dispatch(stop).await });
+        assert!(matches!(socket.next().await.unwrap().unwrap(), ClientMessage::Text(_)));
+        let invalid = arc_shared::WorkerCommandAcknowledgement {
+            command_id: stop_id,
+            outcome: arc_shared::WorkerCommandOutcome::Starting,
+            ..acknowledgement
+        };
+        socket.send(ClientMessage::Text(serde_json::to_string(&invalid).unwrap().into())).await.unwrap();
+        assert_eq!(stopped.await.unwrap().unwrap_err().code, "invalid_worker_command_acknowledgement");
+        assert!(matches!(socket.next().await.unwrap().unwrap(), ClientMessage::Close(_)));
         server.abort();
     }
 
@@ -4595,6 +4630,54 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).expect("readiness response is JSON");
         assert_eq!(value["status"], "ready");
         assert_eq!(value["database"], "ready");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database; set DATABASE_URL and run ignored tests"]
+    async fn catalog_save_can_validate_atomically_without_starting_media() {
+        let pool = connect_postgres(&env::var("DATABASE_URL").expect("DATABASE_URL is set"))
+            .await.unwrap();
+        migrate(&pool).await.unwrap();
+        let app = router_with_database(pool.clone());
+        for (collection, profile, table, foreign_key) in [
+            ("sources", json!({"kind":"rtp_l24","bindAddress":"0.0.0.0","port":5004,"payloadType":96}), "source_revisions", "source_id"),
+            ("destinations", json!({"kind":"rtp_l24","address":"127.0.0.1","port":6004,"payloadType":96}), "destination_revisions", "destination_id"),
+        ] {
+            let mut id = None;
+            for (method, revision) in [("POST", 1), ("PUT", 2)] {
+                let uri = id.map_or_else(|| format!("/api/v1/{collection}"),
+                    |id: Uuid| format!("/api/v1/{collection}/{id}"));
+                let response = app.clone().oneshot(Request::builder()
+                    .method(method).uri(uri).header("content-type", "application/json")
+                    .body(Body::from(json!({
+                        "friendlyName": format!("Automatic checks {}", Uuid::new_v4()),
+                        "profile": profile, "validateOnSave": true,
+                    }).to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), if method == "POST" { StatusCode::CREATED } else { StatusCode::OK });
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let record: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(record["lifecycle"], "validated");
+                assert_eq!(record["desiredState"], "disabled");
+                assert_eq!(record["currentRevision"], revision);
+                let resource_id: Uuid = serde_json::from_value(record["id"].clone()).unwrap();
+                id = Some(resource_id);
+                let saved: String = sqlx::query_scalar(&format!(
+                    "SELECT lifecycle FROM {table} WHERE {foreign_key} = $1 AND revision = $2"))
+                    .bind(resource_id).bind(i64::from(revision)).fetch_one(&pool).await.unwrap();
+                assert_eq!(saved, "validated");
+            }
+            let response = app.clone().oneshot(Request::builder().method("PUT")
+                .uri(format!("/api/v1/{collection}/{}", id.unwrap()))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"friendlyName":"Invalid", "profile":{"kind":"rtp_l24",
+                    "bindAddress":"0.0.0.0","address":"127.0.0.1","port":0,"payloadType":96},
+                    "validateOnSave":true}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let count: i64 = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM {table} WHERE {foreign_key} = $1"))
+                .bind(id.unwrap()).fetch_one(&pool).await.unwrap();
+            assert_eq!(count, 2);
+        }
     }
 
     #[tokio::test]
@@ -5879,6 +5962,537 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database; set DATABASE_URL and run ignored tests"]
+    async fn streaming_idle_start_remains_starting_and_fences_readiness_after_stop() {
+        use arc_application::{MediaPipeline, PipelineObservation, PipelineObservedState};
+        use gstreamer::prelude::*;
+        use std::time::{Duration, Instant};
+
+        const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
+        let pool = connect_postgres(&env::var("DATABASE_URL").unwrap()).await.unwrap();
+        migrate(&pool).await.unwrap();
+        sqlx::query("TRUNCATE TABLE workers CASCADE").execute(&pool).await.unwrap();
+        let media = Arc::new(GstreamerMediaPipeline::new().unwrap());
+        let worker_id = Uuid::new_v4();
+        let mut capabilities = media.worker_capabilities(false);
+        capabilities.platform = Some(Platform::Linux);
+        capabilities.architecture = Some(Architecture::X86_64);
+        let mut worker = Worker {
+            id: worker_id, stable_name: format!("hls-{worker_id}"), version: "0.1.0".to_owned(),
+            state: WorkerState::Registering, capabilities,
+            capacity: WorkerCapacity {
+                total_capacity_units: 16, assigned_capacity_units: 0,
+                cpu_utilization_ratio: None, memory_utilization_ratio: None,
+                ingress_bits_per_second: None, egress_bits_per_second: None,
+            },
+            last_heartbeat: Utc::now(),
+        };
+        let registry = PgWorkerRegistry::new(pool.clone());
+        registry.register(worker.clone()).await.unwrap();
+        worker.state = WorkerState::Accepting;
+        registry.heartbeat(worker).await.unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let source_profile = SourceMediaProfile::RtpL16 {
+            bind_address: Ipv4Addr::LOCALHOST.into(), port, payload_type: 96,
+        };
+        let source = catalog::create_source(&pool, &format!("hls-{worker_id}"), "rtp_l16",
+            serde_json::to_value(source_profile).unwrap()).await.unwrap();
+        let source = catalog::validate_source_draft(&pool, source.id).await.unwrap();
+        let root = std::env::temp_dir().join(format!("arc-hls-lifecycle-{worker_id}"));
+        std::fs::create_dir(&root).unwrap();
+        let dispatcher = Arc::new(WorkerCommandDispatcher::new_with_lease_pool(
+            Arc::new(PgAssignmentGenerationStore::new(pool.clone())), pool.clone(),
+        ));
+        let app = router_with_database_and_worker_dispatcher(
+            pool.clone(), Arc::new(TestWorkerAuthenticator { worker_id, token: TOKEN, available: true }),
+            dispatcher.clone(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_app = app.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, server_app).await.unwrap() });
+        let client = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint: format!("ws://{address}/api/v1/workers/control"),
+                ca_certificates_file: None, worker_id, bearer_token: TOKEN.to_owned(),
+                bearer_token_file: None, allow_insecure_loopback: true,
+            },
+            Arc::new(PgAssignmentGenerationStore::new(pool.clone())), media.clone(),
+        ).unwrap().with_assignment_recovery_gate();
+        let mut status = client.connection_status();
+        let session_client = client.clone();
+        let mut worker_task = tokio::spawn(async move { session_client.run_session().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*status.borrow_and_update() { status.changed().await.unwrap(); }
+        }).await.unwrap();
+        client.confirm_assignment_recovery(client.assignment_recovery_generation());
+        let assignments = PgAssignments::new(pool.clone());
+        let mut planned = Vec::new();
+        for index in 0..3 {
+            let profile = DestinationMediaProfile::Hls {
+                location: if index == 2 { root.join("missing") } else { root.clone() }
+                    .join(format!("output{index}-%05d.ts")).to_str().unwrap().to_owned(),
+            };
+            let destination = catalog::create_destination(
+                &pool, &format!("hls-{worker_id}-{index}"), "hls", serde_json::to_value(profile).unwrap(),
+            ).await.unwrap();
+            let destination = catalog::validate_destination_draft(&pool, destination.id).await.unwrap();
+            let response = app.clone().oneshot(Request::builder()
+                .method("POST").uri("/api/v1/routes/plan-assignment")
+                .header("content-type", "application/json")
+                .header("idempotency-key", Uuid::new_v4().to_string())
+                .body(Body::from(json!({
+                    "pipelineId": Uuid::new_v4(), "sourceId": source.id,
+                    "sourceRevision": source.current_revision, "destinationId": destination.id,
+                    "destinationRevision": destination.current_revision,
+                }).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+            let id = Uuid::parse_str(body["assignment"]["id"].as_str().unwrap()).unwrap();
+            let generation = body["assignment"]["generation"].as_i64().unwrap();
+            let began = Instant::now();
+            for _ in 0..2 {
+                let snapshot = super::start_assignment_for(pool.clone(), dispatcher.clone(), id, generation).await
+                    .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+                assert_eq!(snapshot.observed_state, "starting", "accepted Start is not ready");
+            }
+            assert!(began.elapsed() < Duration::from_secs(2), "idle and duplicate Start return promptly");
+            planned.push(assignments.get_by_id(id).await.unwrap().unwrap().assignment);
+        }
+        let first = &planned[0];
+        let began = Instant::now();
+        let stopped = super::stop_assignment_for(pool.clone(), dispatcher.clone(), first.id, first.generation).await
+            .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        assert_eq!(stopped.observed_state, "stopped");
+        assert!(began.elapsed() < Duration::from_secs(2), "Stop is not queued behind preroll");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let active = &planned[1];
+        assert_eq!(assignments.get_by_id(active.id).await.unwrap().unwrap().observed_state, "starting");
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none(), "no synthetic audio is published");
+        let previous_session: Uuid = sqlx::query_scalar(
+            "SELECT session_id FROM worker_control_sessions WHERE worker_id = $1",
+        ).bind(worker_id).fetch_one(&pool).await.unwrap();
+        worker_task.abort();
+        let _ = (&mut worker_task).await;
+        worker_task = tokio::spawn({
+            let client = client.clone();
+            async move { client.run_session().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*status.borrow_and_update() { status.changed().await.unwrap(); }
+        }).await.expect("idle HLS control session reconnects");
+        let session_id: Uuid = sqlx::query_scalar(
+            "SELECT session_id FROM worker_control_sessions WHERE worker_id = $1",
+        ).bind(worker_id).fetch_one(&pool).await.unwrap();
+        assert_ne!(session_id, previous_session);
+        let mut observation = PipelineObservation {
+            pipeline_id: active.pipeline_id, assignment_generation: active.generation,
+            state: PipelineObservedState::Running, health_reasons: Vec::new(), observed_at: Utc::now(),
+        };
+        observation.assignment_generation += 1;
+        assert!(!assignments.record_streaming_start_observation(worker_id, session_id, active.id, &observation).await.unwrap());
+        observation.assignment_generation = active.generation;
+        observation.pipeline_id = Uuid::new_v4();
+        assert!(!assignments.record_streaming_start_observation(worker_id, session_id, active.id, &observation).await.unwrap());
+        observation.pipeline_id = active.pipeline_id;
+        assert_eq!(assignments.record_streaming_start_observation(worker_id, previous_session, active.id, &observation).await.unwrap_err().code, "worker_session_replaced");
+        assert_eq!(assignments.record_streaming_start_observation(worker_id, Uuid::new_v4(), active.id, &observation).await.unwrap_err().code, "worker_session_replaced");
+        let sender = gstreamer::parse::launch(&format!(
+            "audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+             audioconvert ! audio/x-raw,format=S16BE ! rtpL16pay pt=96 ! \
+             udpsink host=127.0.0.1 port={port} sync=false async=false",
+        )).unwrap().downcast::<gstreamer::Pipeline>().unwrap();
+        sender.set_state(gstreamer::State::Playing).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if matches!(media.observe(active.pipeline_id).await.unwrap().state, PipelineObservedState::Running) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("local HLS output becomes ready while assignment reconciliation is pending");
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert_eq!(
+            assignments.get_by_id(active.id).await.unwrap().unwrap().observed_state,
+            "starting",
+            "a newly connected session must not publish readiness before reconciliation",
+        );
+        client.confirm_assignment_recovery(client.assignment_recovery_generation());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if worker_task.is_finished() {
+                    panic!("worker ended before readiness: {:?}", (&mut worker_task).await);
+                }
+                let snapshot = assignments.get_by_id(active.id).await.unwrap().unwrap();
+                if snapshot.observed_state == "running" { break; }
+                assert_eq!(snapshot.observed_state, "starting");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("actual media readiness reaches the API over the authenticated session");
+        let failed = &planned[2];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = assignments.get_by_id(failed.id).await.unwrap().unwrap();
+                if snapshot.observed_state == "failed" { break; }
+                assert_eq!(snapshot.observed_state, "starting");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("asynchronous HLS write failure reaches the API without failing a sibling");
+        assert!(matches!(media.observe(active.pipeline_id).await.unwrap().state, PipelineObservedState::Running));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !std::fs::read_to_string(root.join("output1-%05d.ts.m3u8"))
+                .is_ok_and(|text| text.contains("#EXTINF:"))
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("the healthy sibling publishes completed media despite the failed output");
+        let decoder = gstreamer::parse::launch(&format!(
+            "filesrc location={} ! tsdemux ! decodebin ! audioconvert ! \
+             audio/x-raw,format=S16LE ! appsink name=decoded sync=false",
+            root.join("output1-00000.ts").display(),
+        )).unwrap().downcast::<gstreamer::Pipeline>().unwrap();
+        let sink = decoder.by_name("decoded").unwrap().downcast::<AppSink>().unwrap();
+        decoder.set_state(gstreamer::State::Playing).unwrap();
+        let sample = sink.try_pull_sample(gstreamer::ClockTime::from_seconds(5)).expect("healthy HLS segment decodes");
+        assert!(sample.buffer().unwrap().map_readable().unwrap().iter().any(|byte| *byte != 0));
+        decoder.set_state(gstreamer::State::Null).unwrap();
+        observation.state = PipelineObservedState::Degraded;
+        assert!(assignments.record_streaming_start_observation(worker_id, session_id, active.id, &observation).await.unwrap());
+        assert_eq!(assignments.get_by_id(active.id).await.unwrap().unwrap().observed_state, "degraded");
+        observation.state = PipelineObservedState::Running;
+        assert!(assignments.record_streaming_start_observation(worker_id, session_id, active.id, &observation).await.unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if assignments.get_by_id(active.id).await.unwrap().unwrap().observed_state == "failed" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("a write failure after Running reaches the API");
+        std::fs::create_dir(&root).unwrap();
+        let stopped = super::stop_assignment_for(pool.clone(), dispatcher.clone(), active.id, active.generation).await
+            .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        assert_eq!(stopped.observed_state, "stopped");
+        assert!(!assignments.record_streaming_start_observation(worker_id, session_id, active.id, &observation).await.unwrap());
+        observation.pipeline_id = first.pipeline_id;
+        observation.assignment_generation = first.generation;
+        assert!(!assignments.record_streaming_start_observation(worker_id, session_id, first.id, &observation).await.unwrap());
+        assert_eq!(assignments.get_by_id(first.id).await.unwrap().unwrap().observed_state, "stopped");
+        assert_eq!(assignments.get_by_id(active.id).await.unwrap().unwrap().observed_state, "stopped");
+        super::stop_assignment_for(pool.clone(), dispatcher.clone(), failed.id, failed.generation).await
+            .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        sender.set_state(gstreamer::State::Null).unwrap();
+        let rejected_source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rejected_port = rejected_source.local_addr().unwrap().port();
+        let reject_auth = tokio::spawn(async move {
+            let (mut socket, _) = rejected_source.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 8192);
+                let mut byte = [0];
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 1);
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"OPTIONS "));
+            socket.write_all(b"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        });
+        let profile = DestinationMediaProfile::Icecast {
+            host: "127.0.0.1".to_owned(), port: rejected_port, mount: "/radio".to_owned(),
+            username: "source".to_owned(), password: "incorrect".to_owned(), codec: arc_domain::StreamingCodec::Mp3,
+        };
+        let destination = catalog::create_destination(
+            &pool, &format!("icecast-{worker_id}"), "icecast", serde_json::to_value(profile).unwrap(),
+        ).await.unwrap();
+        let destination = catalog::validate_destination_draft(&pool, destination.id).await.unwrap();
+        let response = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/v1/routes/plan-assignment")
+            .header("content-type", "application/json")
+            .header("idempotency-key", Uuid::new_v4().to_string())
+            .body(Body::from(json!({
+                "pipelineId": Uuid::new_v4(), "sourceId": source.id,
+                "sourceRevision": source.current_revision, "destinationId": destination.id,
+                "destinationRevision": destination.current_revision,
+            }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let id = Uuid::parse_str(body["assignment"]["id"].as_str().unwrap()).unwrap();
+        let generation = body["assignment"]["generation"].as_i64().unwrap();
+        let starting = super::start_assignment_for(pool.clone(), dispatcher.clone(), id, generation).await
+            .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        assert_eq!(starting.observed_state, "starting", "Icecast must not report Running before authentication");
+        sender.set_state(gstreamer::State::Playing).unwrap();
+        reject_auth.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(assignments.get_by_id(id).await.unwrap().unwrap().observed_state, "starting",
+            "a 401 during protocol discovery is reported by libshout as a retryable socket failure");
+        super::stop_assignment_for(pool.clone(), dispatcher, id, generation).await
+            .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        sender.set_state(gstreamer::State::Null).unwrap();
+        worker_task.abort();
+        let _ = worker_task.await;
+        server.abort();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    struct RecoveryIcecast {
+        root: std::path::PathBuf,
+        port: u16,
+        child: std::process::Child,
+    }
+
+    #[cfg(unix)]
+    impl RecoveryIcecast {
+        async fn new() -> Self {
+            use std::os::unix::fs::MetadataExt;
+            let root = std::env::temp_dir().join(format!("arc-api-icecast-{}", Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            drop(socket);
+            std::fs::write(root.join("icecast.xml"), format!(
+                "<icecast><location>Test</location><admin>test@localhost</admin>\
+                 <limits><clients>8</clients><sources>4</sources></limits>\
+                 <authentication><source-password>test-only</source-password>\
+                 <admin-user>admin</admin-user><admin-password>test-only</admin-password></authentication>\
+                 <hostname>127.0.0.1</hostname><listen-socket><port>{port}</port>\
+                 <bind-address>127.0.0.1</bind-address></listen-socket>\
+                 <paths><basedir>{root}</basedir><logdir>{root}</logdir></paths>\
+                 <logging><accesslog>access.log</accesslog><errorlog>error.log</errorlog><loglevel>2</loglevel></logging>\
+                 <security><chroot>0</chroot></security></icecast>", root = root.display(),
+            )).unwrap();
+            if std::fs::metadata(&root).unwrap().uid() == 0 {
+                std::os::unix::fs::chown(&root, Some(65534), Some(65534)).unwrap();
+            }
+            let child = Self::spawn(&root);
+            let mut server = Self { root, port, child };
+            server.wait_ready().await;
+            server
+        }
+
+        fn spawn(root: &std::path::Path) -> std::process::Child {
+            use std::os::unix::{fs::MetadataExt, process::CommandExt};
+            let config = root.join("icecast.xml");
+            let mut command = std::process::Command::new("icecast2");
+            command.arg("-c").arg(&config)
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            if std::fs::metadata(config).unwrap().uid() == 0 {
+                command.gid(65534).uid(65534);
+            }
+            command.spawn().expect("install the isolated icecast2 test executable")
+        }
+
+        async fn wait_ready(&mut self) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    assert!(self.child.try_wait().unwrap().is_none(), "Icecast exited unexpectedly");
+                    if TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await.is_ok() { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }).await.expect("isolated Icecast becomes ready");
+        }
+
+        fn stop(&mut self) {
+            self.child.kill().unwrap();
+            self.child.wait().unwrap();
+        }
+
+        async fn restart(&mut self) {
+            self.child = Self::spawn(&self.root);
+            self.wait_ready().await;
+        }
+
+        async fn mount_status(&self) -> u16 {
+            let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await.unwrap();
+            socket.write_all(b"GET /recovery HTTP/1.0\r\nHost: localhost\r\n\r\n").await.unwrap();
+            let mut header = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 8192);
+                    let mut byte = [0];
+                    assert_eq!(socket.read(&mut byte).await.unwrap(), 1);
+                    header.push(byte[0]);
+                }
+            }).await.unwrap();
+            String::from_utf8(header).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RecoveryIcecast {
+        fn drop(&mut self) {
+            if self.child.try_wait().unwrap().is_none() {
+                self.child.kill().unwrap();
+            }
+            self.child.wait().unwrap();
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL, icecast2 and GStreamer encoding plugins"]
+    async fn icecast_disconnect_recovers_and_stop_cancels_retry() {
+        use gstreamer::prelude::*;
+        use std::time::Duration;
+
+        const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
+        let pool = connect_postgres(&env::var("DATABASE_URL").unwrap()).await.unwrap();
+        migrate(&pool).await.unwrap();
+        sqlx::query("TRUNCATE TABLE workers CASCADE").execute(&pool).await.unwrap();
+        let media = Arc::new(GstreamerMediaPipeline::new().unwrap());
+        let worker_id = Uuid::new_v4();
+        let mut capabilities = media.worker_capabilities(false);
+        capabilities.platform = Some(Platform::Linux);
+        capabilities.architecture = Some(Architecture::X86_64);
+        let mut worker = Worker {
+            id: worker_id, stable_name: format!("icecast-recovery-{worker_id}"),
+            version: "0.1.0".to_owned(), state: WorkerState::Registering, capabilities,
+            capacity: WorkerCapacity {
+                total_capacity_units: 16, assigned_capacity_units: 0,
+                cpu_utilization_ratio: None, memory_utilization_ratio: None,
+                ingress_bits_per_second: None, egress_bits_per_second: None,
+            },
+            last_heartbeat: Utc::now(),
+        };
+        let registry = PgWorkerRegistry::new(pool.clone());
+        registry.register(worker.clone()).await.unwrap();
+        worker.state = WorkerState::Accepting;
+        registry.heartbeat(worker).await.unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let source = catalog::create_source(&pool, &format!("recovery-{worker_id}"), "rtp_l16",
+            serde_json::to_value(SourceMediaProfile::RtpL16 {
+                bind_address: Ipv4Addr::LOCALHOST.into(), port, payload_type: 96,
+            }).unwrap()).await.unwrap();
+        let source = catalog::validate_source_draft(&pool, source.id).await.unwrap();
+        let mut icecast = RecoveryIcecast::new().await;
+        let destination = catalog::create_destination(&pool, &format!("recovery-{worker_id}"), "icecast",
+            serde_json::to_value(DestinationMediaProfile::Icecast {
+                host: "127.0.0.1".to_owned(), port: icecast.port, mount: "/recovery".to_owned(),
+                username: "source".to_owned(), password: "test-only".to_owned(),
+                codec: arc_domain::StreamingCodec::Mp3,
+            }).unwrap()).await.unwrap();
+        let destination = catalog::validate_destination_draft(&pool, destination.id).await.unwrap();
+        let dispatcher = Arc::new(WorkerCommandDispatcher::new_with_lease_pool(
+            Arc::new(PgAssignmentGenerationStore::new(pool.clone())), pool.clone(),
+        ));
+        let app = router_with_database_and_worker_dispatcher(
+            pool.clone(), Arc::new(TestWorkerAuthenticator { worker_id, token: TOKEN, available: true }),
+            dispatcher.clone(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_app = app.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, server_app).await.unwrap() });
+        let client = WorkerControlClient::new(
+            WorkerControlClientConfig {
+                endpoint: format!("ws://{address}/api/v1/workers/control"),
+                ca_certificates_file: None, worker_id, bearer_token: TOKEN.to_owned(),
+                bearer_token_file: None, allow_insecure_loopback: true,
+            },
+            Arc::new(PgAssignmentGenerationStore::new(pool.clone())), media.clone(),
+        ).unwrap();
+        let mut connected = client.connection_status();
+        let worker_task = tokio::spawn(async move { client.run_session().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*connected.borrow_and_update() { connected.changed().await.unwrap(); }
+        }).await.unwrap();
+        let response = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/v1/routes/plan-assignment")
+            .header("content-type", "application/json")
+            .header("idempotency-key", Uuid::new_v4().to_string())
+            .body(Body::from(json!({
+                "pipelineId": Uuid::new_v4(), "sourceId": source.id,
+                "sourceRevision": source.current_revision, "destinationId": destination.id,
+                "destinationRevision": destination.current_revision,
+            }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let id = Uuid::parse_str(body["assignment"]["id"].as_str().unwrap()).unwrap();
+        let generation = body["assignment"]["generation"].as_i64().unwrap();
+        super::start_assignment_for(pool.clone(), dispatcher.clone(), id, generation)
+            .await.unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        let sender = gstreamer::parse::launch(&format!(
+            "audiotestsrc is-live=true ! audio/x-raw,rate=48000,channels=2 ! \
+             audioconvert ! audio/x-raw,format=S16BE ! rtpL16pay pt=96 ! \
+             udpsink host=127.0.0.1 port={port} sync=false async=false",
+        )).unwrap().downcast::<gstreamer::Pipeline>().unwrap();
+        sender.set_state(gstreamer::State::Playing).unwrap();
+        let assignments = PgAssignments::new(pool.clone());
+        async fn wait_state(assignments: &PgAssignments, id: Uuid, expected: &str) {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let snapshot = assignments.get_by_id(id).await.unwrap().unwrap();
+                    if snapshot.observed_state == expected { break; }
+                    assert_ne!(snapshot.observed_state, "failed", "unexpected streaming failure");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("streaming route did not reach {expected}"));
+        }
+        wait_state(&assignments, id, "running").await;
+        assert_eq!(icecast.mount_status().await, 200);
+        icecast.stop();
+        wait_state(&assignments, id, "starting").await;
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(assignments.get_by_id(id).await.unwrap().unwrap().observed_state, "starting");
+        icecast.restart().await;
+        wait_state(&assignments, id, "running").await;
+        assert_eq!(icecast.mount_status().await, 200);
+        icecast.stop();
+        wait_state(&assignments, id, "starting").await;
+        let stopped = super::stop_assignment_for(pool.clone(), dispatcher.clone(), id, generation)
+            .await.unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        assert_eq!(stopped.observed_state, "stopped");
+        icecast.restart().await;
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(icecast.mount_status().await, 404);
+        assert_eq!(assignments.get_by_id(id).await.unwrap().unwrap().observed_state, "stopped");
+        let response = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/v1/routes/plan-assignment")
+            .header("content-type", "application/json")
+            .header("idempotency-key", Uuid::new_v4().to_string())
+            .body(Body::from(json!({
+                "pipelineId": Uuid::new_v4(), "sourceId": source.id,
+                "sourceRevision": source.current_revision, "destinationId": destination.id,
+                "destinationRevision": destination.current_revision,
+            }).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let second_id = Uuid::parse_str(body["assignment"]["id"].as_str().unwrap()).unwrap();
+        let second_generation = body["assignment"]["generation"].as_i64().unwrap();
+        super::start_assignment_for(pool.clone(), dispatcher.clone(), second_id, second_generation)
+            .await.unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        wait_state(&assignments, second_id, "running").await;
+        icecast.stop();
+        wait_state(&assignments, second_id, "starting").await;
+        let config_path = icecast.root.join("icecast.xml");
+        let config = std::fs::read_to_string(&config_path).unwrap()
+            .replace("<source-password>test-only</source-password>", "<source-password>changed</source-password>");
+        std::fs::write(&config_path, config).unwrap();
+        icecast.restart().await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if assignments.get_by_id(second_id).await.unwrap().unwrap().observed_state == "failed" { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("authentication failure after recovery reaches Failed");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(assignments.get_by_id(second_id).await.unwrap().unwrap().observed_state, "failed");
+        assert_eq!(icecast.mount_status().await, 404);
+        let stopped = super::stop_assignment_for(pool.clone(), dispatcher, second_id, second_generation)
+            .await.unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+        assert_eq!(stopped.observed_state, "stopped");
+        sender.set_state(gstreamer::State::Null).unwrap();
+        worker_task.abort();
+        server.abort();
     }
 
     #[tokio::test]

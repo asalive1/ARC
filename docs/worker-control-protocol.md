@@ -184,6 +184,12 @@ For workers using the assignment-recovery gate, streaming status and new
 retry scheduling also wait until reconciliation completes. Reconciliation
 of a requested Stop suppresses tracking before stopping the media pipeline,
 and removes it only after Stop succeeds; a failed Stop remains explicit.
+The worker reports `warming` rather than `ready` to placement while
+reconciliation is pending. It reports `ready` only after recovery for the
+current connected session succeeds; a stale recovery confirmation does not
+make a later session ready.
+Control disconnection is reported before preview cleanup finishes, so a
+stalled preview cleanup does not leave the worker eligible for placement.
 The media pipeline's generation tombstone still fences an already-running
 recovery. These measures do not replace the disconnected output ownership
 fence below.

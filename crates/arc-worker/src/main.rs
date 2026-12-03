@@ -173,7 +173,7 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
         source_adapters = ?worker.capabilities.source_adapters,
         destination_adapters = ?worker.capabilities.destination_adapters,
         capacity_units,
-        "ARC worker is ready"
+        "ARC worker control supervisor started"
     );
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -198,11 +198,7 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
                     return Err(io::Error::other("worker connection status channel closed").into());
                 }
                 let connected = *connection_status.borrow();
-                worker.state = if connected {
-                    WorkerState::Ready
-                } else {
-                    WorkerState::Warming
-                };
+                worker.state = WorkerState::Warming;
                 let resource_usage = resource_telemetry.sample()?;
                 worker.capacity.cpu_utilization_ratio =
                     cpu_utilization_ratio.or(resource_usage.cpu_utilization_ratio);
@@ -222,10 +218,17 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
                     .await
                     .map_err(port_error)?;
                     recovery_control.confirm_assignment_recovery(recovery_generation);
+                    worker.state = if recovery_control.ready_for_assignments() {
+                        WorkerState::Ready
+                    } else {
+                        WorkerState::Warming
+                    };
+                    worker.last_heartbeat = Utc::now();
+                    registry.heartbeat(worker.clone()).await.map_err(port_error)?;
                 }
             }
             _ = heartbeat.tick() => {
-                worker.state = if *connection_status.borrow() {
+                worker.state = if recovery_control.ready_for_assignments() {
                     WorkerState::Ready
                 } else {
                     WorkerState::Warming

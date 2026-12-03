@@ -35,6 +35,13 @@
   until real audio arrives or the operator stops it; protocol 3 reports actual
   readiness with session/generation fencing. Single/shared delayed audio,
   pending Stop, short-gap recovery and failed-output isolation are tested.
+  With the Debian GStreamer 1.22.0 test plugins, an unwritable HLS fragment
+  can emit a data-before-segment warning and a `gst_segment_to_running_time`
+  critical; the same failure also reproduced with Debian GStreamer 1.26.2.
+  The failure reproduces in a standalone GStreamer graph
+  without ARC; `G_DEBUG=fatal-criticals` terminates the process. This
+  failure path is not yet resolved, and passing the isolation test without
+  fatal diagnostics does not establish warning-free or crash-safe operation.
   WAN/long-loss/web-server recovery and soak acceptance remain open.
   API and worker require a coordinated protocol upgrade. HLS writes worker-local files, not an HTTP
   endpoint; use a writable directory and separate web server. Segment paths
@@ -59,7 +66,9 @@
   streaming assignment or clears an existing recovery failure. Streaming
   status and retries wait for assignment reconciliation, which also removes
   stopped streams from tracking only after successful local Stop. This does
-  not implement disconnected output ownership. An isolated
+  not implement disconnected output ownership. A recovering worker also
+  remains unavailable for new placement until the current control session's
+  assignment reconciliation succeeds. An isolated
   PostgreSQL/API/GStreamer reconnect test verifies that actual HLS readiness
   remains gated until assignment recovery is confirmed. No new
   publishing plugins or images have been packaged/deployed. Live metadata,

@@ -45,6 +45,43 @@ of each shipped file or whether these components satisfy the project's
 media-stack exclusion. Resolve those questions against the actual files and
 project policy before selecting or distributing a Windows runtime.
 
+For a candidate MSYS2 gettext-runtime 1.0 package, the upstream
+[intl build recipe](https://github.com/autotools-mirror/gettext/blob/v1.0/gettext-runtime/intl/Makefile.am)
+identifies the libintl source directory as LGPL-2.1-or-later, and the
+[MSYS2 recipe](https://github.com/msys2/MINGW-packages/blob/master/mingw-w64-gettext/PKGBUILD)
+installs that directory's LGPL text alongside the package-wide GPL text.
+This narrows the review but does not establish the complete contents or
+provenance of a particular `libintl-8.dll` binary.
+The [GCC runtime exception](https://www.gnu.org/licenses/gcc-exception-3.1.html)
+is an additional permission under GPL-3.0, not a change to an LGPL license.
+The owner confirmed that the media-stack GPL/AGPL exclusion remains strict:
+GPL-licensed GCC runtime binaries are excluded even with this exception.
+The earlier UCRT64 experiment is therefore not an approved runtime package.
+
+The official [GStreamer Windows downloads](https://gstreamer.freedesktop.org/download/)
+also offer an MSVC x86-64 build. It is an alternative to investigate, not an
+approved runtime: its selected plugins, dynamically loaded dependencies,
+binary provenance, notices, and compatibility with ARC still require testing
+and review.
+
+An isolated experiment extracted the official 1.26.11 MSVC x86-64 runtime MSI
+after matching its SHA-256 to the upstream checksum
+(`31cbc21fa0950b5c1e79c80959b2799805cb05a7a35953a13a9f790776137605`).
+The broad MSI includes `libgcc_s_seh-1.dll`; it must not be distributed as the
+ARC runtime. Recursive PE import inspection of selected core, WASAPI, RTP,
+RTP manager, UDP, audio converter and app plugins and the plugin scanner did
+not reach that DLL. It did reach `intl-8.dll` and other third-party DLLs;
+their exact binaries, provenance, licenses and notices remain unreviewed.
+Static imports do not capture dynamic loading, Windows runtime prerequisites,
+or the ARC worker's dependencies.
+
+On Windows, an isolated copy of those plugins plus test-only inspection,
+launcher and tone-generator components exposed `wasapisink` and completed a
+generated RTP L16 pay/depay audio graph to `fakesink`. The plugin search was
+restricted to that copy and `shout2send` was unavailable. This did not build
+or run the ARC worker, open WASAPI hardware, establish the complete dynamic
+dependency closure, or approve any package for deployment.
+
 The 2026-12-02 validation-fix rollout uses
 `arc-validation-inputs-{api,ui}:20261202` and
 `arc-validation-inputs-worker:20261202a`. It changes no dependency manifests
@@ -94,7 +131,10 @@ Icecast 2.4.4 was installed solely as an isolated, loopback test-server
 executable and is not linked into, included with or selected as an ARC
 production dependency. Debian identifies that external test server as GPL-2;
 do not include it in the production media-stack allowlist or treat the broad
-test container as distributable worker packaging. The evaluated MPL-2.0
+test container as distributable worker packaging. The GitHub Actions Rust
+test runner also installs the distribution `icecast2` package solely for
+loopback integration tests; it is not included in production images.
+The evaluated MPL-2.0
 `gst-plugin-icecast` 0.15.4 was not selected: its credential handling does not
 support all valid passwords. The user chose to defer AAC publishing rather
 than carry a patched publisher. Its disposable evaluation build is removed

@@ -514,7 +514,7 @@ impl WorkerControlClient {
     }
 
     pub async fn run_session(&self) -> PortResult<()> {
-        let _status_guard = ConnectionStatusGuard(self.connection_status.clone());
+        let status_guard = ConnectionStatusGuard(self.connection_status.clone());
         let request = self.websocket_request()?;
         let mut websocket_config = WebSocketConfig::default();
         websocket_config.max_message_size = Some(MAX_WORKER_CONTROL_MESSAGE_SIZE);
@@ -1218,6 +1218,7 @@ impl WorkerControlClient {
         }
         Ok(())
         }.await;
+        drop(status_guard);
         discoveries.abort_all();
         while discoveries.join_next().await.is_some() {}
         for (stop, _) in preview_stops.values() {
@@ -1313,6 +1314,10 @@ impl WorkerControlClient {
         if generation != 0 && self.session_generation.load(Ordering::Acquire) == generation {
             self.recovered_generation.store(generation, Ordering::Release);
         }
+    }
+
+    pub fn ready_for_assignments(&self) -> bool {
+        *self.connection_status.borrow() && self.assignment_recovery_complete()
     }
 
     fn assignment_recovery_complete(&self) -> bool {
@@ -2086,16 +2091,19 @@ mod tests {
         let spec = specification(pipeline_id, 1);
         client.track_streaming_start(assignment_id, spec.clone()).unwrap();
         let mut connection = client.connection_status();
+        assert!(!client.ready_for_assignments());
         let session_client = client.clone();
         let task = tokio::spawn(async move { session_client.run_session().await });
         tokio::time::timeout(Duration::from_secs(3), connection.changed()).await.unwrap().unwrap();
         assert!(*connection.borrow());
+        assert!(!client.ready_for_assignments());
         assert!(tokio::time::timeout(Duration::from_millis(5500), received.recv()).await.is_err());
         assert_eq!(media.recoveries.load(Ordering::SeqCst), 0);
 
         client.reconcile_streaming_stop(assignment_id, &spec).await.unwrap();
         assert!(!client.pending_streaming.lock().unwrap().contains_key(&pipeline_id));
         client.confirm_assignment_recovery(client.assignment_recovery_generation());
+        assert!(client.ready_for_assignments());
         assert!(tokio::time::timeout(Duration::from_millis(750), received.recv()).await.is_err());
         assert!(!task.is_finished());
         assert_eq!(media.recoveries.load(Ordering::SeqCst), 0);
@@ -2822,14 +2830,22 @@ mod tests {
         )
         .with_assignment_recovery_gate();
         assert!(!client.assignment_recovery_complete());
+        assert!(!client.ready_for_assignments());
         client.session_generation.store(1, Ordering::Release);
+        client.connection_status.send_replace(true);
+        assert!(!client.ready_for_assignments());
         client.confirm_assignment_recovery(1);
         assert!(client.assignment_recovery_complete());
+        assert!(client.ready_for_assignments());
         client.session_generation.store(2, Ordering::Release);
         client.confirm_assignment_recovery(1);
         assert!(!client.assignment_recovery_complete());
+        assert!(!client.ready_for_assignments());
         client.confirm_assignment_recovery(2);
         assert!(client.assignment_recovery_complete());
+        assert!(client.ready_for_assignments());
+        client.connection_status.send_replace(false);
+        assert!(!client.ready_for_assignments());
     }
 
     #[tokio::test]
@@ -3226,6 +3242,7 @@ mod tests {
         let endpoint = format!("ws://{}/api/v1/workers/control", listener.local_addr().unwrap());
         let started = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&started);
+        let (close_control, close_requested) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut control = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -3249,6 +3266,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }).await.unwrap();
+            close_requested.await.unwrap();
             control.close(None).await.unwrap();
         });
         let finalizer = Arc::new(TestPreviewFinalizer::default());
@@ -3264,11 +3282,27 @@ mod tests {
             Arc::new(TestGenerationStore::default()),
             Arc::new(StalledMedia(started)),
         ).unwrap().with_preview_finalizer(finalizer.clone());
-        let error = tokio::time::timeout(Duration::from_secs(15), client.run_session())
-            .await.unwrap().unwrap_err();
+        let mut connection = client.connection_status();
+        let session_client = client.clone();
+        let session = tokio::spawn(async move { session_client.run_session().await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !*connection.borrow_and_update() {
+                connection.changed().await.unwrap();
+            }
+        }).await.expect("control session connects before shutdown");
+        close_control.send(()).unwrap();
+        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while *connection.borrow_and_update() {
+                connection.changed().await.unwrap();
+            }
+        }).await.expect("disconnect is reported before preview cleanup finishes");
+        assert!(!client.ready_for_assignments());
+        assert!(!session.is_finished());
+        let error = tokio::time::timeout(Duration::from_secs(15), session)
+            .await.unwrap().unwrap().unwrap_err();
         assert_eq!(error.code, "preview_fence_required");
         assert!(finalizer.0.lock().unwrap().is_empty());
-        server.await.unwrap();
     }
 
     #[tokio::test]

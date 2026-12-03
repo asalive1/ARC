@@ -627,6 +627,13 @@ runtime and its complete DLL/notice closure rather than copying the broad
 development plugin collection. The project's own license texts and final
 distribution review also remain open.
 
+GStreamer's official Windows MSVC build is another runtime candidate for
+review. It has not been tested with the ARC worker, and its plugin and DLL
+closure, notices, and distribution terms have not been approved; see the
+[licensing inventory](licensing.md). Do not treat the upstream installer as
+an ARC deployment package or assume that all bundled plugins meet the
+media-stack policy.
+
 An isolated Windows x64 runtime experiment used only the GStreamer core,
 WASAPI, RTP, RTP manager, UDP, audio converter, app and test-tone plugins.
 With a private plugin path, registry, scanner and DLL search path, the

@@ -107,6 +107,7 @@ impl From<sqlx::Error> for DraftValidationError {
 pub struct SourceRecord {
     pub id: Uuid,
     pub friendly_name: String,
+    pub automation_number: Option<String>,
     pub source_type: String,
     pub desired_state: String,
     pub current_revision: i64,
@@ -120,6 +121,7 @@ pub struct SourceRecord {
 pub struct DestinationRecord {
     pub id: Uuid,
     pub friendly_name: String,
+    pub automation_number: Option<String>,
     pub destination_type: String,
     pub desired_state: String,
     pub current_revision: i64,
@@ -144,19 +146,23 @@ pub async fn create_source_with_validation(
     configuration: Value,
     validate_on_save: bool,
 ) -> Result<SourceRecord, sqlx::Error> {
-    let lifecycle = if validate_on_save { "validated" } else { "draft" };
+    let lifecycle = if validate_on_save {
+        "validated"
+    } else {
+        "draft"
+    };
     let id = Uuid::new_v4();
     let revision_id = Uuid::new_v4();
     let mut transaction = pool.begin().await?;
 
-    sqlx::query(
+    let automation_number = sqlx::query_scalar(
         "INSERT INTO sources (id, friendly_name, source_type, desired_state, current_revision) \
-         VALUES ($1, $2, $3, 'disabled', 1)",
+         VALUES ($1, $2, $3, 'disabled', 1) RETURNING automation_number",
     )
     .bind(id)
     .bind(friendly_name)
     .bind(source_type)
-    .execute(&mut *transaction)
+    .fetch_one(&mut *transaction)
     .await?;
 
     sqlx::query(
@@ -175,6 +181,7 @@ pub async fn create_source_with_validation(
     Ok(SourceRecord {
         id,
         friendly_name: friendly_name.to_owned(),
+        automation_number,
         source_type: source_type.to_owned(),
         desired_state: "disabled".to_owned(),
         current_revision: 1,
@@ -186,7 +193,7 @@ pub async fn create_source_with_validation(
 
 pub async fn list_sources(pool: &PgPool) -> Result<Vec<SourceRecord>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.id, s.friendly_name, s.source_type, s.desired_state, \
+        "SELECT s.id, s.friendly_name, s.automation_number, s.source_type, s.desired_state, \
          s.current_revision, r.id AS revision_id, r.lifecycle, r.configuration \
          FROM sources s \
          JOIN source_revisions r \
@@ -204,7 +211,15 @@ pub async fn update_source(
     source_type: &str,
     configuration: Value,
 ) -> Result<SourceRecord, ResourceUpdateError> {
-    update_source_with_validation(pool, source_id, friendly_name, source_type, configuration, false).await
+    update_source_with_validation(
+        pool,
+        source_id,
+        friendly_name,
+        source_type,
+        configuration,
+        false,
+    )
+    .await
 }
 
 pub async fn update_source_with_validation(
@@ -215,7 +230,11 @@ pub async fn update_source_with_validation(
     configuration: Value,
     validate_on_save: bool,
 ) -> Result<SourceRecord, ResourceUpdateError> {
-    let lifecycle = if validate_on_save { "validated" } else { "draft" };
+    let lifecycle = if validate_on_save {
+        "validated"
+    } else {
+        "draft"
+    };
     let mut transaction = pool.begin().await?;
     let desired_state = sqlx::query_scalar::<_, String>(
         "SELECT desired_state FROM sources WHERE id = $1 FOR UPDATE",
@@ -258,22 +277,23 @@ pub async fn update_source_with_validation(
     .execute(&mut *transaction)
     .await?;
 
-    sqlx::query(
+    let automation_number = sqlx::query_scalar(
         "UPDATE sources \
          SET friendly_name = $2, source_type = $3, current_revision = $4, updated_at = now() \
-         WHERE id = $1",
+         WHERE id = $1 RETURNING automation_number",
     )
     .bind(source_id)
     .bind(friendly_name)
     .bind(source_type)
     .bind(revision)
-    .execute(&mut *transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     transaction.commit().await?;
 
     Ok(SourceRecord {
         id: source_id,
         friendly_name: friendly_name.to_owned(),
+        automation_number,
         source_type: source_type.to_owned(),
         desired_state,
         current_revision: revision,
@@ -289,7 +309,7 @@ pub async fn validate_source_draft(
 ) -> Result<SourceRecord, DraftValidationError> {
     let mut transaction = pool.begin().await?;
     let mut source = sqlx::query_as::<_, SourceRecord>(
-        "SELECT s.id, s.friendly_name, s.source_type, s.desired_state, \
+        "SELECT s.id, s.friendly_name, s.automation_number, s.source_type, s.desired_state, \
          s.current_revision, r.id AS revision_id, r.lifecycle, r.configuration \
          FROM sources s \
          JOIN source_revisions r \
@@ -325,7 +345,8 @@ pub async fn create_destination(
     destination_type: &str,
     configuration: Value,
 ) -> Result<DestinationRecord, sqlx::Error> {
-    create_destination_with_validation(pool, friendly_name, destination_type, configuration, false).await
+    create_destination_with_validation(pool, friendly_name, destination_type, configuration, false)
+        .await
 }
 
 pub async fn create_destination_with_validation(
@@ -335,20 +356,24 @@ pub async fn create_destination_with_validation(
     configuration: Value,
     validate_on_save: bool,
 ) -> Result<DestinationRecord, sqlx::Error> {
-    let lifecycle = if validate_on_save { "validated" } else { "draft" };
+    let lifecycle = if validate_on_save {
+        "validated"
+    } else {
+        "draft"
+    };
     let id = Uuid::new_v4();
     let revision_id = Uuid::new_v4();
     let mut transaction = pool.begin().await?;
 
-    sqlx::query(
+    let automation_number = sqlx::query_scalar(
         "INSERT INTO destinations \
          (id, friendly_name, destination_type, desired_state, current_revision) \
-         VALUES ($1, $2, $3, 'disabled', 1)",
+         VALUES ($1, $2, $3, 'disabled', 1) RETURNING automation_number",
     )
     .bind(id)
     .bind(friendly_name)
     .bind(destination_type)
-    .execute(&mut *transaction)
+    .fetch_one(&mut *transaction)
     .await?;
 
     sqlx::query(
@@ -368,6 +393,7 @@ pub async fn create_destination_with_validation(
     Ok(DestinationRecord {
         id,
         friendly_name: friendly_name.to_owned(),
+        automation_number,
         destination_type: destination_type.to_owned(),
         desired_state: "disabled".to_owned(),
         current_revision: 1,
@@ -379,7 +405,7 @@ pub async fn create_destination_with_validation(
 
 pub async fn list_destinations(pool: &PgPool) -> Result<Vec<DestinationRecord>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.id, d.friendly_name, d.destination_type, d.desired_state, \
+        "SELECT d.id, d.friendly_name, d.automation_number, d.destination_type, d.desired_state, \
          d.current_revision, r.id AS revision_id, r.lifecycle, r.configuration \
          FROM destinations d \
          JOIN destination_revisions r \
@@ -397,7 +423,15 @@ pub async fn update_destination(
     destination_type: &str,
     configuration: Value,
 ) -> Result<DestinationRecord, ResourceUpdateError> {
-    update_destination_with_validation(pool, destination_id, friendly_name, destination_type, configuration, false).await
+    update_destination_with_validation(
+        pool,
+        destination_id,
+        friendly_name,
+        destination_type,
+        configuration,
+        false,
+    )
+    .await
 }
 
 pub async fn update_destination_with_validation(
@@ -408,7 +442,11 @@ pub async fn update_destination_with_validation(
     configuration: Value,
     validate_on_save: bool,
 ) -> Result<DestinationRecord, ResourceUpdateError> {
-    let lifecycle = if validate_on_save { "validated" } else { "draft" };
+    let lifecycle = if validate_on_save {
+        "validated"
+    } else {
+        "draft"
+    };
     let mut transaction = pool.begin().await?;
     let desired_state = sqlx::query_scalar::<_, String>(
         "SELECT desired_state FROM destinations WHERE id = $1 FOR UPDATE",
@@ -443,22 +481,23 @@ pub async fn update_destination_with_validation(
     .execute(&mut *transaction)
     .await?;
 
-    sqlx::query(
+    let automation_number = sqlx::query_scalar(
         "UPDATE destinations \
          SET friendly_name = $2, destination_type = $3, current_revision = $4, updated_at = now() \
-         WHERE id = $1",
+         WHERE id = $1 RETURNING automation_number",
     )
     .bind(destination_id)
     .bind(friendly_name)
     .bind(destination_type)
     .bind(revision)
-    .execute(&mut *transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     transaction.commit().await?;
 
     Ok(DestinationRecord {
         id: destination_id,
         friendly_name: friendly_name.to_owned(),
+        automation_number,
         destination_type: destination_type.to_owned(),
         desired_state,
         current_revision: revision,
@@ -474,7 +513,7 @@ pub async fn validate_destination_draft(
 ) -> Result<DestinationRecord, DraftValidationError> {
     let mut transaction = pool.begin().await?;
     let mut destination = sqlx::query_as::<_, DestinationRecord>(
-        "SELECT d.id, d.friendly_name, d.destination_type, d.desired_state, \
+        "SELECT d.id, d.friendly_name, d.automation_number, d.destination_type, d.desired_state, \
          d.current_revision, r.id AS revision_id, r.lifecycle, r.configuration \
          FROM destinations d \
          JOIN destination_revisions r \
@@ -563,6 +602,34 @@ mod tests {
         assert_eq!(source.current_revision, 1);
         assert_eq!(source.lifecycle, "draft");
         assert_eq!(source.configuration, source_configuration);
+        let concurrent_name_a = format!("concurrent-a-{suffix}");
+        let concurrent_name_b = format!("concurrent-b-{suffix}");
+        let (concurrent_a, concurrent_b) = tokio::join!(
+            create_source(
+                &pool,
+                &concurrent_name_a,
+                "rtp_l16",
+                source_configuration.clone()
+            ),
+            create_source(
+                &pool,
+                &concurrent_name_b,
+                "rtp_l16",
+                source_configuration.clone()
+            ),
+        );
+        let concurrent_a = concurrent_a.unwrap();
+        let concurrent_b = concurrent_b.unwrap();
+        assert!(concurrent_a.automation_number.is_some());
+        assert_ne!(
+            concurrent_a.automation_number,
+            concurrent_b.automation_number
+        );
+        sqlx::query("DELETE FROM sources WHERE id = ANY($1)")
+            .bind(vec![concurrent_a.id, concurrent_b.id])
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(list_sources(&pool)
             .await
             .expect("sources can be listed")
@@ -597,6 +664,8 @@ mod tests {
         .await
         .expect("editing a source creates a new revision");
         assert_eq!(updated_source.id, source.id);
+        assert!(source.automation_number.is_some());
+        assert_eq!(updated_source.automation_number, source.automation_number);
         assert_eq!(updated_source.friendly_name, "Updated RTP source");
         assert_eq!(updated_source.desired_state, "disabled");
         assert_eq!(updated_source.current_revision, 2);
@@ -677,6 +746,11 @@ mod tests {
         .await
         .expect("editing a destination creates a new revision");
         assert_eq!(updated_destination.id, destination.id);
+        assert!(destination.automation_number.is_some());
+        assert_eq!(
+            updated_destination.automation_number,
+            destination.automation_number
+        );
         assert_eq!(updated_destination.friendly_name, "Updated RTP destination");
         assert_eq!(updated_destination.desired_state, "disabled");
         assert_eq!(updated_destination.current_revision, 2);
@@ -722,5 +796,121 @@ mod tests {
             .execute(&pool)
             .await
             .expect("test destination and its revisions are removed");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL DATABASE_URL"]
+    async fn automation_numbers_backfill_preserves_order_and_allocates_without_reuse() {
+        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let schema = format!("numbers_{}", Uuid::new_v4().simple());
+        sqlx::raw_sql(&format!(
+            "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for migration in crate::postgres::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 20)
+        {
+            sqlx::raw_sql(&migration.sql)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let reserved = Uuid::new_v4();
+        sqlx::query("INSERT INTO sources (id, friendly_name, source_type, desired_state, current_revision, created_at, automation_number) VALUES \
+            ($1,'Z first','rtp_l16','disabled',1,'2020-01-01',NULL), \
+            ($2,'A second','rtp_l16','disabled',1,'2020-01-02',NULL), \
+            ($3,'Reserved','rtp_l16','disabled',1,'2019-01-01','0002')")
+            .bind(first).bind(second).bind(reserved).execute(&mut *tx).await.unwrap();
+        let destination = Uuid::new_v4();
+        sqlx::query("INSERT INTO destinations (id, friendly_name, destination_type, desired_state, current_revision) \
+            VALUES ($1,'Output','rtp_l16','disabled',1)")
+            .bind(destination).execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO source_revisions (id,source_id,revision,lifecycle,configuration) \
+            SELECT gen_random_uuid(),id,1,'draft','{}'::jsonb FROM sources; \
+            INSERT INTO destination_revisions (id,destination_id,revision,lifecycle,configuration) \
+            SELECT gen_random_uuid(),id,1,'draft','{}'::jsonb FROM destinations; \
+            SET CONSTRAINTS ALL IMMEDIATE",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../database/migrations/0020_automation_numbers.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (id, expected) in [(first, "1"), (second, "3"), (reserved, "0002")] {
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT automation_number FROM sources WHERE id=$1"
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT automation_number FROM destinations WHERE id=$1"
+            )
+            .bind(destination)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+            "1"
+        );
+        let new_id = Uuid::new_v4();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "INSERT INTO sources \
+            (id,friendly_name,source_type,desired_state,current_revision) \
+            VALUES ($1,'New','rtp_l16','disabled',1) RETURNING automation_number"
+            )
+            .bind(new_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+            "4"
+        );
+        sqlx::query("DELETE FROM sources WHERE id=$1")
+            .bind(new_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "INSERT INTO sources \
+            (id,friendly_name,source_type,desired_state,current_revision) \
+            VALUES ($1,'Next','rtp_l16','disabled',1) RETURNING automation_number"
+            )
+            .bind(new_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+            "5"
+        );
+        let duplicate = sqlx::query("UPDATE sources SET automation_number='02' WHERE id=$1")
+            .bind(new_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert!(duplicate.as_database_error().unwrap().is_unique_violation());
+        tx.rollback().await.unwrap();
     }
 }

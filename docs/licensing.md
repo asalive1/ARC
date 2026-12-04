@@ -14,16 +14,59 @@ deployment images change. Record what was added, removed, or changed, and
 distinguish planned components from those actually shipped. Refresh the
 full-graph inventory and release review when the dependency closure changes.
 
+The 2026-12-04 experimental test deployment now uses
+`arc-phase45-api:20261204`, `arc-phase45-ui:20261204` and
+`arc-phase45-worker:20261204a`; earlier source-only/no-image-change milestone
+notes below are historical. The API build stage is explicitly Bookworm to
+match its runtime's glibc family. No Rust/npm manifest dependency was added.
+The worker's selected plugin allowlist now includes HTTP/Soup, HLS, playback,
+typefind functions, GIO, MPEG-TS muxing, multifile, voaacenc, Shout, LAME and
+Ogg. Packaged factory inspection reports LGPL for the selected plugin modules;
+the existing AAC-decoder-only, GPL/nonfree-disabled FFmpeg build remains.
+No GPL FAAD or broad codec plugin bundle is copied into the runtime.
+
+Additional runtime packages include `libmp3lame0` 3.100-6, `libogg0` 1.3.5-3,
+`libshout3` 2.4.6-1+b1, `libsoup-3.0-0` 3.2.3-0+deb12u2 and
+`libvo-aacenc0` 0.1.3-2. The selected adaptive-demux and URI-downloader support
+libraries are copied alongside the existing MPEG-TS/codec-parser libraries.
+Base/good/bad plugin copyright notices now accompany the existing gst-libav
+notice and exact patched FFmpeg source archive. Installed runtime packages
+retain their distribution notices. Factory metadata, notice inclusion and
+successful packaged HLS encoding/HTTP playback are engineering evidence, not
+full transitive-license, corresponding-source/SBOM or redistribution approval.
+
 The source-tree HLS idle-start lifecycle adds worker-control protocol 3 but
 changes no dependency manifests, production plugin selection or deployed
 images. Its disposable generated-media tests use the previously documented
 HLS/HTTP test stack; production packaging and license closure remain open.
 
+The initial source-tree automation TCP listener, administrator key APIs and
+command audits reuse existing Tokio, Axum, PostgreSQL/SQLx, Rand, Base64,
+SHA-256, Chrono and Serde dependencies. No manifest, native plugin or deployed
+image changes are introduced by this slice. Its disposable real-RTP acceptance
+uses the already-listed GStreamer runtime and PostgreSQL test image; it does
+not approve a new release or close existing packaging/license gates.
+
+The experimental output-ownership migration and worker wrapper reuse the existing
+PostgreSQL/SQLx, Tokio and Rust dependency graph. They add no dependency manifests,
+native plugins or distributed/deployed images; ownership tests use an isolated
+PostgreSQL 16 fixture and the existing developer build image.
+
+The real-output ownership tests add SQLx as an `arc-worker` dev-dependency,
+reusing the existing locked workspace package. This changes the lockfile's
+worker dependency list but adds no registry packages or production dependency
+versions. The normal Windows worker/diagnostic graph and selected native runtime
+are unchanged; the delivered diagnostic's earlier lockfile hash is build
+provenance, not the hash of the current working lockfile. Missing RTP plugins
+were restored from distribution Good/Base bundles only in disposable test
+containers; those images are not shipped.
+
 The Windows x86-64 developer build used an isolated MSYS2 UCRT64 toolchain
 and broad GStreamer 1.28.9 Base/Good/Bad test packages. The native WASAPI
 plugin reports LGPL in its metadata; this is not a review of its transitive
 DLLs or the broad package collection. No Windows runtime or plugin bundle is
-approved or distributed. A release must inventory the exact selected DLLs,
+approved for release. A local-only experimental audio diagnostic was prepared
+for operator testing, not redistribution. A release must inventory the exact selected DLLs,
 plugins, dependencies, licenses, and notices and satisfy the existing
 media-stack GPL/AGPL exclusion before packaging.
 
@@ -72,15 +115,77 @@ ARC runtime. Recursive PE import inspection of selected core, WASAPI, RTP,
 RTP manager, UDP, audio converter and app plugins and the plugin scanner did
 not reach that DLL. It did reach `intl-8.dll` and other third-party DLLs;
 their exact binaries, provenance, licenses and notices remain unreviewed.
-Static imports do not capture dynamic loading, Windows runtime prerequisites,
-or the ARC worker's dependencies.
+Static imports do not capture dynamic loading or Windows runtime prerequisites.
+
+The Cerbero 1.26.11 tag's
+[GLib recipe](https://github.com/GStreamer/cerbero/blob/1.26.11/recipes/glib.recipe)
+depends on `proxy-libintl` on Windows. The corresponding
+[proxy-libintl recipe](https://github.com/GStreamer/cerbero/blob/1.26.11/recipes/proxy-libintl.recipe)
+identifies version 0.4, an LGPL-2.0-or-later license, a source checksum, and a
+local patch. The extracted `intl-8.dll` has SHA-256
+`3e754c4e378f6a4e44268233dcf18dd68d2ef05e8edc1670f28ffa64ff0e0bf7`
+and embeds a debug-symbol path under `proxy-libintl-0.4`. That strengthens
+the identification, but does not independently verify every binary component
+or build option. Notices and the remaining dependency review are still required.
+The selected RTP/WASAPI candidate's other third-party DLLs also embed Cerbero
+build paths identifying libffi 3.2.9999, GLib 2.80.5, ORC 0.4.41, PCRE2
+10.42 and zlib 1.3.1. The 1.26.11 recipes identify their respective licenses
+as MIT, LGPL-2.0-or-later, BSD-3-Clause, BSD-3-Clause and zlib. Embedded paths
+and recipe metadata are evidence, not a substitute for reviewing the exact
+binary contents, dynamic loading, source obligations and notices.
+With the same isolated plugin selection, `gst-inspect-1.0` reports `LGPL`
+for coreelements, app, audioconvert, audioresample, rtp, rtpmanager, udp and
+wasapi. Plugin metadata alone does not establish transitive licensing.
 
 On Windows, an isolated copy of those plugins plus test-only inspection,
 launcher and tone-generator components exposed `wasapisink` and completed a
 generated RTP L16 pay/depay audio graph to `fakesink`. The plugin search was
-restricted to that copy and `shout2send` was unavailable. This did not build
-or run the ARC worker, open WASAPI hardware, establish the complete dynamic
-dependency closure, or approve any package for deployment.
+restricted to that copy and `shout2send` was unavailable.
+
+An isolated Linux cross-build using `cargo-xwin` 0.24.2 and LLVM built the
+source-tree worker for `x86_64-pc-windows-msvc` against the official 1.26.11
+development MSI, whose SHA-256 matched the upstream checksum
+(`af0a0720692052aaf5fb0cf2847ef34a87016ef0f914328d516f049e6c86f587`).
+The worker and a narrow RTP/WASAPI plugin selection had 27 files in their
+recursive non-system PE import closure, including `intl-8.dll` but not
+`libgcc_s_seh-1.dll`. On a Windows host, that worker initialized GStreamer
+with a private plugin path and reached the deliberately invalid database URL
+without connecting to a database. This is a startup probe, not a complete
+media test. Dynamic dependencies, Windows prerequisites, provenance and
+notices remain unreviewed; no WASAPI hardware was opened and no package is
+approved for deployment.
+The updated source tree, including L24-to-WASAPI, was subsequently cross-built
+against the same MSVC runtime. On Windows, its endpoint graph test and the
+L16 and L24 PCM conversion tests passed with a private plugin path and fatal
+GStreamer criticals. These tests did not open an audio device.
+
+The 2026-12-03 experimental Windows worker installer uses the same verified
+official MSVC runtime/development artifacts, not the broad MSI/MSYS2 runtime
+bundles. Its selected eight-plugin payload has 28 native PE files in the
+recursive static import closure, with no GCC runtime import. The worker-specific
+Windows normal/build Rust inventory covers 230 packages and includes available
+upstream license/notice files for each. It is conservative, not an executable
+SBOM. Native graph/PCM, ownership/cleanup and isolated TLS controller RTP
+lifecycle tests pass; startup module sampling sees only the selected package
+and Windows system modules. Sampling, hashes and upstream notice collection do
+not establish complete dynamic loading, exact corresponding-source obligations
+or release approval. The installer remains local-only and non-redistributable;
+see [worker candidate notices](../scripts/windows-worker/THIRD-PARTY-NOTICES.txt).
+Sampling loaded modules during the L24 PCM test found only the selected
+candidate directory and Windows system directories. Sampling is not a
+complete dynamic-dependency audit and does not cover hardware, network or
+other media paths.
+The standalone diagnostic's Windows-target Rust normal/build dependency
+metadata was inventoried separately in the
+[dependency license inventory](dependency-license-inventory.md#windows-audio-diagnostic-candidate).
+The operator-approved local test package contains a selected MSVC runtime,
+the identified Rust and selected runtime notice files, and file hashes.
+Its static import closure did not include `libgcc_s_seh-1.dll`; this does
+not complete dynamic-dependency, binary or notice review.
+The diagnostic's float-only WASAPI output correction adds a second use of
+the already-selected `audioconvert` element after the 16-bit PCM stage. It
+adds no dependencies or runtime plugins; the local diagnostic executable
+and its hash inventory were refreshed.
 
 The 2026-12-02 validation-fix rollout uses
 `arc-validation-inputs-{api,ui}:20261202` and
@@ -133,7 +238,9 @@ production dependency. Debian identifies that external test server as GPL-2;
 do not include it in the production media-stack allowlist or treat the broad
 test container as distributable worker packaging. The GitHub Actions Rust
 test runner also installs the distribution `icecast2` package solely for
-loopback integration tests; it is not included in production images.
+loopback integration tests; it is not included in production images. The
+additional CI media and metadata tests use the same test-only server and
+distribution plugin packages; they add no production dependencies.
 The evaluated MPL-2.0
 `gst-plugin-icecast` 0.15.4 was not selected: its credential handling does not
 support all valid passwords. The user chose to defer AAC publishing rather
@@ -151,12 +258,14 @@ private rollout backup. This is not a full release license or notice review.
 
 ## ARC's own code
 
-The Rust workspace declares `MIT OR Apache-2.0` in `Cargo.toml`. This is a
-package metadata declaration, not a third-party license or evidence of
-release approval. The repository currently has no root license text; the
-project owner should confirm the intended product license and include the
-appropriate license and copyright notices before distributing ARC. The UI
-package is marked private and does not declare a separate license.
+The Rust workspace declares `MIT OR Apache-2.0` in `Cargo.toml`. The project
+owner confirmed that this is the intended ARC project license. It is not a
+third-party license or evidence of release approval. The repository currently
+includes [MIT](../LICENSE-MIT) and [Apache-2.0](../LICENSE-APACHE) license
+texts; the owner confirmed the copyright notice `Copyright (c) 2026
+POC-Rockstar`. Release packages must include the applicable license texts and
+notices. The UI package is marked private and does not declare a separate
+license.
 
 ## Current direct dependencies
 

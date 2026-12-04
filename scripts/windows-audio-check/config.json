@@ -1,0 +1,13 @@
+{
+  "source": {
+    "kind": "rtp_l24",
+    "bindAddress": "REPLACE_WITH_RTP_ADDRESS",
+    "port": 5004,
+    "payloadType": 96
+  },
+  "destination": {
+    "kind": "wasapi_l16",
+    "device": "REPLACE_WITH_ENDPOINT_ID"
+  },
+  "durationSeconds": 60
+}

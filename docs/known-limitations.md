@@ -1,8 +1,22 @@
 # Known Limitations
 
-**Status:** Updated 2026-12-02 for the experimental validation-fix deployment.
+**Status:** Updated 2026-12-04 for the experimental Phase 4/5 test deployment.
+
+The approved Linux test server now runs the Phase 4 transport candidate and
+Phase 5 TCP route listener; see the current [deployment evidence](deployment.md#current-phase-45-test-server-rollout-2026-12-04).
+Earlier source-only notes below describe their original engineering milestones,
+not the current Linux test-server packaging. They do not establish Windows
+fleet, physical endpoint, long-soak or release/license acceptance.
 
 ## External acceptance still open
+
+- The automation TCP route listener is enabled only on the approved test server
+  at `192.168.50.155:9995`; it remains disabled by default elsewhere. Actual TCP
+  replacement/restoration and removal of temporary verification IP access pass.
+  Private plaintext exposes keys
+  and permits replay. Native TLS, live sender/network acceptance, GPO execution,
+  key-management UI and linked rotation metadata remain open. GPO syntax is
+  parsed but explicitly rejected, never reported as executed.
 
 - Native ALSA hardware, RTP/SRT and physical destination soak evidence remain
   operator-owned acceptance tasks.
@@ -35,13 +49,14 @@
   until real audio arrives or the operator stops it; protocol 3 reports actual
   readiness with session/generation fencing. Single/shared delayed audio,
   pending Stop, short-gap recovery and failed-output isolation are tested.
-  With the Debian GStreamer 1.22.0 test plugins, an unwritable HLS fragment
-  can emit a data-before-segment warning and a `gst_segment_to_running_time`
-  critical; the same failure also reproduced with Debian GStreamer 1.26.2.
-  The failure reproduces in a standalone GStreamer graph
-  without ARC; `G_DEBUG=fatal-criticals` terminates the process. This
-  failure path is not yet resolved, and passing the isolation test without
-  fatal diagnostics does not establish warning-free or crash-safe operation.
+  ARC now enables muxer reset for HLS outputs. The API failure and sibling
+  isolation test passes with `G_DEBUG=fatal-criticals` on GStreamer 1.22
+  and 1.28; without muxer reset, the 1.28 test aborts on a
+  `gst_segment_to_running_time` critical. Independent and shared playback,
+  rollover, delayed audio and gap tests also pass with fatal criticals on
+  both versions. Standalone GStreamer 1.28 failure probes still sometimes
+  report a separate element-disposal critical, so these results do not prove
+  all failure or shutdown paths safe.
   WAN/long-loss/web-server recovery and soak acceptance remain open.
   API and worker require a coordinated protocol upgrade. HLS writes worker-local files, not an HTTP
   endpoint; use a writable directory and separate web server. Segment paths
@@ -58,22 +73,61 @@
   transient Icecast connection errors are source-only. Retry scheduling pauses
   when the worker control session is disconnected and restarts its delay on
   reconnect; an already-running recovery may still finish. Cross-platform
-  durable output ownership is designed but not implemented. Recognized Shout
+  durable output ownership now has an opt-in PostgreSQL adapter and media
+  wrapper, with claim-store/mocked-media tests, including a separate child
+  process losing its database connection and then exiting. It is disabled by
+  default and not deployed. Live controller/native integration, real Icecast
+  in-flight recovery under database loss, and Windows/cross-host operator
+  recovery remain open. Migration
+  0018 provides opt-in fleet enrollment enforcement and Linux independent
+  process-evidence recovery; both still require coordinated operator exclusion
+  of unfenced publishers. Two isolated real-RTP publisher tests pass with
+  fatal criticals through actual database connection partitions, pause, Stop,
+  replacement and crash; the process-evidence variant also verifies safe
+  reclaim/resumed audio after proven exit. Without usable process evidence,
+  a restart with held claims is deliberately blocked. Independent
+  pipelines and shared branches retain their media objects when error or
+  startup cleanup cannot confirm Null, reject a restart, and report cleanup
+  failure until cleanup succeeds. Shared cleanup is retried during observation
+  or recovery without intentionally stopping healthy sibling outputs.
+  This local safeguard is not an output ownership fence. Recognized Shout
   login and unrecognized failures are terminal.
   A 401 during the Shout protocol probe can instead appear as a retryable socket
   error, so terminal authentication handling is not guaranteed for all servers
-  or proxies. Reconnect reconciliation no longer restarts a durably Failed
+  or proxies. On Ubuntu 26.04, GStreamer 1.28.2/libshout 2.4.6 can stall
+  during title metadata negotiation with Icecast 2.5.0 using the default
+  test-server configuration. The isolated test succeeds with
+  mount-specific source credentials and an Icecast `Connection: close`
+  response header, and checks that title metadata reaches the server after
+  startup and reconnect. This is a server-side compatibility workaround,
+  not a fix for arbitrary Icecast servers or proxies; the same configured
+  test also passes on Ubuntu 24.04/Icecast 2.4.4. A separate real-Icecast
+  media test using the default fixture configuration hung on Ubuntu 26.04;
+  that test run also emitted GStreamer element-disposal criticals. With the
+  configured fixture, four media tests pass with fatal criticals on GStreamer
+  1.22 and 1.28, including MP3 title delivery on same-mount restart. CI runs
+  those tests with a timeout. This does not resolve the default-server stall.
+  On 2026-12-03 the operator accepted mount-specific source credentials plus
+  the `Connection: close` profile as the Phase 4 MP3/Ogg-Opus compatibility
+  target; default/arbitrary servers and proxies remain outside that target.
+  Three configured media tests and the real API/worker/PostgreSQL
+  recovery/Stop integration passed on GStreamer 1.22/Icecast 2.4.4. Live
+  endpoint and soak acceptance are still required.
+  Reconnect reconciliation no longer restarts a durably Failed
   streaming assignment or clears an existing recovery failure. Streaming
   status and retries wait for assignment reconciliation, which also removes
   stopped streams from tracking only after successful local Stop. This does
-  not implement disconnected output ownership. A recovering worker also
+  not by itself implement disconnected output ownership; that requires the
+  separately enabled experimental wrapper above. A recovering worker also
   remains unavailable for new placement until the current control session's
   assignment reconciliation succeeds. An isolated
   PostgreSQL/API/GStreamer reconnect test verifies that actual HLS readiness
   remains gated until assignment recovery is confirmed. No new
   publishing plugins or images have been packaged/deployed. Live metadata,
   WAN/server outage and soak acceptance remain open.
-  RTP L16 to ALSA/WASAPI now converts network-order PCM to S16LE and requires
+  RTP L16 to ALSA/WASAPI and RTP L24 to WASAPI convert network-order PCM to
+  S16LE (reducing L24 to 16 bits); WASAPI then adapts to the device's native
+  sample format, including float-only outputs. These paths require
   the matching Linux/ALSA or Windows/WASAPI worker and backend. Isolated
   source-tree tests check PCM bytes in single/shared graphs and the ALSA
   software `null` sink; these do not prove physical-device or Windows WASAPI
@@ -84,8 +138,24 @@
   and reviewed packaging remain open; these changes are not deployed.
   The worker builds natively on Windows x86-64 and parses real WASAPI sink
   graphs without opening hardware. The source-tree UI now edits WASAPI endpoint
-  IDs independently of input devices. No Windows runtime package, compatible
-  live protocol-3 API, or Windows process fencing exists yet.
+  IDs independently of input devices. An operator-approved local-only
+  experimental diagnostic package is available; on 2026-12-03 the operator
+  confirmed clean RTP L24 playback through Dante DVS Transmit 1-2 for about
+  one minute, followed by the configured 60-second Stop. A separate approved
+  hour-long diagnostic ran for 3,600.15 seconds with operator-confirmed clean
+  continuous audio; its harness did not capture the native exit code, so that
+  automated assertion is not passed. An isolated current Windows worker
+  passes trusted WSS/PostgreSQL TLS controller Take, explicit replacement,
+  stale rejection, reconnect and Unroute tests with measured exclusive RTP
+  payloads and complete claim release. Its approved 120.35-second physical
+  RTP L24-to-Dante WASAPI Take/Unroute test also passed, with operator-confirmed
+  clean audio and Stop, a Stopped assignment and zero durable claims.
+  Other native hardware and wider live transport acceptance remain open.
+  Its experimental installer does not
+  connect or start audio. A separate ownership-lock domain prevents controller
+  acknowledgement deadlocks; unstarted replacement cleanup cannot clear the
+  previous publisher's claim. No approved production Windows runtime
+  package, compatible live protocol-3 API, or Windows process fencing exists yet.
 - The deployed validation-fix candidate adds compact input rows, top-bar page
   headings, input-header preview buttons in both grids, and automatic
   configuration validation on UI save. Worker assignment diagnostics move to

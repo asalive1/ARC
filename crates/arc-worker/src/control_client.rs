@@ -3489,6 +3489,7 @@ mod tests {
                 signal_generators: BTreeSet::new(),
                 audio_backends: BTreeSet::new(),
                 hardware_acceleration: BTreeSet::new(),
+                media_paths: BTreeSet::new(),
                 platform: None,
                 architecture: None,
                 capacity_units: 1,
@@ -3497,6 +3498,21 @@ mod tests {
             },
             configuration: serde_json::json!({}),
         }
+    }
+
+    #[test]
+    fn legacy_worker_and_pipeline_data_accept_missing_media_paths() {
+        let capabilities = arc_domain::WorkerCapabilities::default();
+        let json = serde_json::to_value(&capabilities).unwrap();
+        assert!(json.get("mediaPaths").is_none());
+        let restored: arc_domain::WorkerCapabilities = serde_json::from_value(json).unwrap();
+        assert!(restored.media_paths.is_empty());
+
+        let spec = specification(Uuid::new_v4(), 1);
+        let json = serde_json::to_value(&spec).unwrap();
+        assert!(json["requirements"].get("mediaPaths").is_none());
+        let restored: PipelineSpecification = serde_json::from_value(json).unwrap();
+        assert!(restored.requirements.media_paths.is_empty());
     }
 
     fn command(

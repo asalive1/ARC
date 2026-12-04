@@ -58,6 +58,7 @@ import {
   fetchCapacityRequest,
   fetchRoutes,
   fetchSources,
+  setAutomationNumber,
   loginAdmin,
   logoutAdmin,
   planRoute,
@@ -1358,6 +1359,8 @@ function WorkspaceApp({
                 <>
                 <ResourceWorkspace
                   kind="input"
+                  apiBaseUrl={apiBaseUrl}
+                  onNumberSaved={async () => { await queryClient.invalidateQueries({ queryKey: ["sources"] }); }}
                   loading={sources.isLoading}
                   error={sources.isError ? sources.error.message : ""}
                   records={sources.data ?? []}
@@ -1552,6 +1555,8 @@ function WorkspaceApp({
               {section === "outputs" && (
                 <ResourceWorkspace
                   kind="output"
+                  apiBaseUrl={apiBaseUrl}
+                  onNumberSaved={async () => { await queryClient.invalidateQueries({ queryKey: ["destinations"] }); }}
                   loading={destinations.isLoading}
                   error={destinations.isError ? destinations.error.message : ""}
                   records={destinations.data ?? []}
@@ -2529,7 +2534,10 @@ type ResourceWorkspaceProps =
       saving: boolean;
     };
 
-function ResourceWorkspace(props: ResourceWorkspaceProps) {
+function ResourceWorkspace(props: ResourceWorkspaceProps & {
+  apiBaseUrl: string;
+  onNumberSaved: () => Promise<void>;
+}) {
   const isInput = props.kind === "input";
   const label = isInput ? "Input" : "Output";
   const [creating, setCreating] = useState(false);
@@ -2593,7 +2601,8 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
         Saving does not test the connection or start audio.
         Active means the configuration is ready for routing, not that audio is
         flowing. Expand a row to edit or delete it. Resources in use
-        cannot be edited or deleted;
+        cannot have media configuration edited or be deleted.
+        Routing numbers can be changed without stopping audio;
         referenced resources cannot be deleted, including those retained in
         route history or salvos.
       </Alert>
@@ -2654,6 +2663,13 @@ function ResourceWorkspace(props: ResourceWorkspaceProps) {
                 <AccordionDetails>
                   {props.editingId === record.id && (
                     <Stack spacing={2}>
+                      <AutomationNumberEditor
+                        key={record.id}
+                        kind={props.kind}
+                        record={record}
+                        apiBaseUrl={props.apiBaseUrl}
+                        onSaved={props.onNumberSaved}
+                      />
                       {editor(record.desiredState !== "disabled")}
                       <Stack direction="row" spacing={1}>
                         {record.lifecycle === "draft" && (
@@ -3172,6 +3188,51 @@ export function DestinationFields(
   );
 }
 
+export function AutomationNumberEditor({
+  kind, record, apiBaseUrl = "", onSaved,
+}: {
+  kind: "input" | "output";
+  record: SourceRecord | DestinationRecord;
+  apiBaseUrl?: string;
+  onSaved: () => Promise<void>;
+}) {
+  const [number, setNumber] = useState(record.automationNumber ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => { setNumber(record.automationNumber ?? ""); }, [record.automationNumber]);
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    if (!/^[0-9]{1,100}$/.test(number)) {
+      setError("Enter a routing number containing 1-100 digits.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const updated = await setAutomationNumber(kind, record.id, record.automationNumber, number, apiBaseUrl);
+      setNumber(updated.automationNumber ?? "");
+      await onSaved();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      if (reason instanceof ApiRequestError && reason.status === 409) await onSaved();
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <Stack component="form" spacing={1} onSubmit={save} aria-label={`Routing number for ${record.friendlyName}`}>
+      <TextField label="Routing number" value={number}
+        onChange={(event) => setNumber(event.target.value)} required disabled={saving}
+        inputProps={{ inputMode: "numeric", pattern: "[0-9]{1,100}", maxLength: 100 }}
+        helperText="Stable automation ID, independent of display order. Changing it does not stop audio." />
+      {error && <Alert severity="error">{error}</Alert>}
+      <Button type="submit" variant="outlined" disabled={saving || number === record.automationNumber}>
+        {saving ? "Saving routing number..." : "Save routing number"}
+      </Button>
+    </Stack>
+  );
+}
+
 export function ResourceRow({
   record,
 }: {
@@ -3190,7 +3251,8 @@ export function ResourceRow({
       }}
     >
         <Typography variant="body2" sx={{ fontWeight: 600, border: 1, borderColor: "divider", borderRadius: 1, px: 1, py: 0.5, overflowWrap: "anywhere" }}>
-          {record.friendlyName}
+          {record.friendlyName} ({record.automationNumber == null
+            ? "Unassigned" : record.automationNumber.replace(/^0+(?=\d)/, "").padStart(3, "0")})
         </Typography>
         <Typography variant="caption" color="text.secondary">
           {record.configuration.kind} · Revision {record.currentRevision}

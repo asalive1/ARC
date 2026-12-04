@@ -44,13 +44,16 @@ RUN apt-get update \
         gstreamer1.0-libav \
     && mkdir -p /out/plugins /out/lib /out/doc \
     && cp /usr/share/doc/gstreamer1.0-libav/copyright /out/doc/gst-libav-copyright \
+    && for package in gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad; do \
+        cp "/usr/share/doc/${package}/copyright" "/out/doc/${package}-copyright"; \
+    done \
     && dpkg-query -W -f='${Package} ${Version}\n' gstreamer1.0-libav > /out/doc/gst-libav-version.txt \
-    && for plugin in libgstapp.so libgstaudioconvert.so libgstaudioresample.so libgstsrt.so libgstudp.so libgstrtp.so libgstrtpmanager.so libgstmpegtsdemux.so libgstopus.so libgstmpg123.so libgstaudioparsers.so libgstlibav.so; do \
+    && for plugin in libgstapp.so libgstaudioconvert.so libgstaudioresample.so libgstsrt.so libgstudp.so libgstrtp.so libgstrtpmanager.so libgstmpegtsdemux.so libgstopus.so libgstmpg123.so libgstaudioparsers.so libgstlibav.so libgstsoup.so libgsthls.so libgstplayback.so libgsttypefindfunctions.so libgstgio.so libgstmpegtsmux.so libgstmultifile.so libgstvoaacenc.so libgstshout2.so libgstlame.so libgstogg.so; do \
         source="$(find /usr/lib -type f -path "*/gstreamer-1.0/${plugin}" -print -quit)"; \
         test -n "$source"; \
         cp "$source" "/out/plugins/${plugin}"; \
     done \
-    && for library in libgstmpegts-1.0.so.0 libgstcodecparsers-1.0.so.0; do \
+    && for library in libgstmpegts-1.0.so.0 libgstcodecparsers-1.0.so.0 libgstadaptivedemux-1.0.so.0 libgsturidownloader-1.0.so.0; do \
         source="$(find /usr/lib -name "$library" -print -quit)"; \
         test -n "$source"; \
         cp -L "$source" "/out/lib/${library}"; \
@@ -66,6 +69,11 @@ RUN apt-get update \
         libgstreamer-plugins-base1.0-0 \
         libmpg123-0 \
         libopus0 \
+        libmp3lame0 \
+        libogg0 \
+        libshout3 \
+        libsoup-3.0-0 \
+        libvo-aacenc0 \
         libsrt1.5-gnutls \
     && rm -rf /var/lib/apt/lists/*
 
@@ -77,6 +85,7 @@ COPY --from=gst-required-plugins /out/plugins/ /usr/local/lib/gstreamer-1.0/
 COPY --from=gst-required-plugins /out/lib/ /usr/local/lib/
 RUN ldconfig
 ENV GST_REGISTRY=/tmp/gst-registry.bin \
-    GST_PLUGIN_PATH_1_0=/usr/local/lib/gstreamer-1.0
+    GST_PLUGIN_PATH_1_0=/usr/local/lib/gstreamer-1.0 \
+    XDG_CACHE_HOME=/tmp/arc-cache
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/arc-worker"]

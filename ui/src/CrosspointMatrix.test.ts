@@ -31,12 +31,12 @@ describe("destination outcome", () => {
 
 describe("Salvo matrix display", () => {
   const sources: SourceRecord[] = ["a", "b"].map((id) => ({
-    id, friendlyName: `Input ${id}`, sourceType: "alsa_l16",
+    id, friendlyName: `Input ${id}`, automationNumber: null, sourceType: "alsa_l16",
     desiredState: "enabled", currentRevision: 1, revisionId: `${id}-1`,
     lifecycle: "validated", configuration: { kind: "alsa_l16", device: "hw:1,0" },
   }));
   const destinations: DestinationRecord[] = [{
-    id: "x", friendlyName: "Output x", destinationType: "rtp_l16",
+    id: "x", friendlyName: "Output x", automationNumber: "1", destinationType: "rtp_l16",
     desiredState: "enabled", currentRevision: 1, revisionId: "x-1",
     lifecycle: "validated",
     configuration: { kind: "rtp_l16", address: "127.0.0.1", port: 5004, payloadType: 96 },

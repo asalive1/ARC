@@ -601,6 +601,9 @@ impl GstreamerMediaPipeline {
         if available(&["wasapisink", "audioconvert"]) {
             capabilities.destination_adapters.insert("wasapi_l16".to_owned());
             capabilities.audio_backends.insert("wasapi".to_owned());
+            if available(&["udpsrc", "rtpjitterbuffer", "rtpL24depay"]) {
+                capabilities.media_paths.insert(MediaPath::RtpL24ToWasapiL16.as_str().to_owned());
+            }
         }
         if available(&[
             "appsrc",
@@ -873,7 +876,9 @@ impl MediaPipeline for GstreamerMediaPipeline {
             None
         };
         let independent_pipeline = if shared.is_none() {
-            Some(parse_pipeline(&description)?)
+            let pipeline = parse_pipeline(&description)?;
+            configure_hls_output(&pipeline)?;
+            Some(pipeline)
         } else {
             None
         };
@@ -901,6 +906,14 @@ impl MediaPipeline for GstreamerMediaPipeline {
                     return Err(pipeline_error(
                         "pipeline_generation_conflict",
                         "one assignment generation cannot prepare different media graphs",
+                    ));
+                }
+                if (current.pipeline.is_some() || current.branch.is_some())
+                    && matches!(current.observed_state, PipelineObservedState::Failed)
+                {
+                    return Err(pipeline_error(
+                        "gstreamer_pipeline_stop_unconfirmed",
+                        "failed pipeline cleanup must be confirmed before preparation",
                     ));
                 }
                 if current.pipeline.is_some() || current.branch.is_some() {
@@ -964,6 +977,12 @@ impl MediaPipeline for GstreamerMediaPipeline {
                 "pipeline start does not match the prepared generation",
             ));
         }
+        if matches!(managed.observed_state, PipelineObservedState::Failed) {
+            return Err(pipeline_error(
+                "gstreamer_pipeline_stop_unconfirmed",
+                "failed pipeline must be cleaned up and prepared before starting",
+            ));
+        }
         if managed.source_identity.is_some() {
             return start_shared_pipeline(&mut state, pipeline_id);
         }
@@ -982,11 +1001,14 @@ impl MediaPipeline for GstreamerMediaPipeline {
         let ready = match activate_pipeline(&pipeline) {
             Ok(ready) => ready,
             Err(error) => {
-                if let Err(cleanup_error) = pipeline.set_state(gst::State::Null) {
-                    tracing::warn!(%cleanup_error, "failed to stop GStreamer pipeline after start failure");
-                }
                 managed.observed_state = PipelineObservedState::Failed;
                 managed.health_reasons = vec![error.message.clone()];
+                if let Err(cleanup_error) = stop_failed_pipeline(managed) {
+                    return Err(pipeline_error(
+                        cleanup_error.code,
+                        format!("{}; cleanup failed: {}", error.message, cleanup_error.message),
+                    ));
+                }
                 return Err(error);
             }
         };
@@ -1062,8 +1084,9 @@ impl MediaPipeline for GstreamerMediaPipeline {
             )
         })?;
         let source_identity = managed.source_identity;
-        let is_stopped = matches!(managed.observed_state, PipelineObservedState::Stopped);
-        if let Some(identity) = source_identity.filter(|_| !is_stopped) {
+        let needs_shared_observation = !matches!(managed.observed_state, PipelineObservedState::Stopped)
+            && !(matches!(managed.observed_state, PipelineObservedState::Failed) && managed.branch.is_none());
+        if let Some(identity) = source_identity.filter(|_| needs_shared_observation) {
             observe_shared_group(&mut state, identity)?;
         }
         let managed = state.pipelines.get_mut(&pipeline_id).ok_or_else(|| {
@@ -1073,13 +1096,12 @@ impl MediaPipeline for GstreamerMediaPipeline {
             )
         })?;
         if let Some(pipeline) = managed.pipeline.clone() {
-            if let Some(reason) = bus_error(&pipeline) {
-                if let Err(error) = pipeline.set_state(gst::State::Null) {
-                    tracing::warn!(%error, %pipeline_id, "failed to stop errored GStreamer pipeline");
-                }
-                managed.pipeline = None;
+            if matches!(managed.observed_state, PipelineObservedState::Failed) {
+                stop_failed_pipeline(managed)?;
+            } else if let Some(reason) = bus_error(&pipeline) {
                 managed.observed_state = PipelineObservedState::Failed;
                 managed.health_reasons = vec![reason];
+                stop_failed_pipeline(managed)?;
             } else {
                 let (state_change, state, pending) = pipeline.state(Some(gst::ClockTime::ZERO));
                 state_change.map_err(|error| {
@@ -1141,7 +1163,7 @@ impl MediaPipeline for GstreamerMediaPipeline {
     async fn recover_stream(&self, specification: &PipelineSpecification) -> PortResult<()> {
         {
             let mut state = self.lock_pipelines()?;
-            let managed = state.pipelines.get_mut(&specification.pipeline_id).ok_or_else(|| {
+            let mut managed = state.pipelines.remove(&specification.pipeline_id).ok_or_else(|| {
                 pipeline_error("pipeline_not_found", "pipeline has not been prepared on this worker")
             })?;
             if managed.generation != specification.assignment_generation
@@ -1150,14 +1172,24 @@ impl MediaPipeline for GstreamerMediaPipeline {
                     retryable_icecast_problem(problem.load(Ordering::Acquire))
                 })
             {
+                state.pipelines.insert(specification.pipeline_id, managed);
                 return Err(pipeline_error("stream_recovery_stale", "streaming recovery is no longer applicable"));
             }
-            if managed.source_identity.is_some() {
-                managed.branch = None;
+            let cleanup = if managed.source_identity.is_some() {
+                detach_shared_branch(&mut state, specification.pipeline_id, &mut managed)
             } else if let Some(pipeline) = managed.pipeline.as_ref() {
-                transition_pipeline(pipeline, gst::State::Null, "gstreamer_pipeline_stop_failed")?;
-                managed.pipeline = None;
+                transition_pipeline(pipeline, gst::State::Null, "gstreamer_pipeline_stop_failed")
+            } else {
+                Ok(())
+            };
+            if let Err(error) = cleanup {
+                state.pipelines.insert(specification.pipeline_id, managed);
+                return Err(error);
             }
+            managed.branch = None;
+            managed.tee_pad = None;
+            managed.pipeline = None;
+            state.pipelines.insert(specification.pipeline_id, managed);
         }
         self.prepare(specification).await?;
         let result = self.start(specification.pipeline_id, specification.assignment_generation).await;
@@ -1168,6 +1200,14 @@ impl MediaPipeline for GstreamerMediaPipeline {
         }
         result
     }
+}
+
+fn stop_failed_pipeline(managed: &mut ManagedPipeline) -> PortResult<()> {
+    if let Some(pipeline) = managed.pipeline.as_ref() {
+        transition_pipeline(pipeline, gst::State::Null, "gstreamer_pipeline_stop_failed")?;
+        managed.pipeline = None;
+    }
+    Ok(())
 }
 
 impl Drop for GstreamerMediaPipeline {
@@ -1337,6 +1377,7 @@ fn prepare_shared_pipeline(
         )
     })?;
     branch.set_property("name", format!("arc-branch-{pipeline_id}"));
+    configure_hls_output(&branch)?;
     let icecast_problem = install_icecast_problem_handler(&branch)?;
     let target = branch
         .by_name("preview_input")
@@ -1945,30 +1986,37 @@ fn start_shared_pipeline(state: &mut PipelineState, pipeline_id: Uuid) -> PortRe
             Ok(())
         }
     });
+    group.active_branches.insert(pipeline_id);
+    state.pipelines.get_mut(&pipeline_id).ok_or_else(|| {
+        pipeline_error(
+            "pipeline_not_prepared",
+            "pipeline state disappeared during branch activation",
+        )
+    })?.tee_pad = Some(tee_pad);
     if let Err(error) = activation {
-        let _ = branch.set_state(gst::State::Null);
-        let _ = tee_pad.unlink(&branch_sink);
-        group.tee.release_request_pad(&tee_pad);
-        let _ = group.pipeline.remove(&branch);
-        if was_empty {
-            if let Err(cleanup_error) = group.pipeline.set_state(gst::State::Null) {
-                tracing::warn!(%cleanup_error, "failed to stop shared source after branch start failure");
-            }
+        let mut managed = state.pipelines.remove(&pipeline_id).expect("activated branch exists");
+        managed.observed_state = PipelineObservedState::Failed;
+        managed.health_reasons = vec![error.message.clone()];
+        let cleanup = detach_shared_branch(state, pipeline_id, &mut managed);
+        if cleanup.is_ok() {
+            managed.branch = None;
+            managed.tee_pad = None;
         }
-        if let Some(managed) = state.pipelines.get_mut(&pipeline_id) {
-            managed.observed_state = PipelineObservedState::Failed;
-            managed.health_reasons = vec![error.message.clone()];
+        state.pipelines.insert(pipeline_id, managed);
+        if let Err(cleanup_error) = cleanup {
+            return Err(pipeline_error(
+                cleanup_error.code,
+                format!("{}; cleanup failed: {}", error.message, cleanup_error.message),
+            ));
         }
         return Err(error);
     }
-    group.active_branches.insert(pipeline_id);
     let managed = state.pipelines.get_mut(&pipeline_id).ok_or_else(|| {
         pipeline_error(
             "pipeline_not_prepared",
             "pipeline state disappeared during branch activation",
         )
     })?;
-    managed.tee_pad = Some(tee_pad);
     let (_, branch_state, _) = branch.state(Some(gst::ClockTime::ZERO));
     let ready = (branch.by_name("hls_output").is_none() || branch_state == gst::State::Playing)
         && icecast_output_ready(&branch)?.unwrap_or(true);
@@ -2041,19 +2089,36 @@ fn detach_shared_branch(
                 format!("GStreamer could not stop destination branch: {error}"),
             )
         })?;
-        tee_pad.unlink(&branch_sink).map_err(|error| {
+        let (change, state, _) = branch.state(Some(gst::ClockTime::from_seconds(
+            STATE_CHANGE_TIMEOUT.as_secs(),
+        )));
+        change.map_err(|error| {
             pipeline_error(
                 "gstreamer_pipeline_stop_failed",
-                format!("GStreamer could not unlink destination branch: {error}"),
+                format!("GStreamer failed while stopping destination branch: {error}"),
             )
         })?;
-        group.tee.release_request_pad(tee_pad);
+        if state != gst::State::Null {
+            return Err(pipeline_error(
+                "gstreamer_pipeline_stop_timeout",
+                format!("GStreamer destination branch reached {state:?} instead of Null"),
+            ));
+        }
+        if tee_pad.is_linked() {
+            tee_pad.unlink(&branch_sink).map_err(|error| {
+                pipeline_error(
+                    "gstreamer_pipeline_stop_failed",
+                    format!("GStreamer could not unlink destination branch: {error}"),
+                )
+            })?;
+        }
         group.pipeline.remove(branch).map_err(|error| {
             pipeline_error(
                 "gstreamer_pipeline_stop_failed",
                 format!("GStreamer could not remove destination branch: {error}"),
             )
         })?;
+        group.tee.release_request_pad(tee_pad);
         group.active_branches.remove(&pipeline_id);
         drop(stream_lock);
     }
@@ -2161,17 +2226,40 @@ fn observe_shared_group(
                 .unwrap_or_default(),
         };
         for branch_id in affected {
-            let Some(mut managed) = state.pipelines.remove(&branch_id) else {
-                continue;
-            };
-            managed.observed_state = PipelineObservedState::Failed;
-            managed.health_reasons = vec![reason.clone()];
-            if let Err(error) = detach_shared_branch(state, branch_id, &mut managed) {
-                state.pipelines.insert(branch_id, managed);
-                return Err(error);
+            if let Some(managed) = state.pipelines.get_mut(&branch_id)
+                .filter(|managed| !matches!(managed.observed_state, PipelineObservedState::Failed))
+            {
+                managed.observed_state = PipelineObservedState::Failed;
+                managed.health_reasons = vec![reason.clone()];
             }
-            state.pipelines.insert(branch_id, managed);
         }
+    }
+    let failed_branches: Vec<_> = state.pipelines.iter()
+        .filter(|(_, managed)| {
+            managed.source_identity == Some(identity)
+                && managed.branch.is_some()
+                && matches!(managed.observed_state, PipelineObservedState::Failed)
+        })
+        .map(|(pipeline_id, _)| *pipeline_id)
+        .collect();
+    let mut cleanup_error = None;
+    for pipeline_id in failed_branches {
+        let mut managed = state.pipelines.remove(&pipeline_id).expect("failed branch exists");
+        let cleanup = detach_shared_branch(state, pipeline_id, &mut managed);
+        if cleanup.is_ok() {
+            managed.branch = None;
+            managed.tee_pad = None;
+        }
+        state.pipelines.insert(pipeline_id, managed);
+        if let Err(error) = cleanup {
+            tracing::error!(%pipeline_id, code = error.code, message = %error.message, "failed to clean up shared output");
+            if cleanup_error.is_none() {
+                cleanup_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = cleanup_error {
+        return Err(error);
     }
     let group = state.source_groups.get(&identity).ok_or_else(|| {
         pipeline_error(
@@ -2279,6 +2367,30 @@ fn icecast_output_ready(bin: &impl IsA<gst::Bin>) -> PortResult<Option<bool>> {
     sink.property::<gst::Structure>("stats").get::<u64>("rendered")
         .map(|rendered| Some(rendered > 0))
         .map_err(|error| pipeline_error("gstreamer_pipeline_observation_failed", error.to_string()))
+}
+
+fn configure_hls_output(bin: &impl IsA<gst::Bin>) -> PortResult<()> {
+    let Some(sink) = bin.by_name("hls_output") else {
+        return Ok(());
+    };
+    let sink = sink.downcast::<gst::Bin>().map_err(|_| {
+        pipeline_error("gstreamer_pipeline_prepare_failed", "HLS output is not a bin")
+    })?;
+    let mut muxers = sink.children().into_iter().filter(|element| {
+        element.factory().is_some_and(|factory| factory.name() == "splitmuxsink")
+    });
+    let splitmux = muxers.next().ok_or_else(|| {
+        pipeline_error("gstreamer_pipeline_prepare_failed", "HLS output has no splitmuxsink")
+    })?;
+    if muxers.next().is_some() || splitmux.find_property("reset-muxer").is_none() {
+        return Err(pipeline_error(
+            "gstreamer_pipeline_prepare_failed",
+            "HLS output does not support safe muxer reset",
+        ));
+    }
+    // Resetting the muxer prevents segment state from surviving failed fragment opens.
+    splitmux.set_property("reset-muxer", true);
+    Ok(())
 }
 
 fn install_icecast_problem_handler(bin: &impl IsA<gst::Bin>) -> PortResult<Option<Arc<AtomicI32>>> {
@@ -2546,8 +2658,17 @@ pub fn pipeline_description(
             DestinationMediaProfile::WasapiL16 { device },
         ) => format!(
             "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
-             rtpjitterbuffer ! rtpL16depay ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! wasapisink device={} sync=false async=false",
+             rtpjitterbuffer ! rtpL16depay ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! audioconvert ! wasapisink device={} sync=false async=false",
             gst_string(&bind_address.to_string())?,
+            gst_string(device)?,
+        ),
+        (
+            MediaPath::RtpL24ToWasapiL16,
+            SourceMediaProfile::RtpL24 { bind_address, port, payload_type, multicast_interface },
+            DestinationMediaProfile::WasapiL16 { device },
+        ) => format!(
+            "{} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! audioconvert ! wasapisink device={} sync=false async=false",
+            rtp_input_description(bind_address.to_string(), *port, "L24", *payload_type, "rtpL24depay", multicast_interface.as_deref())?,
             gst_string(device)?,
         ),
         (
@@ -2787,10 +2908,10 @@ fn shared_branch_description(
             gst_string(device)?,
         ),
         (
-            Ok(MediaPath::RtpL16ToWasapiL16),
+            Ok(MediaPath::RtpL16ToWasapiL16 | MediaPath::RtpL24ToWasapiL16),
             DestinationMediaProfile::WasapiL16 { device },
         ) => format!(
-            "{queue} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! wasapisink device={} sync=false async=false",
+            "{queue} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! audioconvert ! wasapisink device={} sync=false async=false",
             gst_string(device)?,
         ),
         (
@@ -2869,13 +2990,27 @@ fn rtp_source_description(
     depayloader: &str,
     multicast_interface: Option<&str>,
 ) -> PortResult<String> {
+    Ok(format!(
+        "{} ! tee name=source_tee",
+        rtp_input_description(bind_address, source_port, encoding, payload_type, depayloader, multicast_interface)?
+    ))
+}
+
+fn rtp_input_description(
+    bind_address: String,
+    source_port: u16,
+    encoding: &str,
+    payload_type: u8,
+    depayloader: &str,
+    multicast_interface: Option<&str>,
+) -> PortResult<String> {
     let caps = format!(
         "application/x-rtp,media=(string)audio,clock-rate=(int)48000,\
          encoding-name=(string){encoding},channels=(int)2,payload=(int){payload_type}"
     );
     Ok(format!(
         "udpsrc address={} port={source_port}{} caps={} ! \
-         rtpjitterbuffer ! {depayloader} ! tee name=source_tee",
+         rtpjitterbuffer ! {depayloader}",
         gst_string(&bind_address)?,
         multicast_interface_property(multicast_interface)?,
         gst_string(&caps)?,
@@ -2894,17 +3029,10 @@ fn rtp_audio_description(
     destination_port: u16,
     multicast_interface: Option<&str>,
 ) -> PortResult<String> {
-    let caps = format!(
-        "application/x-rtp,media=(string)audio,clock-rate=(int)48000,\
-         encoding-name=(string){encoding},channels=(int)2,payload=(int){source_payload_type}"
-    );
     Ok(format!(
-        "udpsrc address={} port={source_port}{} caps={} ! \
-         rtpjitterbuffer ! {depayloader} ! {payloader} pt={destination_payload_type} ! \
+        "{} ! {payloader} pt={destination_payload_type} ! \
          udpsink host={} port={destination_port} sync=false async=false",
-        gst_string(&bind_address)?,
-        multicast_interface_property(multicast_interface)?,
-        gst_string(&caps)?,
+        rtp_input_description(bind_address, source_port, encoding, source_payload_type, depayloader, multicast_interface)?,
         gst_string(&destination_address)?,
     ))
 }
@@ -2991,6 +3119,271 @@ mod tests {
 
     use super::*;
     use gstreamer_app::{AppSink, AppSinkCallbacks};
+
+    mod failing_stop_element {
+        use super::*;
+        use gst::glib;
+        use gst::glib::subclass::prelude::*;
+        use gst::subclass::prelude::*;
+
+        #[derive(Default)]
+        pub struct FailingStop {
+            pub fail: AtomicBool,
+            pub fail_start: AtomicBool,
+        }
+
+        #[gst::glib::object_subclass]
+        impl ObjectSubclass for FailingStop {
+            const NAME: &'static str = "ArcTestFailingStop";
+            type Type = super::FailingStop;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for FailingStop {}
+        impl GstObjectImpl for FailingStop {}
+        impl ElementImpl for FailingStop {
+            fn change_state(
+                &self,
+                transition: gst::StateChange,
+            ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+                if transition == gst::StateChange::PausedToPlaying && self.fail_start.load(Ordering::SeqCst) {
+                    return Err(gst::StateChangeError);
+                }
+                if transition == gst::StateChange::ReadyToNull && self.fail.load(Ordering::SeqCst) {
+                    return Err(gst::StateChangeError);
+                }
+                self.parent_change_state(transition)
+            }
+        }
+    }
+
+    gst::glib::wrapper! {
+        pub struct FailingStop(ObjectSubclass<failing_stop_element::FailingStop>)
+            @extends gst::Element, gst::Object;
+    }
+
+    #[tokio::test]
+    async fn failed_pipeline_cleanup_retains_the_output_until_stop_is_confirmed() {
+        use gst::glib::subclass::prelude::ObjectSubclassIsExt;
+
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let element: FailingStop = gst::glib::Object::new();
+        pipeline.add(&element).unwrap();
+        transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+        element.imp().fail.store(true, Ordering::SeqCst);
+        let id = Uuid::new_v4();
+        let source = SourceMediaProfile::UdpMpegTs {
+            bind_address: Ipv4Addr::LOCALHOST.into(), port: 11001,
+        };
+        let destination = DestinationMediaProfile::UdpMpegTs {
+            address: Ipv4Addr::LOCALHOST.into(), port: 11002,
+        };
+        let specification = PipelineSpecification {
+            pipeline_id: id,
+            assignment_generation: 1,
+            source_identity: None,
+            requirements: estimate_pipeline_requirements(&source, &destination).unwrap().requirements,
+            configuration: serde_json::json!({ "source": source, "destination": destination }),
+        };
+        media.lock_pipelines().unwrap().pipelines.insert(id, ManagedPipeline {
+            generation: 1,
+            description: pipeline_description(&source, &destination).unwrap(),
+            pipeline: Some(pipeline.clone()),
+            source_identity: None,
+            branch: None,
+            tee_pad: None,
+            observed_state: PipelineObservedState::Running,
+            health_reasons: Vec::new(),
+            icecast_problem: None,
+        });
+        pipeline.bus().unwrap().post(
+            gst::message::Error::builder(gst::ResourceError::Failed, "injected output failure")
+                .src(&element)
+                .build(),
+        ).unwrap();
+
+        assert_eq!(media.observe(id).await.unwrap_err().code, "gstreamer_pipeline_stop_failed");
+        assert!(media.lock_pipelines().unwrap().pipelines[&id].pipeline.is_some());
+        assert_eq!(media.prepare(&specification).await.unwrap_err().code, "gstreamer_pipeline_stop_unconfirmed");
+        assert_eq!(media.start(id, 1).await.unwrap_err().code, "gstreamer_pipeline_stop_unconfirmed");
+        assert_eq!(media.observe(id).await.unwrap_err().code, "gstreamer_pipeline_stop_failed");
+        assert!(media.stop(id, 1).await.is_err());
+        assert!(media.lock_pipelines().unwrap().pipelines[&id].pipeline.is_some());
+
+        element.imp().fail.store(false, Ordering::SeqCst);
+        let observation = media.observe(id).await.unwrap();
+        assert_eq!(observation.state, PipelineObservedState::Failed);
+        assert!(observation.health_reasons[0].contains("injected output failure"));
+        assert!(media.lock_pipelines().unwrap().pipelines[&id].pipeline.is_none());
+        media.stop(id, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_shared_cleanup_blocks_recovery_until_branch_stops() {
+        use gst::glib::subclass::prelude::ObjectSubclassIsExt;
+
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let source = SourceMediaProfile::UdpMpegTs {
+            bind_address: Ipv4Addr::LOCALHOST.into(), port,
+        };
+        let destination = DestinationMediaProfile::UdpMpegTs {
+            address: Ipv4Addr::LOCALHOST.into(), port: 11002,
+        };
+        let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
+        let specification = PipelineSpecification {
+            pipeline_id: Uuid::new_v4(),
+            assignment_generation: 1,
+            source_identity: Some(identity),
+            requirements: estimate_pipeline_requirements(&source, &destination).unwrap().requirements,
+            configuration: serde_json::json!({ "source": source, "destination": destination }),
+        };
+        let mut sibling = specification.clone();
+        sibling.pipeline_id = Uuid::new_v4();
+        media.prepare(&specification).await.unwrap();
+        let element: FailingStop = gst::glib::Object::new();
+        {
+            let mut state = media.lock_pipelines().unwrap();
+            let managed = state.pipelines.get_mut(&specification.pipeline_id).unwrap();
+            managed.branch.as_ref().unwrap().add(&element).unwrap();
+            managed.icecast_problem = Some(Arc::new(AtomicI32::new(-4)));
+        }
+        media.start(specification.pipeline_id, 1).await.unwrap();
+        media.prepare(&sibling).await.unwrap();
+        media.start(sibling.pipeline_id, 1).await.unwrap();
+        element.imp().fail.store(true, Ordering::SeqCst);
+        {
+            let state = media.lock_pipelines().unwrap();
+            state.source_groups[&identity].pipeline.bus().unwrap().post(
+                gst::message::Error::builder(gst::ResourceError::Failed, "injected shared output failure")
+                    .src(&element)
+                    .build(),
+            ).unwrap();
+        }
+
+        let id = specification.pipeline_id;
+        assert_eq!(media.observe(id).await.unwrap_err().code, "gstreamer_pipeline_stop_failed");
+        assert_eq!(media.prepare(&specification).await.unwrap_err().code, "gstreamer_pipeline_stop_unconfirmed");
+        assert_eq!(media.start(id, 1).await.unwrap_err().code, "gstreamer_pipeline_stop_unconfirmed");
+        assert_eq!(media.recover_stream(&specification).await.unwrap_err().code, "gstreamer_pipeline_stop_failed");
+        {
+            let state = media.lock_pipelines().unwrap();
+            assert!(state.pipelines[&id].branch.is_some());
+            assert!(state.source_groups[&identity].active_branches.contains(&id));
+            assert!(state.source_groups[&identity].active_branches.contains(&sibling.pipeline_id));
+        }
+        assert_eq!(media.observe(id).await.unwrap_err().code, "gstreamer_pipeline_stop_failed");
+        element.imp().fail.store(false, Ordering::SeqCst);
+        let observation = media.observe(id).await.unwrap();
+        assert_eq!(observation.state, PipelineObservedState::Failed);
+        assert!(observation.health_reasons[0].contains("injected shared output failure"));
+        assert!(media.lock_pipelines().unwrap().pipelines[&id].branch.is_none());
+        assert_eq!(media.observe(sibling.pipeline_id).await.unwrap().state, PipelineObservedState::Running);
+        media.recover_stream(&specification).await.unwrap();
+        media.stop(id, 1).await.unwrap();
+        media.stop(sibling.pipeline_id, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_shared_start_retains_branch_when_cleanup_fails() {
+        use gst::glib::subclass::prelude::ObjectSubclassIsExt;
+
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let source = SourceMediaProfile::UdpMpegTs {
+            bind_address: Ipv4Addr::LOCALHOST.into(), port,
+        };
+        let destination = DestinationMediaProfile::UdpMpegTs {
+            address: Ipv4Addr::LOCALHOST.into(), port: 11002,
+        };
+        let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
+        let specification = PipelineSpecification {
+            pipeline_id: Uuid::new_v4(),
+            assignment_generation: 1,
+            source_identity: Some(identity),
+            requirements: estimate_pipeline_requirements(&source, &destination).unwrap().requirements,
+            configuration: serde_json::json!({ "source": source, "destination": destination }),
+        };
+        media.prepare(&specification).await.unwrap();
+        let element: FailingStop = gst::glib::Object::new();
+        {
+            let state = media.lock_pipelines().unwrap();
+            state.pipelines[&specification.pipeline_id].branch.as_ref().unwrap().add(&element).unwrap();
+        }
+        element.imp().fail_start.store(true, Ordering::SeqCst);
+        element.imp().fail.store(true, Ordering::SeqCst);
+        let id = specification.pipeline_id;
+        let error = media.start(id, 1).await.unwrap_err();
+        assert_eq!(error.code, "gstreamer_pipeline_stop_failed");
+        assert!(error.message.contains("cleanup failed"));
+        assert_eq!(media.prepare(&specification).await.unwrap_err().code, "gstreamer_pipeline_stop_unconfirmed");
+        {
+            let state = media.lock_pipelines().unwrap();
+            assert!(state.pipelines[&id].branch.is_some());
+            assert!(state.source_groups[&identity].active_branches.contains(&id));
+        }
+        element.imp().fail.store(false, Ordering::SeqCst);
+        media.stop(id, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_source_failure_marks_all_branches_when_one_cannot_stop() {
+        use gst::glib::subclass::prelude::ObjectSubclassIsExt;
+
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
+        let routes = [Uuid::new_v4(), Uuid::new_v4()];
+        let element: FailingStop = gst::glib::Object::new();
+        {
+            let mut state = media.lock_pipelines().unwrap();
+            for pipeline_id in routes {
+                prepare_shared_pipeline(
+                    &mut state,
+                    pipeline_id,
+                    1,
+                    "shared source failure".to_owned(),
+                    identity,
+                    "fakesrc name=shared_source is-live=true ! tee name=source_tee".to_owned(),
+                    "queue ! fakesink sync=false async=false".to_owned(),
+                ).unwrap();
+            }
+            state.pipelines[&routes[0]].branch.as_ref().unwrap().add(&element).unwrap();
+        }
+        for pipeline_id in routes {
+            media.start(pipeline_id, 1).await.unwrap();
+        }
+        element.imp().fail.store(true, Ordering::SeqCst);
+        {
+            let state = media.lock_pipelines().unwrap();
+            let pipeline = &state.source_groups[&identity].pipeline;
+            let source = pipeline.by_name("shared_source").unwrap();
+            pipeline.bus().unwrap().post(
+                gst::message::Error::builder(gst::ResourceError::Failed, "injected shared source failure")
+                    .src(&source)
+                    .build(),
+            ).unwrap();
+        }
+        assert_eq!(media.observe(routes[0]).await.unwrap_err().code, "gstreamer_pipeline_stop_failed");
+        {
+            let state = media.lock_pipelines().unwrap();
+            for pipeline_id in routes {
+                assert_eq!(state.pipelines[&pipeline_id].observed_state, PipelineObservedState::Failed);
+                assert!(state.pipelines[&pipeline_id].health_reasons[0].contains("injected shared source failure"));
+            }
+            assert!(state.source_groups[&identity].active_branches.contains(&routes[0]));
+            assert!(!state.source_groups[&identity].active_branches.contains(&routes[1]));
+        }
+        element.imp().fail.store(false, Ordering::SeqCst);
+        assert_eq!(media.observe(routes[0]).await.unwrap().state, PipelineObservedState::Failed);
+        for pipeline_id in routes {
+            media.stop(pipeline_id, 1).await.unwrap();
+        }
+    }
 
     fn debounce_event(pin: u8, state: bool, ms: u64, epoch: u64) -> SignalEvent {
         SignalEvent {
@@ -4340,19 +4733,75 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "windows")]
-    fn wasapi_output_endpoint_is_preserved_in_native_graphs() {
+    fn wasapi_output_graphs_negotiate_float_only_endpoints() {
         gst::init().unwrap();
-        let source = SourceMediaProfile::RtpL16 {
-            bind_address: Ipv4Addr::LOCALHOST.into(),
-            port: 5000,
+        let destination = DestinationMediaProfile::WasapiL16 { device: "test".to_owned() };
+        for (source, encoding, payload) in [
+            (
+                SourceMediaProfile::RtpL16 {
+                    bind_address: Ipv4Addr::LOCALHOST.into(), port: 5004, payload_type: 96,
+                },
+                "L16",
+                [0x40, 0x00, 0xc0, 0x00].repeat(160),
+            ),
+            (
+                SourceMediaProfile::RtpL24 {
+                    bind_address: Ipv4Addr::LOCALHOST.into(), port: 5004,
+                    payload_type: 96, multicast_interface: None,
+                },
+                "L24",
+                [0x40, 0x00, 0x00, 0xc0, 0x00, 0x00].repeat(160),
+            ),
+        ] {
+            for shared in [false, true] {
+                let description = if shared {
+                    format!(
+                        "{} source_tee. ! {}",
+                        shared_source_description(&source).unwrap(),
+                        shared_branch_description(&source, &destination).unwrap(),
+                    )
+                } else {
+                    pipeline_description(&source, &destination).unwrap()
+                };
+                let (_, after_source) = description.split_once(" ! rtpjitterbuffer").unwrap();
+                let (before_sink, _) = after_source.split_once(" ! wasapisink ").unwrap();
+                let graph = format!(
+                    "appsrc name=input is-live=true format=time caps=\"application/x-rtp,media=audio,encoding-name={encoding},clock-rate=48000,channels=2,payload=96\" ! \
+                     rtpjitterbuffer{before_sink} ! appsink name=output sync=false async=false caps=\"audio/x-raw,format=F32LE,rate=48000,channels=2\""
+                );
+                let pipeline = gst::parse::launch(&graph).unwrap().downcast::<gst::Pipeline>().unwrap();
+                let input = pipeline.by_name("input").unwrap().downcast::<gstreamer_app::AppSrc>().unwrap();
+                let output = pipeline.by_name("output").unwrap().downcast::<AppSink>().unwrap();
+                transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+                for sequence in 0..10u16 {
+                    let packet = build_zephyr_rtp_packet(96, 123, sequence, u32::from(sequence) * 160, &payload);
+                    input.push_buffer(gst::Buffer::from_mut_slice(packet)).unwrap();
+                }
+                let sample = output.try_pull_sample(gst::ClockTime::from_seconds(3))
+                    .expect("WASAPI graph negotiates float-only output");
+                let mapped = sample.buffer().unwrap().map_readable().unwrap();
+                assert_eq!(mapped.len(), 160 * 8);
+                for frame in mapped.as_slice().chunks_exact(8) {
+                    let left = f32::from_le_bytes(frame[..4].try_into().unwrap());
+                    let right = f32::from_le_bytes(frame[4..].try_into().unwrap());
+                    assert!((left - 0.5).abs() <= 1.0 / 32768.0);
+                    assert!((right + 0.5).abs() <= 1.0 / 32768.0);
+                }
+                transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn wasapi_output_graphs_convert_rtp_l24_to_stereo_l16() {
+        gst::init().unwrap();
+        let source = SourceMediaProfile::RtpL24 {
+            bind_address: Ipv4Addr::new(239, 192, 80, 125).into(),
+            port: 5004,
             payload_type: 96,
+            multicast_interface: Some("test-interface".to_owned()),
         };
-        let endpoint = r"{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}";
-        let destination = DestinationMediaProfile::WasapiL16 { device: endpoint.to_owned() };
-        let capabilities = GstreamerMediaPipeline::new().unwrap().worker_capabilities(false);
-        assert!(capabilities.destination_adapters.contains("wasapi_l16"));
-        assert!(capabilities.audio_backends.contains("wasapi"));
+        let destination = DestinationMediaProfile::WasapiL16 { device: "test".to_owned() };
         for shared in [false, true] {
             let description = if shared {
                 format!(
@@ -4363,10 +4812,79 @@ mod tests {
             } else {
                 pipeline_description(&source, &destination).unwrap()
             };
-            let pipeline = gst::parse::launch(&description.replace("wasapisink ", "wasapisink name=native_output "))
-                .unwrap().downcast::<gst::Pipeline>().unwrap();
-            let sink = pipeline.by_name("native_output").unwrap();
-            assert_eq!(sink.property::<String>("device"), endpoint);
+            assert!(description.contains("multicast-iface=\"test-interface\""));
+            let (_, after_source) = description.split_once(" ! rtpjitterbuffer").unwrap();
+            let (before_sink, _) = after_source.split_once(" ! wasapisink ").unwrap();
+            let graph = format!(
+                "appsrc name=input is-live=true format=time caps=\"application/x-rtp,media=audio,encoding-name=L24,clock-rate=48000,channels=2,payload=96\" ! \
+                 rtpjitterbuffer{before_sink} ! appsink name=output sync=false async=false"
+            );
+            let pipeline = gst::parse::launch(&graph).unwrap().downcast::<gst::Pipeline>().unwrap();
+            let input = pipeline.by_name("input").unwrap().downcast::<gstreamer_app::AppSrc>().unwrap();
+            let output = pipeline.by_name("output").unwrap().downcast::<AppSink>().unwrap();
+            transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+            let payload = [0x12, 0x34, 0x00, 0xa9, 0x88, 0x00].repeat(160);
+            for sequence in 0..10u16 {
+                let packet = build_zephyr_rtp_packet(96, 123, sequence, u32::from(sequence) * 160, &payload);
+                input.push_buffer(gst::Buffer::from_mut_slice(packet)).unwrap();
+            }
+            let sample = output.try_pull_sample(gst::ClockTime::from_seconds(3))
+                .expect("L24 native output graph produces PCM");
+            let caps = sample.caps().unwrap().structure(0).unwrap();
+            assert_eq!(caps.get::<&str>("format").unwrap(), "S16LE");
+            assert_eq!(caps.get::<i32>("rate").unwrap(), 48_000);
+            assert_eq!(caps.get::<i32>("channels").unwrap(), 2);
+            let mapped = sample.buffer().unwrap().map_readable().unwrap();
+            assert_eq!(mapped.len(), 160 * 4);
+            for frame in mapped.as_slice().chunks_exact(4) {
+                let left = i16::from_le_bytes([frame[0], frame[1]]);
+                let right = i16::from_le_bytes([frame[2], frame[3]]);
+                assert!((i32::from(left) - 0x1234).abs() <= 1);
+                assert!((i32::from(right) - i32::from(0xa988u16 as i16)).abs() <= 1);
+            }
+            transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn wasapi_output_endpoint_is_preserved_in_native_graphs() {
+        gst::init().unwrap();
+        let sources = [
+            SourceMediaProfile::RtpL16 {
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                port: 5000,
+                payload_type: 96,
+            },
+            SourceMediaProfile::RtpL24 {
+                bind_address: Ipv4Addr::LOCALHOST.into(),
+                port: 5004,
+                payload_type: 96,
+                multicast_interface: None,
+            },
+        ];
+        let endpoint = r"{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}";
+        let destination = DestinationMediaProfile::WasapiL16 { device: endpoint.to_owned() };
+        let capabilities = GstreamerMediaPipeline::new().unwrap().worker_capabilities(false);
+        assert!(capabilities.destination_adapters.contains("wasapi_l16"));
+        assert!(capabilities.audio_backends.contains("wasapi"));
+        assert!(capabilities.media_paths.contains("rtp_l24_to_wasapi_l16"));
+        for source in sources {
+            for shared in [false, true] {
+                let description = if shared {
+                    format!(
+                        "{} source_tee. ! {}",
+                        shared_source_description(&source).unwrap(),
+                        shared_branch_description(&source, &destination).unwrap()
+                    )
+                } else {
+                    pipeline_description(&source, &destination).unwrap()
+                };
+                let pipeline = gst::parse::launch(&description.replace("wasapisink ", "wasapisink name=native_output "))
+                    .unwrap().downcast::<gst::Pipeline>().unwrap();
+                let sink = pipeline.by_name("native_output").unwrap();
+                assert_eq!(sink.property::<String>("device"), endpoint);
+            }
         }
     }
 

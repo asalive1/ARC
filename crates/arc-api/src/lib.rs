@@ -36,6 +36,7 @@ use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 mod admin_auth;
+pub mod automation;
 mod preview;
 mod worker_control_runtime;
 pub use admin_auth::AdminAuth;
@@ -127,6 +128,7 @@ pub fn router_with_database(pool: PgPool) -> Router {
 
 pub fn router_with_database_and_admin_auth(pool: PgPool, admin_auth: AdminAuth) -> Router {
     let protected = database_routes()
+        .merge(automation::admin_routes())
         .route("/api/v1/auth/password", put(admin_auth::change_password))
         .layer(Extension(pool.clone()))
         .layer(Extension(admin_auth.clone()));
@@ -196,6 +198,7 @@ pub fn router_with_database_worker_dispatcher_and_admin_auth(
 ) -> Router {
     let preview_broker = preview::PreviewBroker::new();
     let protected = database_routes()
+        .merge(automation::admin_routes())
         .route("/api/v1/sources/zephyr-discovery", post(discover_zephyr))
         .route("/api/v1/sources/{source_id}/gpio-monitor", get(gpio_monitor))
         .route(
@@ -6261,6 +6264,9 @@ mod tests {
                  <limits><clients>8</clients><sources>4</sources></limits>\
                  <authentication><source-password>test-only</source-password>\
                  <admin-user>admin</admin-user><admin-password>test-only</admin-password></authentication>\
+                 <mount><mount-name>/recovery</mount-name><username>source</username>\
+                 <password>test-only</password></mount>\
+                 <http-headers><header name='Connection' value='close' /></http-headers>\
                  <hostname>127.0.0.1</hostname><listen-socket><port>{port}</port>\
                  <bind-address>127.0.0.1</bind-address></listen-socket>\
                  <paths><basedir>{root}</basedir><logdir>{root}</logdir></paths>\
@@ -6321,6 +6327,22 @@ mod tests {
                 }
             }).await.unwrap();
             String::from_utf8(header).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap()
+        }
+
+        async fn wait_for_metadata(&self) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await.unwrap();
+                    // Base64 of the fixture-only admin:test-only credentials.
+                    socket.write_all(b"GET /admin/stats HTTP/1.0\r\nAuthorization: Basic YWRtaW46dGVzdC1vbmx5\r\n\r\n").await.unwrap();
+                    let mut response = Vec::new();
+                    socket.read_to_end(&mut response).await.unwrap();
+                    let response = String::from_utf8(response).unwrap();
+                    assert!(response.starts_with("HTTP/1.0 200") || response.starts_with("HTTP/1.1 200"), "Icecast stats request failed");
+                    if response.contains("<title>Unknown - Unknown</title>") { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }).await.expect("Icecast receives stream title metadata");
         }
     }
 
@@ -6427,27 +6449,48 @@ mod tests {
         )).unwrap().downcast::<gstreamer::Pipeline>().unwrap();
         sender.set_state(gstreamer::State::Playing).unwrap();
         let assignments = PgAssignments::new(pool.clone());
-        async fn wait_state(assignments: &PgAssignments, id: Uuid, expected: &str) {
-            tokio::time::timeout(Duration::from_secs(20), async {
+        async fn wait_state(
+            assignments: &PgAssignments,
+            id: Uuid,
+            expected: &str,
+            stage: &str,
+            sender: &gstreamer::Pipeline,
+            worker_task: &tokio::task::JoinHandle<PortResult<()>>,
+        ) {
+            let mut last_state = None;
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     let snapshot = assignments.get_by_id(id).await.unwrap().unwrap();
+                    last_state = Some((snapshot.desired_state.clone(), snapshot.observed_state.clone()));
                     if snapshot.observed_state == expected { break; }
-                    assert_ne!(snapshot.observed_state, "failed", "unexpected streaming failure");
+                    assert_ne!(snapshot.observed_state, "failed", "unexpected streaming failure during {stage}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-            }).await.unwrap_or_else(|_| panic!("streaming route did not reach {expected}"));
+            }).await;
+            if result.is_err() {
+                let sender_state = sender.state(Some(gstreamer::ClockTime::ZERO));
+                let sender_error = sender.bus().and_then(|bus| bus.pop_filtered(&[gstreamer::MessageType::Error]));
+                panic!(
+                    "streaming route did not reach {expected} during {stage}; last assignment states: \
+                     {last_state:?}; sender state: {sender_state:?}; sender error: {sender_error:?}; \
+                     worker session finished: {}",
+                    worker_task.is_finished(),
+                );
+            }
         }
-        wait_state(&assignments, id, "running").await;
+        wait_state(&assignments, id, "running", "initial start", &sender, &worker_task).await;
         assert_eq!(icecast.mount_status().await, 200);
+        icecast.wait_for_metadata().await;
         icecast.stop();
-        wait_state(&assignments, id, "starting").await;
+        wait_state(&assignments, id, "starting", "first disconnect", &sender, &worker_task).await;
         tokio::time::sleep(Duration::from_secs(12)).await;
         assert_eq!(assignments.get_by_id(id).await.unwrap().unwrap().observed_state, "starting");
         icecast.restart().await;
-        wait_state(&assignments, id, "running").await;
+        wait_state(&assignments, id, "running", "reconnect", &sender, &worker_task).await;
         assert_eq!(icecast.mount_status().await, 200);
+        icecast.wait_for_metadata().await;
         icecast.stop();
-        wait_state(&assignments, id, "starting").await;
+        wait_state(&assignments, id, "starting", "second disconnect", &sender, &worker_task).await;
         let stopped = super::stop_assignment_for(pool.clone(), dispatcher.clone(), id, generation)
             .await.unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
         assert_eq!(stopped.observed_state, "stopped");
@@ -6470,12 +6513,13 @@ mod tests {
         let second_generation = body["assignment"]["generation"].as_i64().unwrap();
         super::start_assignment_for(pool.clone(), dispatcher.clone(), second_id, second_generation)
             .await.unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
-        wait_state(&assignments, second_id, "running").await;
+        wait_state(&assignments, second_id, "running", "second start", &sender, &worker_task).await;
         icecast.stop();
-        wait_state(&assignments, second_id, "starting").await;
+        wait_state(&assignments, second_id, "starting", "authentication test disconnect", &sender, &worker_task).await;
         let config_path = icecast.root.join("icecast.xml");
         let config = std::fs::read_to_string(&config_path).unwrap()
-            .replace("<source-password>test-only</source-password>", "<source-password>changed</source-password>");
+            .replace("<source-password>test-only</source-password>", "<source-password>changed</source-password>")
+            .replace("<password>test-only</password>", "<password>changed</password>");
         std::fs::write(&config_path, config).unwrap();
         icecast.restart().await;
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -10149,6 +10193,28 @@ mod tests {
             .expect("response body reads");
         let value: Value = serde_json::from_slice(&body).expect("response is JSON");
         assert_eq!(value["mediaPath"], "rtp_l16_to_rtp_l16");
+    }
+
+    #[tokio::test]
+    async fn route_planner_accepts_l24_to_wasapi() {
+        let response = router().oneshot(
+            Request::builder().method("POST").uri("/api/v1/routes/plan")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({
+                    "source": {
+                        "kind": "rtp_l24",
+                        "bindAddress": "239.192.80.125",
+                        "port": 5004,
+                        "payloadType": 96,
+                        "multicastInterface": "ethernet"
+                    },
+                    "destination": {"kind": "wasapi_l16", "device": "test-endpoint"}
+                }).to_string())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["mediaPath"], "rtp_l24_to_wasapi_l16");
     }
 
     #[tokio::test]

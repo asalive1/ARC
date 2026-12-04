@@ -1,0 +1,23 @@
+This is a local-only, experimental test package, not an approved release.
+Its third-party inventory, source and notice obligations remain under review.
+Do not redistribute the package.
+
+The GStreamer runtime and development installers used to build the diagnostic
+are the official MSVC 1.26.11 x86-64 artifacts:
+https://gstreamer.freedesktop.org/data/pkg/windows/1.26.11/msvc/
+
+The selected GStreamer, GLib, proxy-libintl, libffi, ORC, PCRE2 and zlib
+runtime notice files are under notices/gstreamer. The GStreamer plugins-good
+license text was obtained from the 1.26.11 source release. Source releases:
+https://gstreamer.freedesktop.org/src/
+The associated build recipes and patches are at:
+https://github.com/GStreamer/cerbero/tree/1.26.11/recipes
+
+The selected Windows-target Rust normal and build dependency license metadata
+and their available license and notice files are under notices/rust. These
+include build-time dependencies and are not an exact executable SBOM. ARC's
+own MIT and Apache license texts are under notices.
+
+The selected DLLs' recursive static imports did not include the GCC runtime.
+Static imports do not capture every dynamic load. This evidence does not
+establish release approval, complete provenance, or full license compliance.

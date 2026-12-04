@@ -17,12 +17,12 @@ import type { DestinationRecord, RouteRecord, SourceRecord } from "./api";
 describe("crosspoint tooltip", () => {
   it("shows only input and output names while retaining the accessible route description", () => {
     const sources: SourceRecord[] = [{
-      id: "a", friendlyName: "Input A", sourceType: "alsa_l16",
+      id: "a", friendlyName: "Input A", automationNumber: "1", sourceType: "alsa_l16",
       desiredState: "enabled", currentRevision: 1, revisionId: "a-1",
       lifecycle: "validated", configuration: { kind: "alsa_l16", device: "hw:1,0" },
     }];
     const destinations: DestinationRecord[] = [{
-      id: "b", friendlyName: "Output B", destinationType: "rtp_l16",
+      id: "b", friendlyName: "Output B", automationNumber: "1", destinationType: "rtp_l16",
       desiredState: "enabled", currentRevision: 1, revisionId: "b-1",
       lifecycle: "validated",
       configuration: { kind: "rtp_l16", address: "127.0.0.1", port: 5004, payloadType: 96 },

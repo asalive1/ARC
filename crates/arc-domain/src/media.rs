@@ -168,6 +168,7 @@ pub enum MediaPath {
     RtpL16ToIcecast,
     RtpL16ToAlsaL16,
     RtpL16ToWasapiL16,
+    RtpL24ToWasapiL16,
     ZephyrConnectRtpToRtpL16,
     ZephyrConnectTcpToRtpL16,
 }
@@ -225,6 +226,7 @@ impl MediaPath {
             Self::RtpL16ToIcecast => "rtp_l16_to_icecast",
             Self::RtpL16ToAlsaL16 => "rtp_l16_to_alsa_l16",
             Self::RtpL16ToWasapiL16 => "rtp_l16_to_wasapi_l16",
+            Self::RtpL24ToWasapiL16 => "rtp_l24_to_wasapi_l16",
             Self::ZephyrConnectRtpToRtpL16 => "zephyr_connect_rtp_to_rtp_l16",
             Self::ZephyrConnectTcpToRtpL16 => "zephyr_connect_tcp_to_rtp_l16",
         }
@@ -291,6 +293,8 @@ pub fn plan_media_path(
             Ok(MediaPath::RtpL16ToAlsaL16),
         (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::WasapiL16 { .. }) =>
             Ok(MediaPath::RtpL16ToWasapiL16),
+        (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::WasapiL16 { .. }) =>
+            Ok(MediaPath::RtpL24ToWasapiL16),
         (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::RtpL24 { .. }) => {
             Ok(MediaPath::RtpL24ToRtpL24)
         }
@@ -356,7 +360,7 @@ pub fn estimate_pipeline_requirements(
         ),
         MediaPath::AlsaL16ToWasapiL16 | MediaPath::AlsaL16ToUdpMpegTs =>
             return Err(MediaProfileError::UnsupportedConversion),
-        MediaPath::RtpL16ToWasapiL16 => (
+        MediaPath::RtpL16ToWasapiL16 | MediaPath::RtpL24ToWasapiL16 => (
             Some(Platform::Windows),
             ["wasapi".to_owned()].into_iter().collect(),
             None,
@@ -432,6 +436,11 @@ pub fn estimate_pipeline_requirements(
             audio_backends,
             codecs,
             signal_parsers,
+            media_paths: if media_path == MediaPath::RtpL24ToWasapiL16 {
+                [media_path.as_str().to_owned()].into_iter().collect()
+            } else {
+                Default::default()
+            },
             capacity_units: 2,
             ingress_bits_per_second: ingress,
             egress_bits_per_second: egress,
@@ -1287,6 +1296,55 @@ mod tests {
             });
             assert!(matches!(worker.placement_rejection(&estimate.requirements), Some(PlacementRejection::MissingCapabilities(_))));
         }
+    }
+
+    #[test]
+    fn rtp_l24_to_wasapi_requires_windows_and_l24_input() {
+        let source = SourceMediaProfile::RtpL24 {
+            bind_address: IpAddr::from([239, 192, 80, 125]),
+            port: 5004,
+            payload_type: 96,
+            multicast_interface: Some("ethernet".to_owned()),
+        };
+        let destination = DestinationMediaProfile::WasapiL16 { device: "test".to_owned() };
+        let estimate = estimate_pipeline_requirements(&source, &destination).unwrap();
+        assert_eq!(estimate.media_path, MediaPath::RtpL24ToWasapiL16);
+        assert_eq!(estimate.media_path.as_str(), "rtp_l24_to_wasapi_l16");
+        assert_eq!(estimate.requirements.source_adapter.as_deref(), Some("rtp_l24"));
+        assert_eq!(estimate.requirements.destination_adapter.as_deref(), Some("wasapi_l16"));
+        assert_eq!(estimate.requirements.platform, Some(Platform::Windows));
+        assert_eq!(estimate.requirements.audio_backends, ["wasapi".to_owned()].into_iter().collect());
+        assert_eq!(estimate.requirements.media_paths, ["rtp_l24_to_wasapi_l16".to_owned()].into_iter().collect());
+        let worker = crate::worker::Worker {
+            id: uuid::Uuid::new_v4(),
+            stable_name: "test-worker".to_owned(),
+            version: "test".to_owned(),
+            state: crate::worker::WorkerState::Ready,
+            capabilities: crate::worker::WorkerCapabilities {
+                source_adapters: ["rtp_l24".to_owned()].into_iter().collect(),
+                destination_adapters: ["wasapi_l16".to_owned()].into_iter().collect(),
+                audio_backends: ["wasapi".to_owned()].into_iter().collect(),
+                platform: Some(Platform::Windows),
+                ..Default::default()
+            },
+            capacity: crate::worker::WorkerCapacity {
+                total_capacity_units: 2,
+                assigned_capacity_units: 0,
+                cpu_utilization_ratio: None,
+                memory_utilization_ratio: None,
+                ingress_bits_per_second: None,
+                egress_bits_per_second: None,
+            },
+            last_heartbeat: chrono::Utc::now(),
+        };
+        assert!(matches!(
+            worker.placement_rejection(&estimate.requirements),
+            Some(crate::worker::PlacementRejection::MissingCapabilities(missing))
+                if missing == ["mediaPath:rtp_l24_to_wasapi_l16"]
+        ));
+        let mut upgraded = worker;
+        upgraded.capabilities.media_paths.insert("rtp_l24_to_wasapi_l16".to_owned());
+        assert_eq!(upgraded.placement_rejection(&estimate.requirements), None);
     }
 
     #[test]

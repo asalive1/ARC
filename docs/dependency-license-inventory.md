@@ -1,7 +1,20 @@
 # Dependency License Inventory
 
+The source-tree real-output ownership test milestone adds the existing SQLx
+workspace package to `arc-worker` dev-dependencies. It adds no registry package,
+production Rust package version or native runtime/plugin selection. The lockfile
+worker dependency list changes; previously recorded diagnostic build hashes
+remain evidence for that delivered build, not the current working lockfile.
+
 **Status:** Source dependency metadata reviewed; not a release approval.
 **Inventory date:** 2026-11-25
+
+The 2026-12-04 Phase 4/5 test images change the native worker plugin/library
+closure, not the Rust/npm manifests. The selected HTTP/HLS/Icecast additions,
+exact key library versions and packaged notices are recorded in
+[Technology Licensing](licensing.md). This older graph snapshot is not the
+release inventory for those images; exact image/SBOM/transitive-source review
+remains open.
 
 ## Scope and method
 
@@ -73,6 +86,27 @@ by itself establish whether a particular build output includes the data.
 Unicode-3.0 and CDLA-Permissive-2.0 are also present in the Rust graph. Keep
 third-party notices with any redistributions that include their covered
 materials.
+
+## Windows audio diagnostic candidate
+
+On 2026-12-03, `cargo tree --locked -p arc-gstreamer --target
+x86_64-pc-windows-msvc -e normal,build --prefix none --format '{p} | {l}'`
+reported 108 unique package/version records after removing repeated-tree
+markers, including the three ARC workspace crates. The `Cargo.lock` SHA-256
+was `649b89d4751949a9b46276e2a0f4dfbe98d9eaef39e59b232e45133e4a22dea7`.
+This is the package's Windows-target normal and build dependency graph, not
+proof that every listed package is in the executable or a complete binary SBOM.
+
+The reported metadata includes MIT and Apache alternatives, Unicode-3.0,
+BSD-3-Clause, Unlicense OR MIT, and Apache-2.0 WITH LLVM-exception. The
+`option-operations` 0.6.1 metadata uses the legacy expression
+`MIT/Apache-2.0`; the downloaded crate's README states that MIT or Apache-2.0
+may be chosen and includes both license files. The LLVM-exception entry is
+the build dependency `target-lexicon` 0.13.5. No
+reported expression in this graph was GPL or AGPL, but metadata alone does
+not verify license contents, notices, generated code, native dependencies,
+or dynamic loading. Review the exact release artifacts and applicable notices
+before distribution.
 
 ## Phase 0 follow-up
 
@@ -185,3 +219,26 @@ GnuTLS SRT build, not OpenSSL. The full Base plugin package and its
 CD-paranoia plugin/dependency are absent from the narrowed runtime images.
 These targeted checks do not constitute legal sign-off or close the full
 transitive package review.
+
+## Windows worker acceptance candidate
+
+The 2026-12-03 local-only worker installer selects the checksum-verified
+official GStreamer MSVC x86-64 1.26.11 runtime/development artifacts documented
+above. It contains eight plugin modules (coreelements, app, audioconvert,
+audioresample, RTP, RTP-manager, UDP and WASAPI) and 28 native PE files in the
+recursive static import closure. No GCC runtime import is present; remaining
+non-bundled imports are Windows system, Universal CRT and VC runtime
+prerequisites. Native startup and endpoint/PCM tests use private plugin,
+scanner, GIO and registry paths; observed startup modules come only from the
+candidate and Windows system directories. This sampling is not exhaustive
+dynamic-load evidence.
+
+The worker-specific Windows normal/build Rust metadata inventory includes
+230 packages with available upstream license/notice files for each. It is
+conservative, includes build dependencies and is not an executable SBOM.
+Selected runtime notices reuse the diagnostic candidate's component inventory,
+including LGPL-2.0-or-later proxy-libintl. The package carries native hashes,
+the Rust metadata inventory and ARC's MIT/Apache notices. Exact corresponding
+sources/build patches, dynamic dependency closure, target release inventory
+and owner/legal approval remain open; do not redistribute this experimental
+candidate. See [worker notices](../scripts/windows-worker/THIRD-PARTY-NOTICES.txt).

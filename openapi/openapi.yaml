@@ -13,6 +13,163 @@ servers:
 security:
   - AdminSession: []
 paths:
+  /automation/keys:
+    get:
+      operationId: listAutomationKeys
+      summary: List automation key metadata without secret values or hashes
+      parameters:
+        - $ref: "#/components/parameters/AutomationOffset"
+      responses:
+        "200":
+          description: Up to 100 keys, newest first. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AutomationKey"
+        default:
+          $ref: "#/components/responses/AutomationError"
+    post:
+      operationId: createAutomationKey
+      summary: Issue a routes.write key; the secret is returned only once
+      description: Requires an administrator session and X-Arc-CSRF-Token. Only the SHA-256 verifier is stored. Rotate by issuing a replacement key, updating the sender, and revoking the old key.
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAutomationKey"
+      responses:
+        "201":
+          description: Key metadata and one-time secret. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/AutomationKey"
+                  - type: object
+                    required: [key]
+                    properties:
+                      key:
+                        type: string
+                        description: One-time high-entropy secret; never log it or include it in URLs.
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /automation/keys/{key_id}/revoke:
+    post:
+      operationId: revokeAutomationKey
+      summary: Revoke a key for subsequent automation commands
+      description: Requires X-Arc-CSRF-Token. Already-admitted route operations are not cancelled.
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - name: key_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Key revoked; repeating the request is safe.
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /automation/commands:
+    get:
+      operationId: listAutomationCommands
+      summary: Read durable command admission audits, not raw commands or keys
+      parameters:
+        - $ref: "#/components/parameters/AutomationOffset"
+      responses:
+        "200":
+          description: Up to 100 newest records. Follow routeOperationId through the existing route-operation API for actual media completion.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AutomationCommandAudit"
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /automation/endpoints:
+    get:
+      operationId: listAutomationEndpoints
+      summary: Read source and destination automation numbers and friendly names
+      parameters:
+        - $ref: "#/components/parameters/AutomationOffset"
+      responses:
+        "200":
+          description: Up to 100 endpoints ordered by resource type, friendly name and ID.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AutomationEndpoint"
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /automation/sources/{id}/number:
+    put:
+      operationId: setSourceAutomationNumber
+      summary: Set or clear a source number with a current-value guard
+      description: Requires X-Arc-CSRF-Token. Normalizes leading zeros and rejects a duplicate source number or stale expectedAutomationNumber with 409. This is metadata only; media revisions and routes are unchanged.
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        $ref: "#/components/requestBodies/SetAutomationNumber"
+      responses:
+        "200":
+          description: Updated endpoint metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutomationEndpoint"
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /automation/destinations/{id}/number:
+    put:
+      operationId: setDestinationAutomationNumber
+      summary: Set or clear a destination number with a current-value guard
+      description: Requires X-Arc-CSRF-Token. Normalizes leading zeros and rejects a duplicate destination number or stale expectedAutomationNumber with 409. Source and destination number namespaces are independent.
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        $ref: "#/components/requestBodies/SetAutomationNumber"
+      responses:
+        "200":
+          description: Updated endpoint metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutomationEndpoint"
+        default:
+          $ref: "#/components/responses/AutomationError"
   /auth/status:
     get:
       operationId: getAdminAuthStatus
@@ -1250,12 +1407,38 @@ paths:
         "400":
           $ref: "#/components/responses/Problem"
 components:
+  requestBodies:
+    SetAutomationNumber:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              expectedAutomationNumber:
+                type: [string, "null"]
+                description: Exact currently stored value from the endpoint collection, or null if unassigned.
+              automationNumber:
+                type: [string, "null"]
+                pattern: "^[0-9]+$"
+                maxLength: 100
+                description: Null clears the number; omitted values are treated as null.
   securitySchemes:
     AdminSession:
       type: apiKey
       in: cookie
       name: arc_admin_session
   parameters:
+    AutomationOffset:
+      name: offset
+      in: query
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+        default: 0
+      description: Zero-based offset; automation collections return at most 100 records per request.
     CsrfToken:
       name: X-Arc-CSRF-Token
       in: header
@@ -1263,6 +1446,12 @@ components:
       schema:
         type: string
   responses:
+    AutomationError:
+      description: Administrator session required (401), CSRF rejected (403), resource missing (404), stale/duplicate number (409), invalid input (422), or database unavailable/unconfirmed (503). Administrator middleware may use the existing authentication error shape.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
     AuthenticationError:
       description: Administrator authentication or request validation failed.
       content:
@@ -1288,6 +1477,102 @@ components:
           schema:
             $ref: "#/components/schemas/ApiError"
   schemas:
+    CreateAutomationKey:
+      type: object
+      additionalProperties: false
+      required: [name, description, allowedIps, expiresAt]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        description:
+          type: string
+          maxLength: 1000
+        allowedIps:
+          type: array
+          minItems: 1
+          maxItems: 256
+          uniqueItems: true
+          description: Exact private-network or loopback IP addresses only, no CIDR ranges. Must also be allowed by listener configuration.
+          items:
+            type: string
+        expiresAt:
+          type: string
+          format: date-time
+          description: Required future expiry.
+    AutomationKey:
+      type: object
+      required: [id, name, description, ownerAdminId, scopes, allowedIps, createdAt, expiresAt, revokedAt, lastUsedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: string
+        ownerAdminId:
+          type: string
+          format: uuid
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [routes.write]
+        allowedIps:
+          type: array
+          items:
+            type: string
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: [string, "null"]
+          format: date-time
+        revokedAt:
+          type: [string, "null"]
+          format: date-time
+        lastUsedAt:
+          type: [string, "null"]
+          format: date-time
+    AutomationCommandAudit:
+      type: object
+      required: [id, keyId, peerIp, outcome, code, routeOperationId, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        keyId:
+          type: [string, "null"]
+          format: uuid
+        peerIp:
+          type: string
+        outcome:
+          type: string
+          enum: [accepted, rejected]
+        code:
+          type: string
+        routeOperationId:
+          type: [string, "null"]
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+    AutomationEndpoint:
+      type: object
+      required: [id, resourceType, friendlyName, automationNumber]
+      properties:
+        id:
+          type: string
+          format: uuid
+        resourceType:
+          type: string
+          enum: [source, destination]
+        friendlyName:
+          type: string
+        automationNumber:
+          type: [string, "null"]
     AdminAuthStatus:
       type: object
       required: [bootstrap_required, login_required]
@@ -1470,13 +1755,16 @@ components:
     Source:
       type: object
       required:
-        [id, friendlyName, sourceType, desiredState, currentRevision, revisionId, lifecycle, configuration]
+        [id, friendlyName, automationNumber, sourceType, desiredState, currentRevision, revisionId, lifecycle, configuration]
       properties:
         id:
           type: string
           format: uuid
         friendlyName:
           type: string
+        automationNumber:
+          type: [string, "null"]
+          description: Stable routing number, automatically assigned in Configuration order on upgrade and on creation. Independent source namespace; leading zeros are insignificant. Administrator edits do not change media revisions.
         sourceType:
           type: string
         desiredState:
@@ -1497,13 +1785,16 @@ components:
     Destination:
       type: object
       required:
-        [id, friendlyName, destinationType, desiredState, currentRevision, revisionId, lifecycle, configuration]
+        [id, friendlyName, automationNumber, destinationType, desiredState, currentRevision, revisionId, lifecycle, configuration]
       properties:
         id:
           type: string
           format: uuid
         friendlyName:
           type: string
+        automationNumber:
+          type: [string, "null"]
+          description: Stable routing number, automatically assigned in Configuration order on upgrade and on creation. Independent destination namespace; leading zeros are insignificant. Administrator edits do not change media revisions.
         destinationType:
           type: string
         desiredState:
@@ -1911,7 +2202,7 @@ components:
         mediaPath:
           type: string
           enum:
-            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, icecast_to_rtp_l16, rtp_l16_to_hls, rtp_l16_to_icecast, rtp_l16_to_alsa_l16, rtp_l16_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l16]
+            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, icecast_to_rtp_l16, rtp_l16_to_hls, rtp_l16_to_icecast, rtp_l16_to_alsa_l16, rtp_l16_to_wasapi_l16, rtp_l24_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l16]
         estimate:
           $ref: "#/components/schemas/RouteResourceEstimate"
     PlanRouteAssignmentRequest:
@@ -1950,7 +2241,7 @@ components:
         mediaPath:
           type: string
           enum:
-            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, icecast_to_rtp_l16, rtp_l16_to_hls, rtp_l16_to_icecast, rtp_l16_to_alsa_l16, rtp_l16_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l16]
+            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, icecast_to_rtp_l16, rtp_l16_to_hls, rtp_l16_to_icecast, rtp_l16_to_alsa_l16, rtp_l16_to_wasapi_l16, rtp_l24_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l16]
         estimate:
           $ref: "#/components/schemas/RouteResourceEstimate"
         assignment:

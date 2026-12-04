@@ -16,9 +16,10 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-mod resource_telemetry;
+mod output_ownership;
 #[cfg(target_os = "linux")]
 mod preview_fencing;
+mod resource_telemetry;
 
 use resource_telemetry::{ResourceTelemetry, CPU_SAMPLE_INTERVAL};
 
@@ -59,9 +60,28 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
     let cpu_utilization_ratio = optional_ratio_env("ARC_WORKER_CPU_UTILIZATION_RATIO")?;
     let memory_utilization_ratio = optional_ratio_env("ARC_WORKER_MEMORY_UTILIZATION_RATIO")?;
     let enable_preview_fencing = optional_bool_env("ARC_WORKER_ENABLE_PREVIEW_FENCING")?;
+    let enable_output_fencing = optional_bool_env("ARC_WORKER_ENABLE_OUTPUT_FENCING")?;
+    let enable_output_process_fencing =
+        optional_bool_env("ARC_WORKER_ENABLE_OUTPUT_PROCESS_FENCING")?;
+    let output_initial_enrollment =
+        optional_bool_env("ARC_WORKER_OUTPUT_FENCE_INITIAL_ENROLLMENT")?;
+    if output_initial_enrollment && !enable_output_fencing {
+        return Err(invalid_config(
+            "ARC_WORKER_OUTPUT_FENCE_INITIAL_ENROLLMENT",
+            "requires ARC_WORKER_ENABLE_OUTPUT_FENCING=true",
+        )
+        .into());
+    }
+    if enable_output_process_fencing && !enable_output_fencing {
+        return Err(invalid_config(
+            "ARC_WORKER_ENABLE_OUTPUT_PROCESS_FENCING",
+            "requires ARC_WORKER_ENABLE_OUTPUT_FENCING=true",
+        )
+        .into());
+    }
     #[cfg(not(target_os = "linux"))]
-    if enable_preview_fencing {
-        return Err(io::Error::other("preview process fencing requires Linux").into());
+    if enable_preview_fencing || enable_output_process_fencing {
+        return Err(io::Error::other("independent worker process fencing requires Linux").into());
     }
     #[cfg(target_os = "linux")]
     let preview_fence = if enable_preview_fencing {
@@ -70,6 +90,19 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
                 std::path::Path::new(&required_env("ARC_WORKER_PREVIEW_FENCE_LOCK")?),
                 std::path::Path::new(&required_env("ARC_WORKER_PREVIEW_HOST_PROC")?),
                 std::path::Path::new(&required_env("ARC_WORKER_PREVIEW_HOST_ID")?),
+            )
+            .map_err(port_error)?,
+        )
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let output_process_fence = if enable_output_process_fencing && !enable_preview_fencing {
+        Some(
+            arc_worker::WorkerProcessFence::acquire(
+                std::path::Path::new(&required_env("ARC_WORKER_OUTPUT_FENCE_LOCK")?),
+                std::path::Path::new(&required_env("ARC_WORKER_OUTPUT_HOST_PROC")?),
+                std::path::Path::new(&required_env("ARC_WORKER_OUTPUT_HOST_ID")?),
             )
             .map_err(port_error)?,
         )
@@ -135,6 +168,64 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
         ),
         None => None,
     };
+    let output_incarnation = if enable_output_fencing {
+        #[cfg(target_os = "linux")]
+        let incarnation = preview_runtime
+            .as_ref()
+            .map(|runtime| runtime.incarnation_id())
+            .unwrap_or_else(Uuid::new_v4);
+        #[cfg(not(target_os = "linux"))]
+        let incarnation = Uuid::new_v4();
+        Some(incarnation)
+    } else {
+        None
+    };
+    let media_pipeline: Arc<dyn MediaPipeline> = if let Some(incarnation) = output_incarnation {
+        let ownership = Arc::new(
+            arc_infrastructure::output_ownership::PgOutputOwnership::new(
+                pool.clone(),
+                worker_id,
+                incarnation,
+            )
+            .map_err(port_error)?,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let fence = if enable_output_process_fencing {
+                output_process_fence.as_ref().or_else(|| {
+                    preview_runtime
+                        .as_ref()
+                        .map(|runtime| runtime.process_fence())
+                })
+            } else {
+                None
+            };
+            if let Some(fence) = fence {
+                ownership
+                    .enroll_fenced(output_initial_enrollment, fence.identity(), |previous| {
+                        fence.previous_process_terminated(previous)
+                    })
+                    .await
+                    .map_err(port_error)?;
+            } else {
+                ownership
+                    .enroll(output_initial_enrollment)
+                    .await
+                    .map_err(port_error)?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        ownership
+            .enroll(output_initial_enrollment)
+            .await
+            .map_err(port_error)?;
+        Arc::new(output_ownership::OutputOwnedMediaPipeline::new(
+            media_pipeline,
+            ownership,
+        ))
+    } else {
+        media_pipeline
+    };
     worker.state = WorkerState::Warming;
     worker.last_heartbeat = Utc::now();
     registry
@@ -162,6 +253,12 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
         Some(runtime) => runtime.configure_client(client).map_err(port_error)?,
         None => client,
     };
+    let client = match output_incarnation {
+        Some(incarnation) => client
+            .with_process_incarnation(incarnation)
+            .map_err(port_error)?,
+        None => client,
+    };
     let client = client.with_assignment_recovery_gate();
     let recovery_control = client.clone();
     let mut connection_status = client.connection_status();
@@ -173,6 +270,8 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
         source_adapters = ?worker.capabilities.source_adapters,
         destination_adapters = ?worker.capabilities.destination_adapters,
         capacity_units,
+        enable_output_fencing,
+        enable_output_process_fencing,
         "ARC worker control supervisor started"
     );
 
@@ -214,6 +313,7 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
                         media_pipeline.as_ref(),
                         worker_id,
                         &recovery_control,
+                        enable_output_fencing,
                     )
                     .await
                     .map_err(port_error)?;
@@ -258,6 +358,7 @@ async fn reconcile_runtime_assignments(
     media_pipeline: &dyn MediaPipeline,
     worker_id: Uuid,
     control: &WorkerControlClient,
+    output_fencing: bool,
 ) -> Result<(), arc_application::PortError> {
     for snapshot in assignments.list_runtime_for_worker(worker_id).await? {
         let Some(destination_id) = snapshot
@@ -304,13 +405,31 @@ async fn reconcile_runtime_assignments(
                 code: "database_error",
                 message: error.to_string(),
             })?;
+        // The ownership adapter rechecks route intent under its own destination lock.
+        let guard = if output_fencing {
+            guard
+                .commit()
+                .await
+                .map_err(|error| arc_application::PortError {
+                    code: "database_error",
+                    message: error.to_string(),
+                })?;
+            None
+        } else {
+            Some(guard)
+        };
         if snapshot.desired_state == "running" && !removed {
-            if matches!(specification.configuration["destination"]["kind"].as_str(), Some("hls" | "icecast")) {
-                control.reconcile_streaming_start(
-                    snapshot.assignment.id,
-                    specification,
-                    snapshot.observed_state == "failed",
-                ).await?;
+            if matches!(
+                specification.configuration["destination"]["kind"].as_str(),
+                Some("hls" | "icecast")
+            ) {
+                control
+                    .reconcile_streaming_start(
+                        snapshot.assignment.id,
+                        specification,
+                        snapshot.observed_state == "failed",
+                    )
+                    .await?;
             } else {
                 media_pipeline.prepare(&specification).await?;
                 media_pipeline
@@ -324,8 +443,13 @@ async fn reconcile_runtime_assignments(
                     .await?;
             }
         } else if snapshot.desired_state == "stopped" && snapshot.observed_state == "stopping" {
-            if matches!(specification.configuration["destination"]["kind"].as_str(), Some("hls" | "icecast")) {
-                control.reconcile_streaming_stop(snapshot.assignment.id, &specification).await?;
+            if matches!(
+                specification.configuration["destination"]["kind"].as_str(),
+                Some("hls" | "icecast")
+            ) {
+                control
+                    .reconcile_streaming_stop(snapshot.assignment.id, &specification)
+                    .await?;
             } else {
                 media_pipeline
                     .stop(
@@ -338,13 +462,15 @@ async fn reconcile_runtime_assignments(
                 .mark_stopped(snapshot.assignment.id, snapshot.assignment.generation)
                 .await?;
         }
-        guard
-            .commit()
-            .await
-            .map_err(|error| arc_application::PortError {
-                code: "database_error",
-                message: error.to_string(),
-            })?;
+        if let Some(guard) = guard {
+            guard
+                .commit()
+                .await
+                .map_err(|error| arc_application::PortError {
+                    code: "database_error",
+                    message: error.to_string(),
+                })?;
+        }
     }
     Ok(())
 }

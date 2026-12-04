@@ -199,14 +199,79 @@ until the new session's assignment recovery is confirmed.
 
 ### Disconnected retry ownership design
 
-The selected direction is cross-platform ownership fencing. It is not yet
-implemented. Scheduling new retries pauses while control is disconnected;
+The source tree now implements an experimental, opt-in PostgreSQL output
+ownership adapter and media wrapper. It is not deployed or accepted for release.
+Scheduling new retries pauses while control is disconnected;
 an already-running recovery can still finish. A control-session row,
 heartbeat, expiring database lease, or PostgreSQL advisory lock alone cannot
 prove that a disconnected worker has stopped sending: a partitioned or
 stalled process can continue after the database considers it gone. The
 Linux-only preview process fence is optional and is not a general worker or
 destination fence.
+
+With `ARC_WORKER_ENABLE_OUTPUT_FENCING=true`, preparation checks the pinned
+assignment and current process incarnation without publishing or acquiring
+a claim. A replacement may therefore prepare while the old publisher owns
+the destination. Start and each recovery acquire or verify a
+non-expiring destination claim and recheck running intent, route removal and
+generation under destination serialization. The claim records destination,
+worker, process incarnation, assignment, pipeline and generation. Local
+Prepare/Start/recovery/Stop operations are serialized; a different preparation
+requires the previous output to be stopped first. Stop checks ownership, confirms
+local media shutdown, then releases the claim before returning success. Failed
+cleanup or database access keeps the claim and does not acknowledge completion.
+Cleanup of a target whose Start was never attempted checks its assignment and
+incarnation, rejects any own claim for that pipeline and stops only local
+prepared/failed media; it never releases the old publisher's claim. An attempted
+acquisition is tracked before the database call because an error may still have
+committed a claim, and therefore requires ordinary fenced Stop/release.
+Ownership authorization uses `arc-output-destination:{destination_id}`,
+separate from the controller's `arc-route-destination:{destination_id}` lock,
+which may be held while awaiting worker acknowledgements. Reusing the controller
+lock inside ownership checks causes a nested-lock deadlock.
+
+Enrollment rejects a new process while its predecessor holds claims. The
+worker's Hello uses the same incarnation as output enrollment and, when enabled,
+Linux preview fencing; the database rejects mismatched or missing incarnations
+for enrolled worker identities. Initial enrollment requires explicit operator
+verification that **all** unfenced publishers are stopped, including other worker
+identities that can access these destinations. The flag defaults to false and
+does not fence legacy workers, standalone diagnostics or external publishers.
+Claims are deliberately retained after process exit unless an independently
+verified process fence proves the prior publisher terminated. On Linux,
+`ARC_WORKER_ENABLE_OUTPUT_PROCESS_FENCING=true` uses the existing host-local
+inode lock and outer host proc/boot/PID-start identity. It persists that identity
+with the output incarnation and clears only matching prior-incarnation claims
+after independent termination proof, in the same transaction that enrolls the
+new incarnation. Probe errors, an alive/paused process, missing evidence or a
+different fence domain retain claims. This is not lease-based recovery and does
+not provide cross-host or Windows process evidence.
+
+Migration 0018 adds a fleet-level, initially disabled database policy. After
+coordinated exclusion of every unfenced publisher, setting
+`output_fencing_policy.required=true` rejects unenrolled worker sessions as well
+as mismatched incarnations. Enabling it fails while unfenced session rows remain;
+policy/session transactions serialize that check. Once enabled it cannot be
+silently disabled or deleted by policy writes. This policy does not stop already
+running media or fence external senders; operator exclusion remains mandatory.
+Windows/cross-host operator recovery and production rollout remain open.
+
+Focused tests cover competing claim acquisition, stale generations/incarnations,
+removed routes, lease expiry, failed media cleanup/release and serialized Stop
+during an in-flight recovery that completes after authorization becomes
+unavailable. A separate child-process database test holds a claim after closing
+its pool and verifies that both competing acquisition and replacement enrollment
+remain blocked after the child is killed. These are claim-store and mock-media
+tests. Two additional isolated real-output tests now use the production wrapper
+in separate publisher processes with distinct RTP L16 PCM identities and a TCP
+database relay that actually closes connections during partitions. They verify
+no competing PCM reaches the destination, pause/crash retention, failed Stop
+without release, authoritative stopped-intent rejection, confirmed Stop followed
+by replacement, and stale starts. The Linux process-evidence variant additionally
+proves a live process holds the inode lock, reclaims only after verified exit,
+rejects the stale incarnation and resumes real audio under the new owner. Both
+pass with fatal GStreamer criticals enabled. Native Windows/controller deployment,
+real Icecast in-flight recovery partitions and wider soak acceptance remain open.
 
 The implementation must provide a durable, exclusive output claim tied to the
 worker process incarnation, destination, assignment and generation. Claims

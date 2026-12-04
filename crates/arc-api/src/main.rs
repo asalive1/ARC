@@ -1,12 +1,14 @@
 use std::{
     env,
     error::Error,
+    future::IntoFuture,
     io,
     net::SocketAddr,
     sync::Arc,
 };
 
 use arc_api::{
+    automation::{self, AutomationConfig},
     router_with_database_and_admin_auth,
     router_with_database_worker_dispatcher_and_admin_auth, AdminAuth, WorkerCommandDispatcher,
 };
@@ -29,8 +31,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let database_pool = connect_postgres(&database_url).await?;
     migrate(&database_pool).await?;
     let admin_auth = AdminAuth::from_env(database_pool.clone()).await?;
+    let automation_config = AutomationConfig::from_env()?;
+    let worker_authenticator = worker_authenticator()?;
+    if automation_config.is_some() && worker_authenticator.is_none() {
+        return Err(invalid_config(
+            "ARC_AUTOMATION_CONFIG_FILE",
+            "requires configured worker control and route execution",
+        )
+        .into());
+    }
 
-    let api_router = if let Some(authenticator) = worker_authenticator()? {
+    let api_router = if let Some(authenticator) = worker_authenticator {
         let generation_store: Arc<dyn AssignmentGenerationStore> =
             Arc::new(PgAssignmentGenerationStore::new(database_pool.clone()));
         let dispatcher = Arc::new(WorkerCommandDispatcher::new_with_lease_pool(
@@ -53,11 +64,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
         .parse::<SocketAddr>()?;
     let listener = TcpListener::bind(bind_address).await?;
+    let automation_listener = if let Some(config) = &automation_config {
+        Some(TcpListener::bind(config.bind_address).await?)
+    } else {
+        None
+    };
 
     tracing::info!(%bind_address, "ARC API listening");
-    axum::serve(listener, api_router)
+    let api = axum::serve(listener, api_router)
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .into_future();
+    let automation = async {
+        if let (Some(listener), Some(config)) = (automation_listener, automation_config) {
+            tracing::warn!(bind_address = %config.bind_address, "private-network plaintext automation listener enabled; API keys are unencrypted in transit");
+            automation::serve(listener, config, database_pool.clone()).await
+        } else {
+            std::future::pending::<io::Result<()>>().await
+        }
+    };
+    tokio::select! {
+        result = api => result?,
+        result = automation => {
+            result?;
+            return Err(io::Error::other("automation listener exited unexpectedly").into());
+        }
+    }
     drop(database_pool);
     Ok(())
 }

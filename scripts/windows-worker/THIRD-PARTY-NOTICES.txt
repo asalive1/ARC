@@ -1,0 +1,30 @@
+This is a local-only experimental worker test package, not an approved release.
+Its exact binary provenance, dynamic dependency closure, source and notice
+obligations remain under review. Do not redistribute the package.
+
+The worker uses the official GStreamer MSVC 1.26.11 x86-64 runtime and
+development installers, verified against these SHA-256 values:
+Runtime: 31cbc21fa0950b5c1e79c80959b2799805cb05a7a35953a13a9f790776137605
+Development: af0a0720692052aaf5fb0cf2847ef34a87016ef0f914328d516f049e6c86f587
+https://gstreamer.freedesktop.org/data/pkg/windows/1.26.11/msvc/
+
+The selected app, coreelements, audioconvert, audioresample, RTP, RTP-manager,
+UDP and WASAPI plugin modules are not the full Base/Good/Bad plugin bundles.
+The GStreamer, GLib, proxy-libintl, libffi, ORC, PCRE2 and zlib notice files
+are under notices/gstreamer. Proxy-libintl is LGPL-2.0-or-later, not MIT.
+Corresponding source releases and build recipes/patches:
+https://gstreamer.freedesktop.org/src/
+https://github.com/GStreamer/cerbero/tree/1.26.11/recipes
+These links are not a complete source offer or release compliance finding.
+
+Worker-specific Windows normal/build Rust dependency metadata and available
+upstream license/notice files are under notices/rust. This conservative
+inventory includes build dependencies and is not an executable SBOM.
+ARC's own MIT and Apache license texts are under notices.
+
+native-inventory.json records the selected files, hashes and static imports.
+Static imports exclude the GCC runtime but do not capture every dynamic load.
+Windows system libraries, Universal CRT and the supported Microsoft VC runtime
+are prerequisites, not bundled by this package. The launcher uses only this
+private runtime and Windows system paths. Do not install a broad GStreamer
+MSI/MSYS2 distribution as a workaround for missing plugins or dependencies.

@@ -30,6 +30,8 @@ pub struct WorkerCapabilities {
     pub signal_generators: BTreeSet<String>,
     pub audio_backends: BTreeSet<String>,
     pub hardware_acceleration: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub media_paths: BTreeSet<String>,
     pub platform: Option<Platform>,
     pub architecture: Option<Architecture>,
 }
@@ -90,6 +92,8 @@ pub struct PipelineRequirements {
     pub signal_generators: BTreeSet<String>,
     pub audio_backends: BTreeSet<String>,
     pub hardware_acceleration: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub media_paths: BTreeSet<String>,
     pub platform: Option<Platform>,
     pub architecture: Option<Architecture>,
     pub capacity_units: u32,
@@ -228,6 +232,12 @@ impl Worker {
                 .hardware_acceleration
                 .difference(&self.capabilities.hardware_acceleration)
                 .map(|value| format!("hardwareAcceleration:{value}")),
+        );
+        missing.extend(
+            requirements
+                .media_paths
+                .difference(&self.capabilities.media_paths)
+                .map(|value| format!("mediaPath:{value}")),
         );
         if requirements
             .platform

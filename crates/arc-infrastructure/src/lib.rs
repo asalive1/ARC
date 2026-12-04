@@ -1,7 +1,9 @@
 pub mod assignments;
+pub mod automation;
 pub mod capacity_reservations;
 pub mod capacity_wait;
 pub mod catalog;
+pub mod output_ownership;
 pub mod pipeline_planning;
 pub mod postgres;
 pub mod routes;

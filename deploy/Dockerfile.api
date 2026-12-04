@@ -1,4 +1,4 @@
-FROM rust:1-slim AS build
+FROM rust:1-bookworm AS build
 
 WORKDIR /workspace
 COPY Cargo.toml Cargo.lock ./

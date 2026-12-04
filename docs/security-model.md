@@ -31,6 +31,16 @@ authentication. Store password verifiers using a modern password-hashing
 scheme. Store API-key hashes, show raw key once, scope/expire/revoke keys, and
 never log them.
 
+The user-approved initial automation transport is an explicit exception to
+network-TLS authentication: plain TCP is permitted only with explicit
+private-network opt-in, a specific private/loopback bind and exact private
+sender-IP allowlists on both listener and key. It is not safe on an untrusted
+or public network: the credential is visible in transit, IP filtering is not
+encryption, and captured commands can be replayed. Keep network isolation and
+host firewall restrictions in place; do not enable this listener by default.
+The administrator management API retains the existing session/CSRF and
+deployed TLS requirements. Native automation TLS is not implemented yet.
+
 ## Secrets, configuration, and audit
 
 Persist secret references and masked configuration, not plaintext. Secret

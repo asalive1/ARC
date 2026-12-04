@@ -34,6 +34,11 @@ impl IcecastFixture {
              <limits><clients>16</clients><sources>8</sources><burst-size>4096</burst-size></limits>\
              <authentication><source-password>{password}</source-password>\
              <admin-user>admin</admin-user><admin-password>test-only</admin-password></authentication>\
+             <mount><mount-name>/roundtrip-mp3</mount-name><username>source</username><password>{password}</password></mount>\
+             <mount><mount-name>/roundtrip-opus</mount-name><username>source</username><password>{password}</password></mount>\
+             <mount><mount-name>/recovery</mount-name><username>source</username><password>{password}</password></mount>\
+             <mount><mount-name>/bad-auth</mount-name><username>source</username><password>{password}</password></mount>\
+             <http-headers><header name='Connection' value='close' /></http-headers>\
              <hostname>127.0.0.1</hostname><listen-socket><port>{port}</port>\
              <bind-address>127.0.0.1</bind-address></listen-socket>\
              <paths><basedir>{root}</basedir><logdir>{root}</logdir></paths>\
@@ -137,6 +142,29 @@ impl IcecastFixture {
         .await
         .expect("Icecast source mount reaches the expected state")
     }
+
+    async fn wait_for_metadata(&self, mount: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
+                    .await
+                    .unwrap();
+                socket.write_all(b"GET /admin/stats HTTP/1.0\r\nAuthorization: Basic YWRtaW46dGVzdC1vbmx5\r\n\r\n").await.unwrap();
+                let mut response = Vec::new();
+                socket.read_to_end(&mut response).await.unwrap();
+                let response = String::from_utf8(response).unwrap();
+                assert!(response.starts_with("HTTP/1.0 200") || response.starts_with("HTTP/1.1 200"));
+                let source = format!("<source mount=\"{mount}\">");
+                if response.split_once(&source).and_then(|(_, tail)| tail.split_once("</source>"))
+                    .is_some_and(|(stats, _)| stats.contains("<title>Unknown - Unknown</title>"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("Icecast receives title metadata for the mount");
+    }
 }
 
 #[cfg(unix)]
@@ -180,7 +208,11 @@ async fn icecast_publishing_round_trips_mp3_and_ogg_opus_and_restarts() {
                 port,
                 payload_type: 96,
             };
-            let mount = format!("/{}", Uuid::new_v4());
+            let mount = match codec {
+                arc_domain::StreamingCodec::Mp3 => "/roundtrip-mp3",
+                arc_domain::StreamingCodec::Opus => "/roundtrip-opus",
+                _ => unreachable!(),
+            }.to_owned();
             let mut output = specification(
                 &source,
                 &DestinationMediaProfile::Icecast {
@@ -262,6 +294,9 @@ async fn icecast_publishing_round_trips_mp3_and_ogg_opus_and_restarts() {
                     media.observe(output.pipeline_id).await.unwrap().state,
                     PipelineObservedState::Running
                 ));
+                if codec == arc_domain::StreamingCodec::Mp3 {
+                    server.wait_for_metadata(&mount).await;
+                }
                 media.stop(input.pipeline_id, generation).await.unwrap();
                 media.stop(output.pipeline_id, generation).await.unwrap();
                 media.stop(output.pipeline_id, generation).await.unwrap();

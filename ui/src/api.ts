@@ -117,6 +117,7 @@ export type DestinationMediaProfile =
 interface CatalogRecord<Profile> {
   id: string;
   friendlyName: string;
+  automationNumber: string | null;
   desiredState: "disabled" | "enabled";
   currentRevision: number;
   revisionId: string;
@@ -149,6 +150,7 @@ export interface RoutePlan {
     | "rtp_l16_to_icecast"
     | "rtp_l16_to_alsa_l16"
     | "rtp_l16_to_wasapi_l16"
+    | "rtp_l24_to_wasapi_l16"
     | "alsa_l16_to_alsa_l16"
     | "alsa_l16_to_wasapi_l16"
     | "alsa_l16_to_udp_mpeg_ts"
@@ -296,6 +298,13 @@ async function readApiError(response: Response): Promise<ApiRequestError> {
     "message" in body && typeof body.message === "string" && body.message.trim()
   ) {
     return new ApiRequestError(response.status, body.message, body.code);
+  }
+  if (
+    typeof body === "object" && body !== null &&
+    "arcCode" in body && typeof body.arcCode === "string" &&
+    "title" in body && typeof body.title === "string" && body.title.trim()
+  ) {
+    return new ApiRequestError(response.status, body.title, body.arcCode);
   }
   return new ApiRequestError(response.status, "The API returned an invalid error response");
 }
@@ -552,6 +561,29 @@ export function fetchSources(
   fetcher: typeof fetch = globalThis.fetch,
 ): Promise<SourceRecord[]> {
   return requestJson("/sources", undefined, baseUrl, fetcher);
+}
+
+export interface AutomationEndpoint {
+  id: string;
+  resourceType: "source" | "destination";
+  friendlyName: string;
+  automationNumber: string | null;
+}
+
+export function setAutomationNumber(
+  kind: "input" | "output",
+  id: string,
+  expectedAutomationNumber: string | null,
+  automationNumber: string,
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<AutomationEndpoint> {
+  const resource = kind === "input" ? "sources" : "destinations";
+  return requestJson(`/automation/${resource}/${encodeURIComponent(id)}/number`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ expectedAutomationNumber, automationNumber }),
+  }, baseUrl, fetcher);
 }
 
 export interface ZephyrDiscoveredIdentity {
@@ -1115,6 +1147,7 @@ function isMediaPath(value: unknown): value is RoutePlan["mediaPath"] {
     value === "rtp_l16_to_icecast" ||
     value === "rtp_l16_to_alsa_l16" ||
     value === "rtp_l16_to_wasapi_l16" ||
+    value === "rtp_l24_to_wasapi_l16" ||
     value === "alsa_l16_to_alsa_l16" ||
     value === "alsa_l16_to_wasapi_l16" ||
     value === "alsa_l16_to_udp_mpeg_ts" ||

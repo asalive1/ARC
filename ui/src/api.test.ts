@@ -26,6 +26,7 @@ import {
   planRoute,
   planRouteAssignment,
   setDesiredRoute,
+  setAutomationNumber,
   setDesiredRoutesBatch,
   startAssignment,
   stopAssignment,
@@ -36,6 +37,25 @@ import {
 } from "./api";
 
 describe("API error details", () => {
+  it("saves a guarded routing number without changing media configuration", async () => {
+    const endpoint = { id: "input", resourceType: "source", friendlyName: "Input", automationNumber: "17" };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(endpoint)));
+    await expect(setAutomationNumber("input", "input", "1", "0017", "", fetcher)).resolves.toEqual(endpoint);
+    expect(fetcher).toHaveBeenCalledWith("/api/v1/automation/sources/input/number", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expectedAutomationNumber: "1", automationNumber: "0017" }),
+    });
+  });
+
+  it("preserves duplicate-number problem details for the configuration editor", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      arcCode: "automation_number_in_use", title: "Routing number is already assigned",
+    }), { status: 409 }));
+    await expect(setAutomationNumber("output", "output", "1", "2", "", fetcher))
+      .rejects.toMatchObject({ status: 409, code: "automation_number_in_use",
+        message: "API request failed with HTTP 409: Routing number is already assigned" });
+  });
+
   const route = {
     sourceId: "source-1", destinationId: "destination-1",
     expectedRouteRevision: 0, confirmReplace: false,
@@ -566,6 +586,28 @@ describe("catalog and route API", () => {
         }),
       },
     );
+  });
+
+  it("accepts an RTP L24 to WASAPI route plan", async () => {
+    const result = {
+      mediaPath: "rtp_l24_to_wasapi_l16",
+      estimate: {
+        capacityUnits: 2,
+        ingressPayloadBitsPerSecond: null,
+        egressPayloadBitsPerSecond: null,
+      },
+    };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify(result), { status: 200 }),
+    );
+    await expect(
+      planRoute(
+        { kind: "rtp_l24", bindAddress: "239.192.80.125", port: 5004, payloadType: 96 },
+        { kind: "wasapi_l16", device: "test-endpoint" },
+        "",
+        fetcher,
+      ),
+    ).resolves.toEqual(result);
   });
 
   it("plans a matching RTP L24 path", async () => {

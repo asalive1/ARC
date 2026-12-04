@@ -1,5 +1,33 @@
 # Delivery Plan and Git Strategy
 
+**Phase 5 extension - numbered routing and blank-source Unroute**
+
+The routing extension assigns persistent numbers in existing Configuration order
+once, with independent input/output sequences and automatic allocation on create.
+Assigned values survive media edits, deletion of other resources, and display
+reordering. Configuration displays padded IDs and provides a guarded number editor
+that remains available while media configuration is enabled. Canonical duplicates
+and stale edits are rejected without changing media revisions.
+
+`API:<key> SRC::DST:<number-or-name>` reuses transactional Unroute admission and
+generation-pinned, acknowledged Stop execution. Blank destinations, whitespace-only
+sources and quoted-empty sources remain invalid. Existing empty-output/error
+semantics are retained; admission is not a media-success acknowledgement.
+
+Validation passes five parser tests, two isolated catalog/allocation tests
+(including upgrade order, preserved reservations, concurrent creation, canonical
+uniqueness and deletion without sequence rewind), four automation tests including
+real TCP/RTP numeric/name Unroute and audit-failure rollback, two existing durable
+route-batch regressions, and 64 focused UI tests with a production type-check/build.
+These results do not close remaining Phase 4 release or Phase 5 GPO/TLS/acceptance
+gates.
+
+The test-server API/UI upgrade is deployed and healthy with migration 0020.
+Ten input and eight output numbers match Configuration order; current routes,
+media revisions, the worker process and its two active ownership claims were
+preserved. Sender/key allowlists were unchanged. Operator automation acceptance
+remains open; no positive live command from an unapproved workstation was sent.
+
 **Status:** Phase 1 implementation and the current Phase 2 routing scope are complete. External hardware, public-DNS/TLS, native-plugin, and release-artifact gates remain open and are not represented as passed. The Phase 2 routing scope is immediate/Take, explicit replacement, shared-source fan-out, and saved route presets/salvos; locks, concurrency, granular permissions, and user-facing undo/rollback remain explicitly deferred. Closeout verification passes 81 UI tests, 23 GStreamer tests, 16 default PostgreSQL/API tests, the fenced preview PostgreSQL test, Rust unit suites, production API/UI builds, and the live test-host health route. Remaining external gates include native hardware, final SRT receiver, public certificate issuance, ARM64/Windows smoke tests, package/license closure, and operator-approved release/tagging.
 
 Phase 3 audio is experimental and is deployed to the test host for live sender
@@ -380,11 +408,64 @@ remain open.
 | 5 - Signals and integrations | Normalized signal engine; SCTE-35/additional approved formats; mappings; GPO; Device Server mock/native plugin; automation command listener | Signal timing, plugin state/reconnect, permissions/audit, device acceptance |
 | 6 - Hardening | Backup/restore; security/permission and fault-injection suites; performance/soak; ARM64/Windows validation; operations/install docs | Full definition of done and acceptance report; unresolved gaps explicitly listed |
 
-Phase 4 transport expansion work is in progress on the committed Phase 3
-baseline. UDP MPEG-TS, HLS, Icecast AAC/MP3/Opus, ALSA output and WASAPI
-profiles are being implemented with capability-gated Linux/Windows behavior.
-External endpoints, live playback, Windows WASAPI hardware and release-platform
-validation remain acceptance gates.
+The operator initially approved Phase 5 source work in parallel with the
+remaining Phase 4 gates. On 2026-12-04 the operator additionally approved a
+coordinated test-server deployment and brief route interruption.
+The supplied TCP plain-text route/GPO grammar and EOF-per-connection semantics
+are recorded in the [component design](component-design.md#automation-command-contract).
+The domain parser passes four focused tests covering all six supplied command
+examples, quoted names, zero-padded number normalization, malformed/combined
+command rejection and credential redaction. No dependency was added.
+The source-tree route slice now includes a disabled-by-default separate TCP listener,
+bounded EOF framing, explicit private-network plaintext opt-in, exact sender-IP
+filters and per-peer/per-key rate limits. The user approved private plaintext
+and required administrator key-management APIs before listener enablement.
+Those APIs issue scoped, hashed, expiring keys with one-time secret display,
+list metadata and revoke keys; guarded endpoint-number assignment is also
+available. Route admission and its audit are atomic and reuse the existing
+durable replacement workflow. Real loopback RTP PCM identity verifies numeric
+Take and case-insensitive quoted-name replacement through TCP, followed by
+clean Unroute. Negative integration checks cover admin/CSRF, key/IP/scope,
+expiry, rate, revocation, ambiguous identities and audit rollback. Existing
+batch atomicity/idempotency and controller replacement regressions pass.
+Final parser/framing/configuration tests, API all-targets type-check, new-module
+formatting and OpenAPI duplicate-key/local-reference/operation-ID checks pass.
+No new dependency was added by that source-only milestone. At that point GPO,
+native TLS, key-management UI, linked rotation metadata, live sender acceptance
+and deployment remained open; it was not full Phase 5 completion or deployment
+approval.
+
+The subsequently approved test rollout is now deployed: API/UI
+`arc-phase45-{api,ui}:20261204` and worker
+`arc-phase45-worker:20261204a`. The listener is available at
+`192.168.50.155:9995` with the approved exact sender allowlists and temporary,
+scoped, expiring test key. Verification access from this workstation was
+removed afterward. Migrations through 0019, API/UI readiness, four recovered
+running routes/output claims, required output fencing and restart recovery
+with initial enrollment disabled were verified. Real TCP replacement and
+restoration completed; packet captures measured the 440 Hz test output
+switching to the currently silent ALSA-1 feed and back to 440 Hz.
+The original source/destination route mappings were restored.
+
+Phase 4 Linux packaging now includes the selected HTTP/HLS and MP3/Ogg-Opus
+Icecast plugins and runtime dependencies, not broad codec bundles. The final
+image generated four HLS segments and decoded the HTTP-served playlist to
+48 kHz stereo S16LE PCM with fatal criticals enabled. The packaged HTTP cache
+permission issue was fixed for the non-root worker. Plugin metadata and
+selected source/notice inclusion were checked; release license closure is
+not implied. Full operator automation-sender, physical/remote transport,
+Windows fleet and release acceptance remain open. GPO, native automation TLS,
+key-management UI and linked rotation metadata are not complete.
+
+The following Phase 4 milestones describe earlier implementation and isolated
+evidence; the test rollout above supersedes their Linux source-only deployment
+status. UDP MPEG-TS, HLS, selected Icecast MP3/Opus, ALSA output and WASAPI
+profiles have capability-gated Linux/Windows implementations. AAC publishing
+remains explicitly deferred.
+External endpoints, wider live playback and release-platform validation remain
+acceptance gates. The delivered local-only Windows diagnostic now has
+operator-confirmed clean RTP L24 playback through Dante DVS for its configured
+60-second run; this is not controller-driven lifecycle or a 60-minute soak.
 
 The source-tree native-output milestone fixes RTP L16 endian conversion for
 ALSA/WASAPI, Linux/Windows backend placement, and shared ALSA output. Tests
@@ -469,8 +550,80 @@ regression pass separately. The locked workspace test-target check and OpenAPI
 parsing with all 182 local references pass. The one-hour soak and other ignored
 acceptance tests were not run for this milestone.
 
-Next: resolve ambiguous authentication failures and disconnected-control retry
-behavior, then complete reviewed runtime plugin packaging/license closure,
+The source-tree output-ownership milestone adds opt-in, non-expiring PostgreSQL
+claims bound to destination, assignment/generation, worker and process
+incarnation. The media wrapper checks preparation, Start/recovery and Stop,
+releasing only after confirmed local shutdown. Focused claim-store tests cover
+competing acquisition, expired assignment leases, stale identities and route
+removal; a child-process test verifies retention through closed database
+connections and process death. Mock-media tests cover failed cleanup/release and
+concurrent Stop during partitioned in-flight recovery. Existing controller-client
+regressions pass. This foundation was not deployed or complete ownership
+acceptance; the next milestone below adds real-output partition tests, fleet
+enforcement and Linux process-evidence recovery. Native Windows integration,
+Windows/cross-host recovery and coordinated production rollout remain open.
+
+Validation passes five new ownership tests, 36 controller-client regressions,
+15 isolated PostgreSQL tests and the worker test-target type-check. The existing
+`capacity_wait::tests::fifo_cancel_expiry_and_idempotency` lock-observation test
+times out in this fixture; the same timeout reproduces against unchanged `HEAD`
+without the output-ownership migration. It was not changed or counted as passed.
+
+The next ownership milestone passes two separate-process real RTP L16 tests with
+distinct PCM identities and actual database connection partitions, including
+pause, failed Stop, confirmed Stop/replacement, stale starts and crash retention.
+The Linux variant uses a read-only outer host-proc mount and shared inode lock
+to verify process exit, reclaim matching claims, reject the stale incarnation
+and resume real audio. Both pass with fatal GStreamer criticals. Two new database
+tests verify probe-error retention and fleet policy rejection of unenrolled
+sessions, including protected policy enablement. The source remains opt-in and
+undeployed; Windows/cross-host recovery, controller/native integration,
+reviewed packaging and live/soak closeout remain open.
+
+User decision 2026-12-03: accept the documented compatible Icecast server
+profile for Phase 4 MP3/Ogg-Opus publishing: mount-specific source credentials
+and a `Connection: close` response header, without disabling title metadata.
+Default-server and arbitrary server/proxy compatibility are deferred.
+Three configured real-Icecast media tests pass with fatal GStreamer criticals
+on GStreamer 1.22/Icecast 2.4.4; the real API/worker/PostgreSQL recovery and
+Stop-cancels-retry integration also passes. Live endpoint acceptance remains
+open.
+
+The operator-approved 3,600-second standalone Windows/Dante diagnostic began
+on 2026-12-03 at 17:25:36 -05:00 using a separate configuration. Its pipeline
+ran for 3,600.15 seconds and exited at 18:25:36 -05:00 with no reported media
+error and WASAPI reset at shutdown. The operator confirmed clean, continuous
+audio throughout with no noticed dropouts. Its PowerShell harness failed to
+capture the native exit code and therefore returned an error; automated
+exit-code acceptance is not counted as passed. The diagnostic process was
+confirmed gone before controller-driven audio began.
+
+The current Windows MSVC worker now has a local-only experimental installer
+and private eight-plugin runtime. Native controller acceptance passes over
+trusted WSS and PostgreSQL `verify-full` TLS with fleet fencing required:
+actual distinct RTP payloads verify Take, explicit replacement, stale Start
+rejection, reconnect, Unroute and complete durable release. This exposed and
+fixed a nested controller/worker destination-lock deadlock; ownership now uses
+an independent lock domain while controller route serialization is preserved.
+Replacement preparation does not publish or acquire the destination. Cleanup
+of an unstarted failed target retains the previous publisher's claim, and
+ambiguous acquisitions still require fenced Stop/release. Five PostgreSQL
+ownership tests, four wrapper tests and both real-output tests pass; three
+native WASAPI endpoint/PCM tests and four native wrapper tests pass.
+An additional approved controller-driven RTP L24-to-Dante WASAPI Take ran
+from 18:28:23 to 18:30:24 -05:00 for 120.35 seconds. The assignment remained
+Running, Unroute succeeded, the assignment was Stopped and durable claims
+were zero. The operator confirmed clean continuous audio and Stop at the end.
+The final candidate passes all 28 native hash checks, a 467-file installation
+copy check, no-overwrite and missing-configuration checks; its generated
+registry cache is removed and source fingerprints are included. These are
+local acceptance results, not release provenance approval.
+Reviewed release/source obligations, coordinated rollout and remaining live
+transport/soak acceptance are still open. This is not a Phase 4 completion or
+permission to upgrade the live fleet.
+
+Next: complete disconnected-control ownership/recovery acceptance, reviewed
+runtime plugin packaging/license closure,
 native ALSA/WASAPI support and hardware checks,
 then coordinated deployment and end-to-end/soak acceptance. Profile enums or
 launch descriptions alone do not establish those transports as functional.

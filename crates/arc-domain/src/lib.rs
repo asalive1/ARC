@@ -1,3 +1,4 @@
+pub mod automation;
 pub mod media;
 pub mod worker;
 pub mod zephyr;

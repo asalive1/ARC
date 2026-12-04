@@ -5,6 +5,124 @@ and the operator UI. An opt-in `worker` profile adds the worker service. The
 API applies SQLx migrations before opening its HTTP listener. PostgreSQL data
 persists in the `postgres_data` named volume.
 
+## Current Phase 4/5 test-server rollout (2026-12-04)
+
+The operator-approved coordinated deployment on `192.168.50.155` now runs
+`arc-phase5-api:20261204-numbers`, `arc-phase5-ui:20261204-numbers` and
+`arc-phase45-worker:20261204a`. This supersedes the older deployment and
+source-only status notes below for the Linux test server. It is an experimental
+acceptance candidate, not production/release approval.
+
+The automation listener is enabled at **192.168.50.155:9995**. Both listener
+and test key allow exactly `192.168.50.214`, `192.168.50.145`,
+`192.168.50.146`, `192.168.50.147`, `192.168.50.150`,
+`192.168.50.151` and `192.168.50.152`. Temporary workstation verification
+access was removed from both lists and a subsequent connection was explicitly
+rejected. The operator-selected test credential is stored only as a SHA-256
+verifier, has only `routes.write`, and expires **2027-01-03 14:27:03 UTC**.
+It is a temporary test exception, not the normal high-entropy key provisioning
+policy; do not copy it into source, logs or production.
+
+Use one UTF-8 command per connection and close the sending side after the
+complete command, without a newline:
+
+```text
+API:<test-key> SRC:'Input name':DST:'Output name'
+API:<test-key> SRC:001:DST:001
+API:<test-key> SRC::DST:008
+```
+
+There is no TCP acknowledgement. Inspect the route operation and observed
+assignment state, then listen at the receiver. Migration 0020 has assigned
+stable numbers to all ten inputs and eight outputs in Configuration order.
+`ARC Test ALSA 440` is `001`, `ZC-Detroit-UDP` is `010`, and `TO Linux-S4`
+is output `008`. Configuration displays padded numbers and allows guarded
+administrator edits without stopping media. An exactly empty source requests
+Unroute; the last example disconnects the current source from output `008`.
+GPO execution is still explicitly unsupported.
+
+The deployment uses `compose.phase45.yaml` through `./compose-media` in
+`/home/woafr/arc-ui-preview`. The API retains its loopback-only HTTP publishing.
+Its TCP listener binds the pinned container address `172.18.0.3:9995`, published
+only on the approved host interface; inbound peer identity was verified through
+Docker's port mapping. Do not substitute the host address for the container
+bind address. The worker has output/process fencing enabled, initial enrollment
+disabled, and the database requires fenced control sessions. Do not disable
+that policy or restore an older database as a routine rollback.
+
+Original coordinated-rollout verification included migrations through 0019,
+healthy API/UI, four recovered
+running assignments and durable output claims, matching process/control
+incarnations, and a real fenced worker restart after independently verifying
+the old host process exited. Actual TCP replacement and restoration completed.
+RTP output B changed from measured 440 Hz PCM to the currently silent ALSA-1
+feed and back to 440 Hz; output A independently confirmed the silent feed.
+This does not establish that ALSA-1 has a live audio source.
+
+The subsequent numbered-routing/Unroute upgrade applied migration 0020 and
+recreated only API/UI. Health checks, the UI's proxied API readiness endpoint,
+and the served `index-Cau56Hbw.js` bundle passed. All ten source and eight
+destination numbers match pre-upgrade Configuration order. Existing media
+revisions, route mappings, the running worker container/PID, its two current
+durable output claims, fencing policy, listener configuration and key metadata
+were unchanged. Isolated real-TCP/RTP tests verify numeric and named blank-source
+Unroute stops media, with rejection/audit-failure cases leaving audio unchanged.
+Positive live-sender acceptance is still the operator's next step; workstation
+access was not re-added to either allowlist. Fresh private pre/post database
+dumps, the checksummed API/UI images and deployment receipt are retained under
+`backup/phase5-numbers-20261204-32d118d3`.
+
+The final worker image also generated four HLS AAC segments and a playlist,
+then decoded the served playlist through its HTTP/HLS/AAC runtime to 48 kHz
+stereo S16LE PCM with fatal GLib criticals enabled. A writable non-root cache
+fix avoids the HTTP stack's dconf cache-permission criticals. Required
+HLS/HTTP/Icecast factories and plugin license metadata were checked in the
+packaged image. This is not external Icecast/SRT or receiver listening/soak
+acceptance.
+
+Private database dumps, prior configuration/images, checked source/image
+archives, packet captures and acceptance metadata are retained under
+`backup/phase45-automation-20261204-32d118d3`. The final source archive SHA-256
+is `94150534d0cd709a7d0a754ddbcc041483cf52cc54ca7c28f7bdc081ae1329f7`.
+Hard-refresh the operator UI after deployment. Windows installation, remaining
+physical/transport acceptance and exact release licensing/SBOM signoff remain
+separate gates.
+
+## Icecast metadata compatibility
+
+For Phase 4, the operator accepted the documented compatible MP3/Ogg-Opus
+server profile on 2026-12-03: mount-specific source credentials and a
+`Connection: close` response header. Default-server and arbitrary server/proxy
+compatibility are deferred, not silently treated as supported.
+With Ubuntu 26.04's GStreamer
+1.28.2, libshout 2.4.6 and Icecast 2.5.0, this avoids a metadata negotiation
+stall without disabling title updates. The corresponding configuration shape
+is:
+
+```xml
+<mount>
+  <mount-name>/your-mount</mount-name>
+  <username>source</username>
+  <password>YOUR_SOURCE_PASSWORD</password>
+</mount>
+<http-headers>
+  <header name="Connection" value="close" />
+</http-headers>
+```
+
+Use the destination's actual mount and source credentials; protect the server
+configuration as a secret. The header applies server-wide and can affect
+connection reuse. Evaluate it with the Icecast operator before changing a
+shared server. This workaround is validated only in isolated tests, not on
+arbitrary servers, TLS configurations or proxies. Without it, the affected
+combination may remain Starting while metadata negotiation stalls.
+
+Three configured real-Icecast media tests passed with fatal GStreamer criticals
+on GStreamer 1.22/Icecast 2.4.4, covering round-trip publishing, bad credentials
+and transient recovery. The real API/worker/PostgreSQL
+`icecast_disconnect_recovers_and_stop_cancels_retry` test also passed.
+These are isolated engineering results, not live endpoint or soak acceptance.
+
 ## Experimental Zephyr audio test on 192.168.50.155
 
 The Phase 3 API, UI and fenced worker are deployed for live audio testing, not
@@ -386,6 +504,79 @@ legacy worker for that identity has stopped; remove that setting immediately
 after enrollment. Do not roll back to an unfenced worker without a separately
 verified recovery procedure.
 
+### Experimental output ownership (source only)
+
+Do not enable this on the live deployment as an uncoordinated upgrade. Apply
+migration `0017_output_ownership.sql` only with a compatible controller/worker
+candidate in an isolated environment first. Source protocol 3 still requires
+coordinated controller and worker rollout.
+Migration `0018_output_process_evidence.sql` adds independent-process recovery
+evidence and the initially disabled fleet-enrollment policy.
+
+`ARC_WORKER_ENABLE_OUTPUT_FENCING=true` selects the experimental durable
+destination-ownership wrapper; unset/false preserves the existing worker path.
+Before first enrollment, independently confirm that every unfenced publisher
+that could use the destinations is stopped, including other worker identities,
+standalone diagnostics and external senders. Only then set
+`ARC_WORKER_OUTPUT_FENCE_INITIAL_ENROLLMENT=true`; remove it after enrollment.
+The worker uses a fresh process incarnation, shared with Linux preview fencing
+when both are enabled. Enrolled worker sessions reject legacy/mismatched
+incarnations, but this does not enforce fencing across an entire mixed fleet.
+
+Claims do not expire. Start/recovery require a successful authoritative database
+check. Stop completes only after local shutdown and durable release succeed.
+Ownership uses a separate destination-lock domain: the controller keeps its
+route-intent lock while awaiting media acknowledgements. Reusing that lock
+inside the worker would deadlock Start/Stop. Prepare can stage a non-publishing
+replacement while the previous claim remains; Start still requires exclusive
+ownership. Failed or cancelled unstarted targets can be cleaned locally after
+an authoritative check that they hold no claim, without releasing the previous
+publisher's claim. Any attempted acquisition, including an ambiguous failure,
+requires the full fenced Stop/release path.
+Database failure, failed cleanup, a paused/crashed worker or ambiguous in-flight
+media operation must leave the destination blocked. Without the independently
+verified Linux process evidence described below, a new worker process cannot
+enroll while previous claims remain, even after a normal exit. Windows/cross-host
+operator recovery tooling is not implemented. Do not delete claims
+or change enrollment to force takeover without independently confirmed output
+quiescence and exclusion of the old process.
+
+Linux-only independent recovery uses
+`ARC_WORKER_ENABLE_OUTPUT_PROCESS_FENCING=true` together with
+`ARC_WORKER_OUTPUT_FENCE_LOCK`, `ARC_WORKER_OUTPUT_HOST_PROC` and
+`ARC_WORKER_OUTPUT_HOST_ID`. The lock must be a persistent, shared host-local
+regular-file inode; the host ID must be unique/uncloned and host proc a read-only
+outer root procfs mount, with the same constraints as preview fencing. When
+preview fencing is also enabled, the worker reuses its existing fence and
+incarnation instead of acquiring a competing lock. Initial output enrollment
+must still be explicitly authorized after excluding unfenced publishers.
+Recovery succeeds only for previously recorded, independently verified process
+evidence in this domain; old claims without evidence and Windows/cross-host
+claims stay blocked. A paused/alive process or failed probe never authorizes
+takeover.
+
+After verifying all unfenced publishers are stopped and excluding their stale
+control sessions, enable fleet enforcement in the coordinated candidate database:
+
+```sql
+UPDATE output_fencing_policy SET required = TRUE WHERE singleton;
+```
+
+This write rejects remaining unfenced sessions. All subsequent workers must
+enroll and send the matching incarnation. The policy cannot subsequently be
+deleted or changed back to false by normal policy writes; do not treat rolling
+back to an unfenced binary as a supported recovery action. It does not terminate
+media, prove output shutdown or protect against external publishers.
+
+Focused isolated claim-store and mock-media tests pass. Two separate-process
+real RTP tests also pass with fatal GStreamer criticals through actual database
+connection partitions, pause, failed Stop, confirmed Stop/replacement and crash.
+The Linux process-evidence variant verifies safe reclaim and resumed audio
+after proven process exit. Controller/native integration, real Icecast
+in-flight recovery under database loss, coordinated fleet rollout and reviewed
+Windows worker packaging remain open. This feature is not part of the
+delivered standalone Windows audio diagnostic.
+
 Before the transition, `backup/pre-media.dump`, `backup/pre-media.env` and
 the original helper were retained privately. The worker/ingress and updated
 UI image archives, source snapshots and SHA256 manifests are also retained
@@ -597,11 +788,59 @@ operating system cannot provide a metric, that metric remains unknown and its
 pressure guard is unbounded; the worker logs a startup warning when no value is
 available.
 
+### Experimental Windows worker acceptance package
+
+A local-only Windows x86-64 worker candidate is prepared in the operator's
+`Documents\ARC-Windows-Worker-Local` folder. Its `Install.cmd` copies the payload
+to `%LOCALAPPDATA%\ARC-Worker-Experimental` without overwriting an existing
+installation or starting the worker. It does not change PowerShell execution
+policy, install a service, open the firewall, or modify the live deployment.
+See [configuration and acceptance instructions](../scripts/windows-worker/README.txt).
+The package contains no credentials or approved live endpoint; do not connect
+its protocol-3 worker to the currently deployed protocol-2 controller.
+The complete local archive is
+`Documents\ARC-Windows-Worker-Experimental-20261203.zip`; extract it before
+running `ARC-Windows-Worker-Local\Install.cmd`. Archive extraction preserves
+the required empty private plugin directory and all 469 files match the
+candidate. `package-manifest.json` records file hashes; the sibling `.sha256`
+file records the archive hash. Packaging normalizes ZIP timestamps because
+some upstream notice files predate ZIP's 1980 minimum; file contents are unchanged.
+
+The selected official MSVC 1.26.11 runtime has eight plugins: coreelements,
+app, audioconvert, audioresample, RTP, RTP-manager, UDP and WASAPI. It does not
+bundle HLS/Icecast/SRT encoders or general decoder plugins. Advertised media
+paths remain capability-gated. Exact release provenance, dynamic dependency
+closure, source obligations and owner approval remain open; this is not a
+production release and must not be redistributed.
+
+On 2026-12-03, the current worker passed isolated native controller testing over
+trusted WSS and PostgreSQL `verify-full` TLS, with a unique identity and fleet
+fencing required. Actual loopback RTP payload measurements verified Take,
+explicit replacement, stale Start rejection, WSS reconnect, Unroute and complete
+claim release. Two-second settled samples contained only the expected PCM
+identity (at least five packets, with zero other/mixed/invalid packets); after
+Unroute both identities had zero new packets. Replacement used four configured
+capacity units to provide staging headroom. The native WASAPI endpoint/PCM
+tests and four ownership/cleanup tests also pass with the selected runtime.
+Installer copy/hash, no-overwrite and missing-configuration checks pass in a
+temporary installation; the operator's actual installation is unchanged.
+The approved physical controller-driven RTP L24-to-Dante WASAPI test then
+ran for 120.35 seconds on the audio interface `192.168.87.30`. The operator
+confirmed continuous clean audio and Stop at the end; actual Take/Unroute
+completed, the assignment was Stopped and durable claims were zero.
+Final candidate validation checks all 28 native hashes and 467 installed
+files, rejects overwrite and missing configuration, and removes the generated
+registry cache. Host source fingerprints are included, but do not replace
+exact corresponding-source/build or release approval. The acceptance worker
+was stopped after quiescence; the operator's installation remains unchanged.
+This is not live rollout acceptance.
+
 ### Windows worker development build
 
 The UI remains browser-based and the API/PostgreSQL remain separate services;
-the Windows native component is the media worker. This is not yet a Windows
-installer or deployment package. A Windows x86-64 development build was
+the Windows native component is the media worker. This MSYS2 development build
+is not the experimental MSVC installer above or an approved deployment package.
+A Windows x86-64 development build was
 verified in debug and release profiles with an isolated MSYS2 UCRT64 toolchain
 (Rust 1.100.1, GCC 16.2.0, GStreamer 1.28.9). Its GStreamer Base, Good and
 Bad packages were used only for development tests and are not an approved
@@ -628,11 +867,14 @@ development plugin collection. The project's own license texts and final
 distribution review also remain open.
 
 GStreamer's official Windows MSVC build is another runtime candidate for
-review. It has not been tested with the ARC worker, and its plugin and DLL
-closure, notices, and distribution terms have not been approved; see the
+review. An isolated cross-built ARC worker initialized against a narrow
+selection of its plugins, but its complete plugin and DLL closure, notices,
+and distribution terms have not been approved; see the
 [licensing inventory](licensing.md). Do not treat the upstream installer as
 an ARC deployment package or assume that all bundled plugins meet the
-media-stack policy.
+media-stack policy. With the current source tree, Windows graph and L16/L24
+PCM conversion tests also passed against the isolated MSVC plugin selection
+without opening an audio device.
 
 An isolated Windows x64 runtime experiment used only the GStreamer core,
 WASAPI, RTP, RTP manager, UDP, audio converter, app and test-tone plugins.
@@ -656,8 +898,97 @@ worker identity or open database access merely to test this build.
 The source-tree output editor accepts a WASAPI endpoint ID, not a display
 name. The GStreamer `gst-device-monitor-1.0 Audio/Sink` utility may list device
 properties on the target machine; for a specific device use its full
-`device.id` rather than a default-role identifier. Only RTP L16 to WASAPI
-output is currently planned. A Windows physical-device test remains necessary.
+`device.strid` from the `wasapi` provider rather than a default-role
+identifier. RTP L16 and stereo 48 kHz
+RTP L24 can be routed to WASAPI; L24 is converted to 16-bit PCM, then adapted
+to the device's native sample format, including float-only endpoints. A Windows
+physical-device test remains necessary. The worker advertises the L24-to-WASAPI
+media path explicitly, so an older worker that only reports the separate L24
+input and WASAPI output adapters is not eligible for this route.
+
+The source tree also includes `arc-audio-check`, a standalone diagnostic that
+uses the worker's media pipeline without connecting to the API or PostgreSQL.
+It is not a worker, installer, ownership fence, or substitute for live-route
+acceptance. Use only a test input and audio output, never a production route.
+The experimental local package's `List-Devices.cmd` lists endpoint IDs, and
+`Run-Audio-Check.cmd` reads `config.json` for a bounded check (or press Ctrl+C).
+These launchers restrict GStreamer's plugin paths to the package. For example:
+
+```json
+{
+  "source": {
+    "kind": "rtp_l24",
+    "bindAddress": "239.192.80.125",
+    "port": 5004,
+    "payloadType": 96,
+    "multicastInterface": "Ethernet"
+  },
+  "destination": {
+    "kind": "wasapi_l16",
+    "device": "replace-with-device.strid"
+  },
+  "durationSeconds": 60
+}
+```
+
+Replace the example network settings and device ID with the actual test
+configuration. The diagnostic lists specific endpoints from the `wasapi`
+provider used by ARC's sink. On Windows with multiple NICs, `multicastInterface`
+may be set to the receive NIC's IPv4 address; keep `bindAddress` set to the
+multicast group. Omit `multicastInterface` if it is not needed. A
+successful start does not prove that packets are arriving or
+audio is audible; a listener must verify playback. The operator approved a
+local-only experimental diagnostic installer for the test PC, not a released
+or production worker package. Its isolated Windows build listed specific
+endpoints using the `wasapi` provider, including when `wasapi2` was also
+present; this did not test playback. The local test package is not approved
+for redistribution and does not close the runtime license-review gate.
+After correcting float-only output negotiation, a bounded live RTP L24
+check on the test PC negotiated stereo 48 kHz F32LE and wrote frames into
+the Dante DVS WASAPI output. On 2026-12-03, the operator confirmed clean
+audible playback through DVS Transmit 1-2 for approximately one minute, then
+Stop. The diagnostic configuration had `durationSeconds: 60`, so that Stop
+was expected. The tested executable SHA-256 was
+`a39b12d24c1a3d361b9a299792fc9549379e87d1df31e661ea27790ab2ab18d1`.
+The separate approved hour-long diagnostic subsequently ran for 3,600.15
+seconds, ending at 18:25:36 -05:00. The operator confirmed clean continuous
+audio with no noticed dropouts. No media error was reported and WASAPI reset
+at shutdown; the harness failed to capture the native exit code, so its
+automated exit-code assertion is not counted as passed. The diagnostic process
+was confirmed gone before the controller-driven test described above.
+Other physical-device and wider live transport acceptance remain open.
+
+### Phase 4 acceptance preparation
+
+The operator can prepare the following while the engineering and release
+gates remain open:
+
+- A Windows x64 test machine with a working audio output, speakers or headphones,
+  and permission to run the reviewed worker package once it is available.
+  Record the Windows version, audio-device model, and full WASAPI endpoint ID.
+- A known-good stereo 48 kHz RTP L16 or L24 source reachable from that machine
+  for WASAPI testing. L16 is still required for HLS and Icecast publishing, plus
+  approved test destinations for the other selected transports: an RTP/UDP
+  receiver, an SRT peer, a writable HLS directory and web server, and an
+  Icecast server with a test mount. Identify unavailable endpoints as pending;
+  never use a production mount or route for disruption tests without approval.
+- A coordinated test window, permission to interrupt the test streams, and
+  secure network connectivity for the matching API, worker and PostgreSQL.
+  The operator should supply credentials through the approved secret mechanism,
+  not in chat or test reports. A protocol-3 rollout must not mix old and new
+  workers.
+- A listener who can verify playback and report interruptions, plus time for
+  a 60-minute baseline soak on the selected live paths. Record build/package
+  identities, test configuration, start/end times, playback results, observed
+  route state, errors and recovery behavior without recording secrets.
+
+After an approved package and coordinated rollout are available, exercise
+start, stop, replacement, reconnect and controlled endpoint outage/recovery,
+including WASAPI playback, HLS playback and Icecast audio/metadata. Compare
+the results with the intended routes and retain the evidence. A failed or
+unavailable test remains an open acceptance item; this checklist does not
+replace the isolated ownership-partition tests or release/license review.
+Physical GPIO closures are not required for these Phase 4 audio tests.
 
 `docker compose down` stops and removes the containers but preserves database
 data. `docker compose down --volumes` also permanently removes the local
@@ -734,3 +1065,159 @@ after isolated verification. API and UI liveness/readiness, worker startup,
 worker registered identity, database readiness, and preview/assignment counts
 were checked. Live UDP sender, GPIO timing, native output and 60-minute soak
 validation remain operator-owned and are not claimed by this rollout.
+
+## Experimental automation TCP route listener
+
+This feature is enabled only on the approved test server described above.
+Elsewhere it is separate from HTTP and Zephyr RTP and is disabled when
+`ARC_AUTOMATION_CONFIG_FILE` is absent. A configured
+listener requires worker-control credentials and the existing route processor;
+the API refuses to start it without them. An invalid configuration or failed
+bind fails startup rather than silently disabling automation. Migration 0019
+adds key metadata and command audits; use the normal migration runner and
+coordinated source-compatible controller/worker deployment.
+
+The operator explicitly approved plaintext only on an isolated private network
+with exact sender-IP allowlists. It exposes API keys to network observers and
+does not protect against replay. Do not bind a public/wildcard interface or
+publish it to the Internet. Native TLS is not implemented in this slice.
+The administrator HTTP API still requires the existing deployed TLS/session/
+CSRF protections. No firewall rule or live port is changed automatically.
+
+Set `ARC_AUTOMATION_CONFIG_FILE` to an operator-controlled JSON file. All fields
+are required; this loopback-only example does not authorize network exposure:
+
+```json
+{
+  "bindAddress": "127.0.0.1:9995",
+  "allowPlaintextPrivateNetwork": true,
+  "allowedSourceIps": ["127.0.0.1"],
+  "maxMessageBytes": 4096,
+  "readTimeoutMs": 5000,
+  "maxConnections": 16,
+  "commandsPerMinute": 60
+}
+```
+
+Choose the specific private-interface address and exact automation sender IPs
+for an approved deployment. Bind/sender addresses must be RFC1918 IPv4,
+IPv6 unique-local, or loopback; IPv4-mapped IPv6 peers are canonicalized.
+CIDR ranges, public/wildcard binds, duplicate/empty allowlists and port zero are
+rejected. Bounds are 1-65,536 message bytes, 1-60,000 ms total receive deadline,
+1-256 concurrent connections, 1-6,000 commands/minute and 1-256 allowed IPs.
+The per-peer connection budget is process-local; the per-key command budget
+is durable/shared across API processes, including rejected authenticated
+commands. Fixed one-minute windows are not a rolling-window guarantee.
+Authorization/admission database statements have a 10-second statement
+timeout and 5-second lock timeout. Changing listener configuration requires
+restart; key revocation does not.
+
+### Provision a route key and endpoint numbers
+
+Use the existing administrator session and `X-Arc-CSRF-Token`; never send the
+administrator cookie or CSRF token to the TCP listener. The new management
+paths are documented in [OpenAPI](../openapi/openapi.yaml):
+
+1. `GET /api/v1/automation/endpoints` returns endpoint IDs, names, types and
+   currently assigned numbers. Collections return at most 100 records; use
+   `?offset=100`, `?offset=200`, etc. for subsequent pages.
+2. Source/destination numbers are automatically allocated. Migration 0020
+   numbers existing unassigned resources once in current Configuration order,
+   preserving any existing numbers; new resources receive the next unused
+   number in their separate source/destination namespace. They are stable IDs,
+   not current row positions, and do not change when resources are reordered or
+   deleted. Existing canonical duplicates stop the migration for administrator
+   resolution rather than being silently remapped.
+
+   Configuration shows names such as `ARC Test ALSA 440 (001)`. Expand a
+   resource and use **Routing number / Save routing number** to edit the number
+   without stopping media. Display padding does not change lookup: `1` and
+   `001` mean the same number. Numbers longer than three digits are not truncated.
+   The administrator can also edit a source/destination number with
+   `PUT /api/v1/automation/sources/{id}/number` or
+   `PUT /api/v1/automation/destinations/{id}/number`:
+
+   ```json
+   {"expectedAutomationNumber": null, "automationNumber": "001"}
+   ```
+
+   Use the exact previous number returned by the endpoint collection as the
+   guard, or null if unassigned. Null for the new number clears it. ASCII-digit
+   strings up to 100 bytes are accepted; leading zeros normalize (`001` becomes
+   `1`). Duplicate numbers within the same resource type and stale guards
+   return 409. This changes lookup metadata only, not media revisions/routes.
+3. `POST /api/v1/automation/keys` takes `name` (1-100 characters), `description`
+   (up to 1,000 characters), `allowedIps` (1-256 unique exact private sender IPs)
+   and a required future `expiresAt` ISO-8601 timestamp. The server assigns the
+   administrator owner and the sole `routes.write` scope. The 201 response
+   contains metadata and a one-time `key`; save it directly into the sender's
+   protected configuration, not logs, URLs, source control or chat.
+4. `GET /api/v1/automation/keys` lists metadata only, never secrets or hashes.
+   The verifier is SHA-256 over a server-generated 256-bit random credential.
+   Management secret/metadata responses use `Cache-Control: no-store`.
+5. `POST /api/v1/automation/keys/{key_id}/revoke` returns 204 and is safe to
+   repeat. It prevents subsequent admissions, not already-accepted operations.
+   To rotate, issue another key, update the sender, verify acceptance and
+   revoke the old key. Linked rotation metadata and management UI remain open.
+   If a creation response is lost, the secret is not recoverable: locate and
+   revoke its metadata record and issue another key.
+
+Both listener and key IP allowlists must match the connection's actual peer.
+Do not put the listener behind a TCP proxy/NAT that changes source identity
+unless its security effects are explicitly reviewed; forwarded HTTP headers
+do not establish automation sender identity.
+
+### Send and observe a command
+
+Send exactly one UTF-8 plain-text command per TCP connection and then close
+the sender's connection:
+
+```text
+API:<key> SRC:001:DST:017
+API:<key> SRC:'ESPN Sports':DST:'Station 1'
+API:<key> SRC::DST:'To Linux-S4'
+API:<key> SRC::DST:008
+```
+
+Do not include the surrounding log quotes, a newline, NUL or a second command.
+There is no TCP response/acknowledgement protocol. ARC buffers split reads
+until EOF; a deadline or size violation never executes a partial frame.
+Successful socket send/close does not prove ARC authenticated the message,
+admitted a route or finished switching audio. Reconnecting/resending is a new
+command; the protocol carries no client idempotency key.
+
+Unquoted digits select normalized automation numbers; other selectors match
+complete case-insensitive friendly names. Names with spaces are single-quoted;
+quoted digits select a numeric friendly name. Ambiguous pre-existing names/
+numbers are rejected, not chosen arbitrarily. Embedded-quote escaping is not
+implemented. An authorized route command explicitly replaces the current source
+without another confirmation; compatibility, capacity and output ownership
+checks remain in force.
+
+An exactly empty unquoted source requests Unroute of that destination's
+current source. The destination must be nonempty; `SRC:'':DST:008` and
+whitespace-only sources are invalid. Both names and numbers work for the
+destination. This executes the same durable Stop and acknowledgement flow as
+UI/API Unroute, retaining ownership until confirmed. A never-routed destination
+returns `route_not_found`; an unconfirmed Stop is not reported as success.
+
+`GET /api/v1/automation/commands` lists admission/rejection audits (100/page,
+`offset` pagination) without raw commands or keys. An accepted record's
+`routeOperationId` links to `GET /api/v1/operations/routes/{operation_id}`;
+require completed operation results with `state: succeeded` for actual
+switching success. Admission and its audit commit atomically; failed audit
+storage rolls back admission. Media side effects remain asynchronous and
+retain the existing generation fencing and replacement compensation.
+Connection denials for IP/rate/concurrency limits before framing are structured
+logs rather than unbounded database audit writes. Framed malformed/failed
+authorization/unsupported commands receive durable rejection records when
+the database is available. A database failure is logged as unavailable or
+unconfirmed, never as successful execution.
+
+`GPO:... STATE:H/L/P` is recognized syntactically but rejected with
+`automation_gpo_not_supported`; no physical output or pulse is generated.
+The isolated acceptance test exercises real TCP-to-RTP numeric Take and
+quoted-name replacement with exclusive PCM identities, key/admin/CSRF gates,
+IP/scope/expiry/rate/revocation rejection, identity ambiguity, atomic audit
+rollback and confirmed Unroute/silence. This is not live sender, native TLS,
+physical GPO or production rollout acceptance.

@@ -411,6 +411,22 @@ impl PgRoutes {
         destination_id: Uuid,
         expected_revision: i64,
     ) -> Result<RouteBatchOperation, RouteWriteError> {
+        let mut tx = self.pool.begin().await?;
+        let operation =
+            Self::admit_unroute_in_transaction(&mut tx, key, destination_id, expected_revision)
+                .await?;
+        tx.commit().await?;
+        self.get_route_batch_operation(operation.operation_id)
+            .await?
+            .ok_or(RouteWriteError::Database(sqlx::Error::RowNotFound))
+    }
+
+    pub(crate) async fn admit_unroute_in_transaction(
+        tx: &mut Transaction<'_, Postgres>,
+        key: Uuid,
+        destination_id: Uuid,
+        expected_revision: i64,
+    ) -> Result<RouteBatchOperation, RouteWriteError> {
         if key.is_nil() {
             return Err(RouteWriteError::InvalidIdempotencyKey);
         }
@@ -418,24 +434,21 @@ impl PgRoutes {
             return Err(RouteWriteError::InvalidBatch);
         }
         let request = json!({"kind": "unroute", "destinationId": destination_id, "expectedRouteRevision": expected_revision});
-        let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(key.to_string())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         if let Some((stored, response)) = sqlx::query_as::<_, (Value, Value)>(
             "SELECT request, response FROM route_batch_operations WHERE idempotency_key = $1 FOR UPDATE",
-        ).bind(key).fetch_optional(&mut *tx).await? {
+        ).bind(key).fetch_optional(&mut **tx).await? {
             if stored != request { return Err(RouteWriteError::IdempotencyKeyReused); }
             let operation: RouteBatchOperation = serde_json::from_value(response).map_err(RouteWriteError::InvalidStoredOperation)?;
-            tx.commit().await?;
-            return self.get_route_batch_operation(operation.operation_id).await?
-                .ok_or(RouteWriteError::Database(sqlx::Error::RowNotFound));
+            return Ok(operation);
         }
         sqlx::query("SET LOCAL lock_timeout = '10s'")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        if let Err(error) = lock_destination(&mut tx, destination_id).await {
+        if let Err(error) = lock_destination(tx, destination_id).await {
             if matches!(&error, sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03"))
             {
                 return Err(RouteWriteError::DestinationBusy);
@@ -443,10 +456,10 @@ impl PgRoutes {
             return Err(RouteWriteError::Database(error));
         }
         sqlx::query("SET LOCAL lock_timeout = '0'")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let (route, _) = Self::remove_desired_route_in_transaction(
-            &mut tx,
+            tx,
             destination_id,
             expected_revision,
             None,
@@ -456,12 +469,12 @@ impl PgRoutes {
         let source_revision =
             sqlx::query_scalar::<_, i64>("SELECT current_revision FROM sources WHERE id = $1")
                 .bind(source_id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
         let destination_revision =
             sqlx::query_scalar::<_, i64>("SELECT current_revision FROM destinations WHERE id = $1")
                 .bind(destination_id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
         let revision = route.revision;
         let operation_id = Uuid::new_v4();
@@ -490,11 +503,10 @@ impl PgRoutes {
         let response =
             serde_json::to_value(&operation).map_err(RouteWriteError::InvalidStoredOperation)?;
         sqlx::query("INSERT INTO route_batch_operations (id, idempotency_key, request, response, execution_state) VALUES ($1, $2, $3, $4, 'pending')")
-            .bind(operation_id).bind(key).bind(request).bind(response).execute(&mut *tx).await?;
+            .bind(operation_id).bind(key).bind(request).bind(response).execute(&mut **tx).await?;
         sqlx::query("INSERT INTO route_batch_items (operation_id, source_id, destination_id, source_revision, destination_revision, route_revision, pipeline_id, planning_key, action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'stop')")
-            .bind(operation_id).bind(source_id).bind(destination_id).bind(source_revision).bind(destination_revision).bind(revision).bind(pipeline_id).bind(planning_key).execute(&mut *tx).await?;
-        Self::capture_stop_targets(&mut tx, operation_id, destination_id).await?;
-        tx.commit().await?;
+            .bind(operation_id).bind(source_id).bind(destination_id).bind(source_revision).bind(destination_revision).bind(revision).bind(pipeline_id).bind(planning_key).execute(&mut **tx).await?;
+        Self::capture_stop_targets(tx, operation_id, destination_id).await?;
         Ok(operation)
     }
 
@@ -635,6 +647,26 @@ impl PgRoutes {
     async fn admit_batch(
         &self,
         idempotency_key: Uuid,
+        changes: Vec<DesiredRouteChange>,
+        preset: Option<(Uuid, i64)>,
+    ) -> Result<RouteBatchOperation, RouteWriteError> {
+        let mut transaction = self.pool.begin().await?;
+        let operation = Self::admit_batch_in_transaction(
+            &mut transaction,
+            idempotency_key,
+            changes,
+            preset,
+        )
+        .await?;
+        transaction.commit().await?;
+        self.get_route_batch_operation(operation.operation_id)
+            .await?
+            .ok_or(RouteWriteError::Database(sqlx::Error::RowNotFound))
+    }
+
+    pub(crate) async fn admit_batch_in_transaction(
+        transaction: &mut Transaction<'_, Postgres>,
+        idempotency_key: Uuid,
         mut changes: Vec<DesiredRouteChange>,
         preset: Option<(Uuid, i64)>,
     ) -> Result<RouteBatchOperation, RouteWriteError> {
@@ -663,10 +695,9 @@ impl PgRoutes {
             }
             None => json!({ "routes": changes }),
         };
-        let mut transaction = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(idempotency_key.to_string())
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
 
         let existing = sqlx::query_as::<_, (Value, Value)>(
@@ -674,7 +705,7 @@ impl PgRoutes {
              WHERE idempotency_key = $1 FOR UPDATE",
         )
         .bind(idempotency_key)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut **transaction)
         .await?;
         if let Some((stored_request, stored_response)) = existing {
             if stored_request != request {
@@ -683,11 +714,7 @@ impl PgRoutes {
 
             let operation: RouteBatchOperation = serde_json::from_value(stored_response)
                 .map_err(RouteWriteError::InvalidStoredOperation)?;
-            transaction.commit().await?;
-            return self
-                .get_route_batch_operation(operation.operation_id)
-                .await?
-                .ok_or(RouteWriteError::Database(sqlx::Error::RowNotFound));
+            return Ok(operation);
         }
 
         if let Some((preset_id, expected_revision)) = preset {
@@ -695,7 +722,7 @@ impl PgRoutes {
                 "SELECT revision FROM route_presets WHERE id = $1 FOR SHARE",
             )
             .bind(preset_id)
-            .fetch_optional(&mut *transaction)
+            .fetch_optional(&mut **transaction)
             .await?
             .ok_or(RouteWriteError::PresetNotFound)?;
             if revision != expected_revision {
@@ -705,7 +732,7 @@ impl PgRoutes {
                 "SELECT source_id, destination_id, action FROM preset_routes WHERE preset_id = $1 ORDER BY destination_id",
             )
             .bind(preset_id)
-            .fetch_all(&mut *transaction)
+            .fetch_all(&mut **transaction)
             .await?;
             if saved.len() != changes.len()
                 || saved.iter().zip(&changes).any(|(saved, change)| {
@@ -719,7 +746,7 @@ impl PgRoutes {
         }
 
         for change in &changes {
-            lock_destination(&mut transaction, change.destination_id).await?;
+            lock_destination(transaction, change.destination_id).await?;
         }
         let mut source_ids: Vec<_> = changes.iter().map(|change| change.source_id).collect();
         source_ids.sort_unstable();
@@ -735,7 +762,7 @@ impl PgRoutes {
              FOR SHARE OF source, revision",
         )
         .bind(&source_ids)
-        .fetch_all(&mut *transaction)
+        .fetch_all(&mut **transaction)
         .await?;
         let destination_ids: Vec<_> = changes.iter().map(|change| change.destination_id).collect();
         sqlx::query(
@@ -749,7 +776,7 @@ impl PgRoutes {
              FOR UPDATE OF destination, revision",
         )
         .bind(&destination_ids)
-        .fetch_all(&mut *transaction)
+        .fetch_all(&mut **transaction)
         .await?;
 
         let operation_id = Uuid::new_v4();
@@ -761,11 +788,11 @@ impl PgRoutes {
             let replacement_assignment_id = if stopping {
                 None
             } else {
-                active_assignment_for_destination(&mut transaction, change.destination_id).await?
+                active_assignment_for_destination(transaction, change.destination_id).await?
             };
             let (route, already_stopped) = if stopping {
                 Self::remove_desired_route_in_transaction(
-                    &mut transaction,
+                    transaction,
                     change.destination_id,
                     change.expected_route_revision,
                     Some(change.source_id),
@@ -774,7 +801,7 @@ impl PgRoutes {
             } else {
                 (
                     Self::set_desired_route_in_transaction(
-                        &mut transaction,
+                        transaction,
                         change.source_id,
                         change.destination_id,
                         change.expected_route_revision,
@@ -787,13 +814,13 @@ impl PgRoutes {
             let source_revision =
                 sqlx::query_scalar::<_, i64>("SELECT current_revision FROM sources WHERE id = $1")
                     .bind(route.source_id)
-                    .fetch_one(&mut *transaction)
+                    .fetch_one(&mut **transaction)
                     .await?;
             let destination_revision = sqlx::query_scalar::<_, i64>(
                 "SELECT current_revision FROM destinations WHERE id = $1",
             )
             .bind(change.destination_id)
-            .fetch_one(&mut *transaction)
+            .fetch_one(&mut **transaction)
             .await?;
             let running = if !stopping
                 && route.revision == change.expected_route_revision
@@ -805,7 +832,7 @@ impl PgRoutes {
                      WHERE destination_id = $1 AND state IN ('pending', 'processing'))",
                 )
                 .bind(change.destination_id)
-                .fetch_one(&mut *transaction)
+                .fetch_one(&mut **transaction)
                 .await?;
                 if busy {
                     return Err(RouteWriteError::DestinationBusy);
@@ -821,7 +848,7 @@ impl PgRoutes {
                 .bind(change.source_id)
                 .bind(source_revision)
                 .bind(destination_revision)
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut **transaction)
                 .await?
             } else {
                 None
@@ -884,7 +911,7 @@ impl PgRoutes {
         .bind(request)
         .bind(response)
         .bind(state)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
         for (
             source_revision,
@@ -916,17 +943,14 @@ impl PgRoutes {
             .bind(result.assignment_id)
             .bind(result.assignment_generation)
             .bind(result.action.as_str())
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
             if result.action == RouteAction::Stop {
-                Self::capture_stop_targets(&mut transaction, operation_id, result.destination_id)
+                Self::capture_stop_targets(transaction, operation_id, result.destination_id)
                     .await?;
             }
         }
-        transaction.commit().await?;
-        self.get_route_batch_operation(operation.operation_id)
-            .await?
-            .ok_or(RouteWriteError::Database(sqlx::Error::RowNotFound))
+        Ok(operation)
     }
 
     pub async fn get_route_batch_operation(

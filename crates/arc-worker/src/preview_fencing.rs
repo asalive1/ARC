@@ -72,6 +72,14 @@ impl PreviewFenceRuntime {
             .with_process_incarnation(self.incarnation)?
             .with_preview_finalizer(self.finalizer.clone()))
     }
+
+    pub fn incarnation_id(&self) -> Uuid {
+        self.incarnation
+    }
+
+    pub fn process_fence(&self) -> &WorkerProcessFence {
+        &self._fence
+    }
 }
 
 #[cfg(test)]

@@ -8,7 +8,11 @@ use std::{
 
 use arc_domain::automation::{canonical_automation_number, parse_automation_command};
 use arc_infrastructure::{
-    automation::{AutomationError, AutomationKeyRecord, PgAutomation},
+    automation::{
+        AutomationAdmission, AutomationError, AutomationKeyRecord, PgAutomation, GPO_WRITE_SCOPE,
+        ROUTES_WRITE_SCOPE,
+    },
+    gpo::PgGpo,
     postgres::PgPool,
 };
 use axum::{
@@ -105,6 +109,7 @@ pub async fn serve(
         return Err(invalid_config());
     }
     let permits = Arc::new(Semaphore::new(config.max_connections));
+    let gpo = PgGpo::new(pool.clone());
     let store = PgAutomation::new(pool);
     let mut tasks = JoinSet::new();
     let mut budgets: HashMap<_, _> = config
@@ -135,11 +140,12 @@ pub async fn serve(
                     continue;
                 };
                 let store = store.clone();
+                let gpo = gpo.clone();
                 let config = config.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let request_id = Uuid::new_v4();
-                    if let Err(error) = handle_connection(stream, peer, request_id, &config, &store).await {
+                    if let Err(error) = handle_connection(stream, peer, request_id, &config, &store, &gpo).await {
                         tracing::warn!(%peer, %request_id, code = error.code, "automation command rejected or unconfirmed");
                     }
                 });
@@ -159,6 +165,7 @@ async fn handle_connection(
     request_id: Uuid,
     config: &AutomationConfig,
     store: &PgAutomation,
+    gpo: &PgGpo,
 ) -> Result<(), AutomationError> {
     let message = match read_message(
         &mut stream,
@@ -193,7 +200,7 @@ async fn handle_connection(
             return Err(error);
         }
     };
-    let operation = store
+    let admission = store
         .execute(
             request_id,
             peer,
@@ -202,7 +209,17 @@ async fn handle_connection(
             config.commands_per_minute,
         )
         .await?;
-    tracing::info!(%request_id, %operation, %peer, "automation route accepted; media completion is asynchronous");
+    match admission {
+        AutomationAdmission::Route { operation_id } => {
+            tracing::info!(%request_id, operation = %operation_id, %peer, "automation route accepted; media completion is asynchronous");
+        }
+        AutomationAdmission::Gpo { output_id, state } => {
+            crate::gpo::dispatch(gpo, output_id, state, "automation", request_id)
+                .await
+                .map_err(|error| AutomationError { code: error.code })?;
+            tracing::info!(%request_id, output = %output_id, %peer, "automation GPO command delivered");
+        }
+    }
     Ok(())
 }
 
@@ -259,6 +276,8 @@ struct CreateKeyRequest {
     name: String,
     description: String,
     allowed_ips: Vec<IpAddr>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
     expires_at: DateTime<Utc>,
 }
 
@@ -294,6 +313,34 @@ async fn create_key(
         }
         .into());
     }
+    let mut scopes = Vec::new();
+    for scope in request.scopes.as_deref().unwrap_or(&[]) {
+        let scope = match scope.as_str() {
+            ROUTES_WRITE_SCOPE => ROUTES_WRITE_SCOPE,
+            GPO_WRITE_SCOPE => GPO_WRITE_SCOPE,
+            _ => {
+                return Err(AutomationError {
+                    code: "automation_invalid_key_request",
+                }
+                .into())
+            }
+        };
+        if scopes.contains(&scope) {
+            return Err(AutomationError {
+                code: "automation_invalid_key_request",
+            }
+            .into());
+        }
+        scopes.push(scope);
+    }
+    if request.scopes.is_none() {
+        scopes.push(ROUTES_WRITE_SCOPE);
+    } else if scopes.is_empty() {
+        return Err(AutomationError {
+            code: "automation_invalid_key_request",
+        }
+        .into());
+    }
     let key = crate::admin_auth::random_token();
     let record = PgAutomation::new(pool)
         .create_key(
@@ -305,6 +352,7 @@ async fn create_key(
                 .iter()
                 .map(|ip| ip.to_canonical().to_string())
                 .collect(),
+            &scopes,
             request.expires_at,
             &key_hash(&key),
         )
@@ -970,7 +1018,7 @@ mod tests {
         send(tcp_address, &format!("API:{key} GPO:035 STATE:P")).await;
         assert_eq!(
             store.audits(0).await.unwrap()[0].code,
-            "automation_gpo_not_supported"
+            "automation_scope_denied"
         );
         send(
             tcp_address,
@@ -1035,7 +1083,7 @@ mod tests {
                 .code,
             "automation_scope_denied"
         );
-        sqlx::query("UPDATE api_keys SET scopes = '[\"routes.write\"]', expires_at = clock_timestamp() - interval '1 second' WHERE id = $1").bind(key_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE api_keys SET scopes = '[\"routes.write\",\"gpo.write\"]', expires_at = clock_timestamp() - interval '1 second' WHERE id = $1").bind(key_id).execute(&pool).await.unwrap();
         assert_eq!(
             store
                 .execute(Uuid::new_v4(), peer, &key_hash(key), &command, 60)
@@ -1064,7 +1112,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code,
-            "automation_gpo_not_supported"
+            "automation_resource_not_found"
         );
         assert_eq!(
             store

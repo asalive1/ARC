@@ -25,7 +25,7 @@ export interface Readiness {
 export type SourceMediaProfile =
   | { kind: "alsa_l16"; device: string }
   | { kind: "wasapi_l16"; device: string }
-  | { kind: "udp_mpeg_ts"; bindAddress: string; port: number }
+  | { kind: "udp_mpeg_ts"; bindAddress: string; port: number; networkInterface?: string }
   | { kind: "hls"; uri: string }
   | { kind: "icecast"; uri: string }
   | {
@@ -33,13 +33,15 @@ export type SourceMediaProfile =
       host: string;
       port: number;
       mode: "caller" | "listener";
+      networkInterface?: string;
     }
-  | { kind: "rtp_mp2t"; bindAddress: string; port: number }
+  | { kind: "rtp_mp2t"; bindAddress: string; port: number; networkInterface?: string }
   | {
       kind: "rtp_l16";
       bindAddress: string;
       port: number;
       payloadType: number;
+      networkInterface?: string;
     }
   | {
       kind: "rtp_l24";
@@ -47,6 +49,7 @@ export type SourceMediaProfile =
       port: number;
       payloadType: number;
       multicastInterface?: string;
+      networkInterface?: string;
     }
   | {
       kind: "zephyr_connect_tcp";
@@ -100,9 +103,9 @@ export type SourceMediaProfile =
     };
 
 export type DestinationMediaProfile =
-  | { kind: "rtp_l16"; address: string; port: number; payloadType: number }
-  | { kind: "rtp_l24"; address: string; port: number; payloadType: number }
-  | { kind: "udp_mpeg_ts"; address: string; port: number }
+  | { kind: "rtp_l16"; address: string; port: number; payloadType: number; packetTimeUs?: number; networkInterface?: string }
+  | { kind: "rtp_l24"; address: string; port: number; payloadType: number; packetTimeUs?: number; networkInterface?: string }
+  | { kind: "udp_mpeg_ts"; address: string; port: number; networkInterface?: string }
   | { kind: "hls"; location: string }
   | { kind: "icecast"; host: string; port: number; mount: string; username: string; password: string; codec: "aac" | "mp3" | "opus" }
   | { kind: "alsa_l16"; device: string }
@@ -112,6 +115,7 @@ export type DestinationMediaProfile =
       host: string;
       port: number;
       mode: "caller" | "listener";
+      networkInterface?: string;
     };
 
 interface CatalogRecord<Profile> {
@@ -137,7 +141,10 @@ export interface DestinationRecord
 export interface RoutePlan {
   mediaPath:
     | "alsa_l16_to_rtp_l16"
+    | "alsa_l16_to_rtp_l24"
     | "rtp_l16_to_rtp_l16"
+    | "rtp_l16_to_rtp_l24"
+    | "rtp_l24_to_rtp_l16"
     | "rtp_l24_to_rtp_l24"
     | "rtp_mp2t_to_srt_mpeg_ts"
     | "srt_mpeg_ts_to_srt_mpeg_ts"
@@ -145,17 +152,24 @@ export interface RoutePlan {
     | "udp_mpeg_ts_to_srt_mpeg_ts"
     | "srt_mpeg_ts_to_udp_mpeg_ts"
     | "hls_to_rtp_l16"
+    | "hls_to_rtp_l24"
     | "icecast_to_rtp_l16"
+    | "icecast_to_rtp_l24"
     | "rtp_l16_to_hls"
+    | "rtp_l24_to_hls"
     | "rtp_l16_to_icecast"
+    | "rtp_l24_to_icecast"
     | "rtp_l16_to_alsa_l16"
+    | "rtp_l24_to_alsa_l16"
     | "rtp_l16_to_wasapi_l16"
     | "rtp_l24_to_wasapi_l16"
     | "alsa_l16_to_alsa_l16"
     | "alsa_l16_to_wasapi_l16"
     | "alsa_l16_to_udp_mpeg_ts"
     | "zephyr_connect_rtp_to_rtp_l16"
-    | "zephyr_connect_tcp_to_rtp_l16";
+    | "zephyr_connect_rtp_to_rtp_l24"
+    | "zephyr_connect_tcp_to_rtp_l16"
+    | "zephyr_connect_tcp_to_rtp_l24";
   estimate?: {
     capacityUnits: number;
     ingressPayloadBitsPerSecond: number | null;
@@ -556,6 +570,13 @@ export async function fetchReadiness(
   return { status: "ready", database: "ready" };
 }
 
+export function fetchNetworkInterfaces(
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<{ items: { name: string; workers: string[] }[] }> {
+  return requestJson("/network/interfaces", undefined, baseUrl, fetcher);
+}
+
 export function fetchSources(
   baseUrl = "",
   fetcher: typeof fetch = globalThis.fetch,
@@ -584,6 +605,104 @@ export function setAutomationNumber(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ expectedAutomationNumber, automationNumber }),
   }, baseUrl, fetcher);
+}
+
+export type GpoLineEnding = "none" | "cr" | "lf" | "crlf";
+
+export interface GpoDriver {
+  kind: "tcp_message" | "udp_message";
+  address: string;
+  port: number;
+  highMessage: string;
+  lowMessage: string;
+  pulseMessage?: string;
+  lineEnding: GpoLineEnding;
+}
+
+export interface GpoOutputRecord {
+  id: string;
+  friendlyName: string;
+  automationNumber: string;
+  enabled: boolean;
+  pulseDurationMs: number;
+  driver: GpoDriver;
+  revision: number;
+  state: "unknown" | "low" | "high" | "pulsing";
+  stateChangedAt: string | null;
+  pulseEndsAt: string | null;
+}
+
+export interface GpoOutputInput {
+  friendlyName: string;
+  automationNumber?: string;
+  enabled: boolean;
+  pulseDurationMs: number;
+  driver: GpoDriver;
+}
+
+export interface SignalEventRecord {
+  id: string;
+  occurredAt: string;
+  origin: "automation" | "admin" | "mapping" | "system";
+  eventType: "gpo_command" | "gpo_dispatch";
+  gpoOutputId: string | null;
+  gpoOutputName: string | null;
+  action: "high" | "low" | "pulse" | "pulse_end" | null;
+  outcome: "accepted" | "dispatched" | "failed" | "rejected";
+  code: string;
+  correlationId: string;
+  detail: Record<string, unknown>;
+}
+
+export async function fetchGpoOutputs(
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<GpoOutputRecord[]> {
+  return (await requestJson<{ items: GpoOutputRecord[] }>("/gpo-outputs", undefined, baseUrl, fetcher)).items;
+}
+
+export function saveGpoOutput(
+  input: GpoOutputInput,
+  existing?: { id: string; revision: number },
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<GpoOutputRecord> {
+  return requestJson(existing ? `/gpo-outputs/${encodeURIComponent(existing.id)}` : "/gpo-outputs", {
+    method: existing ? "PUT" : "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(existing ? { ...input, expectedRevision: existing.revision } : input),
+  }, baseUrl, fetcher);
+}
+
+export async function deleteGpoOutput(
+  id: string,
+  revision: number,
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<void> {
+  await requestJson(`/gpo-outputs/${encodeURIComponent(id)}?expectedRevision=${revision}`, {
+    method: "DELETE",
+  }, baseUrl, fetcher);
+}
+
+export function setGpoOutputState(
+  id: string,
+  state: "high" | "low" | "pulse",
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<GpoOutputRecord> {
+  return requestJson(`/gpo-outputs/${encodeURIComponent(id)}/state`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ state }),
+  }, baseUrl, fetcher);
+}
+
+export async function fetchSignalEvents(
+  baseUrl = "",
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<SignalEventRecord[]> {
+  return (await requestJson<{ items: SignalEventRecord[] }>("/signal-events?limit=100", undefined, baseUrl, fetcher)).items;
 }
 
 export interface ZephyrDiscoveredIdentity {
@@ -1134,7 +1253,10 @@ function postAssignmentLifecycle(
 function isMediaPath(value: unknown): value is RoutePlan["mediaPath"] {
   return (
     value === "alsa_l16_to_rtp_l16" ||
+    value === "alsa_l16_to_rtp_l24" ||
     value === "rtp_l16_to_rtp_l16" ||
+    value === "rtp_l16_to_rtp_l24" ||
+    value === "rtp_l24_to_rtp_l16" ||
     value === "rtp_l24_to_rtp_l24" ||
     value === "rtp_mp2t_to_srt_mpeg_ts" ||
     value === "srt_mpeg_ts_to_srt_mpeg_ts" ||
@@ -1142,17 +1264,24 @@ function isMediaPath(value: unknown): value is RoutePlan["mediaPath"] {
     value === "udp_mpeg_ts_to_srt_mpeg_ts" ||
     value === "srt_mpeg_ts_to_udp_mpeg_ts" ||
     value === "hls_to_rtp_l16" ||
+    value === "hls_to_rtp_l24" ||
     value === "icecast_to_rtp_l16" ||
+    value === "icecast_to_rtp_l24" ||
     value === "rtp_l16_to_hls" ||
+    value === "rtp_l24_to_hls" ||
     value === "rtp_l16_to_icecast" ||
+    value === "rtp_l24_to_icecast" ||
     value === "rtp_l16_to_alsa_l16" ||
+    value === "rtp_l24_to_alsa_l16" ||
     value === "rtp_l16_to_wasapi_l16" ||
     value === "rtp_l24_to_wasapi_l16" ||
     value === "alsa_l16_to_alsa_l16" ||
     value === "alsa_l16_to_wasapi_l16" ||
     value === "alsa_l16_to_udp_mpeg_ts" ||
     value === "zephyr_connect_rtp_to_rtp_l16" ||
-    value === "zephyr_connect_tcp_to_rtp_l16"
+    value === "zephyr_connect_rtp_to_rtp_l24" ||
+    value === "zephyr_connect_tcp_to_rtp_l16" ||
+    value === "zephyr_connect_tcp_to_rtp_l24"
   );
 }
 

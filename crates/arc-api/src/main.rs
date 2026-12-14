@@ -70,6 +70,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None
     };
 
+    tokio::spawn(arc_api::gpo::recover_pulses(database_pool.clone()));
     tracing::info!(%bind_address, "ARC API listening");
     let api = axum::serve(listener, api_router)
         .with_graceful_shutdown(shutdown_signal())

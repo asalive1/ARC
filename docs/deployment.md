@@ -19,7 +19,8 @@ and test key allow exactly `192.168.50.214`, `192.168.50.145`,
 `192.168.50.151` and `192.168.50.152`. Temporary workstation verification
 access was removed from both lists and a subsequent connection was explicitly
 rejected. The operator-selected test credential is stored only as a SHA-256
-verifier, has only `routes.write`, and expires **2027-01-03 14:27:03 UTC**.
+verifier, has `routes.write` and (since 2026-12-14) `gpo.write`, and expires
+**2027-01-03 14:27:03 UTC**.
 It is a temporary test exception, not the normal high-entropy key provisioning
 policy; do not copy it into source, logs or production.
 
@@ -39,7 +40,11 @@ stable numbers to all ten inputs and eight outputs in Configuration order.
 is output `008`. Configuration displays padded numbers and allows guarded
 administrator edits without stopping media. An exactly empty source requests
 Unroute; the last example disconnects the current source from output `008`.
-GPO execution is still explicitly unsupported.
+GPO outputs and `GPO:... STATE:H/L/P` commands were deployed on 2026-12-14
+(`arc-gpo-api:32d118d3`, `arc-gpo-ui:32d118d3`, migration 0021) without a
+worker restart; all 11 running pipelines and output claims were preserved.
+No GPO outputs are configured yet; see [GPO outputs](#gpo-outputs). The
+rollback override is `compose.phase45.yaml.before-gpo-32d118d3`.
 
 The deployment uses `compose.phase45.yaml` through `./compose-media` in
 `/home/woafr/arc-ui-preview`. The API retains its loopback-only HTTP publishing.
@@ -491,7 +496,16 @@ idle RTP preview closed cleanly. Browser meters showed nonzero levels for
 both active sources. Both RTP outputs carried nonzero audio after rollout.
 The SRT destination at `192.168.50.212:9005` returned UDP port-unreachable;
 its end-to-end route cannot be verified until the receiver is available.
-The API's
+
+Each route and each preview reserves worker capacity units (2 for a normal
+PCM path). When the units are exhausted, preview closes with
+`1011 preview_unavailable` and the API logs `no fenced worker has capacity
+for preview` with the required and available units, even when CPU is idle.
+On 2026-12-14, nine running routes exhausted the 16-unit test worker; with
+operator approval `ARC_WORKER_CAPACITY_UNITS` in the test host `.env` was
+raised to 48 (backup `.env.before-capacity48-32d118d3`) and only the worker
+was recreated. All nine routes and ownership claims recovered. Size this
+value from measured CPU, memory and network headroom, not route count alone.The API's
 `ARC_API_ENABLE_FENCED_PREVIEW=true` selects the experimental fenced relay;
 when unset or `false`, the existing active-route-only relay is retained. On
 Linux the opt-in worker configuration uses `ARC_WORKER_ENABLE_PREVIEW_FENCING=true`,
@@ -1148,8 +1162,9 @@ paths are documented in [OpenAPI](../openapi/openapi.yaml):
    return 409. This changes lookup metadata only, not media revisions/routes.
 3. `POST /api/v1/automation/keys` takes `name` (1-100 characters), `description`
    (up to 1,000 characters), `allowedIps` (1-256 unique exact private sender IPs)
-   and a required future `expiresAt` ISO-8601 timestamp. The server assigns the
-   administrator owner and the sole `routes.write` scope. The 201 response
+   and a required future `expiresAt` ISO-8601 timestamp, plus optional `scopes`
+   (`routes.write` and/or `gpo.write`; default `["routes.write"]`). The server
+   assigns the administrator owner. The 201 response
    contains metadata and a one-time `key`; save it directly into the sender's
    protected configuration, not logs, URLs, source control or chat.
 4. `GET /api/v1/automation/keys` lists metadata only, never secrets or hashes.
@@ -1214,10 +1229,38 @@ authorization/unsupported commands receive durable rejection records when
 the database is available. A database failure is logged as unavailable or
 unconfirmed, never as successful execution.
 
-`GPO:... STATE:H/L/P` is recognized syntactically but rejected with
-`automation_gpo_not_supported`; no physical output or pulse is generated.
 The isolated acceptance test exercises real TCP-to-RTP numeric Take and
 quoted-name replacement with exclusive PCM identities, key/admin/CSRF gates,
 IP/scope/expiry/rate/revocation rejection, identity ambiguity, atomic audit
 rollback and confirmed Unroute/silence. This is not live sender, native TLS,
 physical GPO or production rollout acceptance.
+
+### GPO outputs
+
+Create GPO outputs on the Configuration **GPO** page or with
+`POST /api/v1/gpo-outputs`. Each output shows its number as `Name (001)`.
+Choose TCP or UDP, the receiver's address and port, the high and low
+messages, an optional pulse message, the line ending and the pulse duration.
+Use the page's High, Low and Pulse buttons for a manual test; each delivery
+appears in the event monitor with `dispatched` or `failed` and its code.
+
+Automation senders use a key with the `gpo.write` scope:
+
+```text
+API:<key> GPO:001 STATE:H
+API:<key> GPO:'Go To Break' STATE:P
+```
+
+`STATE:L` sends the low message. A routes-only key returns
+`automation_scope_denied` (command audit only). After authorization, an
+unknown output (`automation_resource_not_found`) or a disabled output
+(`gpo_disabled`) is also recorded as a rejected signal event. To
+check delivery without a device, run a listener on a reachable host, point a
+TCP output at it and press High:
+
+```bash
+nc -lk 5000
+```
+
+For UDP use `nc -luk 5000`. TCP receives one connection per message, closed
+after the message. A failed or timed-out delivery leaves the state `unknown`.

@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 mod admin_auth;
 pub mod automation;
+pub mod gpo;
 mod preview;
 mod worker_control_runtime;
 pub use admin_auth::AdminAuth;
@@ -74,6 +75,7 @@ pub fn router() -> Router {
 fn database_routes() -> Router {
     router()
         .route("/api/v1/health/ready", get(readiness))
+        .route("/api/v1/network/interfaces", get(list_network_interfaces))
         .route("/api/v1/sources", get(list_sources).post(create_source))
         .route(
             "/api/v1/sources/{source_id}",
@@ -129,6 +131,7 @@ pub fn router_with_database(pool: PgPool) -> Router {
 pub fn router_with_database_and_admin_auth(pool: PgPool, admin_auth: AdminAuth) -> Router {
     let protected = database_routes()
         .merge(automation::admin_routes())
+        .merge(gpo::admin_routes())
         .route("/api/v1/auth/password", put(admin_auth::change_password))
         .layer(Extension(pool.clone()))
         .layer(Extension(admin_auth.clone()));
@@ -199,6 +202,7 @@ pub fn router_with_database_worker_dispatcher_and_admin_auth(
     let preview_broker = preview::PreviewBroker::new();
     let protected = database_routes()
         .merge(automation::admin_routes())
+        .merge(gpo::admin_routes())
         .route("/api/v1/sources/zephyr-discovery", post(discover_zephyr))
         .route("/api/v1/sources/{source_id}/gpio-monitor", get(gpio_monitor))
         .route(
@@ -1771,6 +1775,23 @@ async fn capabilities() -> Json<Value> {
         "apiVersion": "1.0",
         "workers": []
     }))
+}
+
+async fn list_network_interfaces(Extension(pool): Extension<PgPool>) -> Result<Json<Value>, ApiError> {
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT stable_name, capabilities FROM workers \
+         WHERE state IN ('ready', 'accepting') AND last_heartbeat >= now() - interval '30 seconds' \
+         ORDER BY stable_name"
+    ).fetch_all(&pool).await.map_err(|error| ApiError::database("list network interfaces", error))?;
+    let mut interfaces = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (worker, capabilities) in rows {
+        if let Some(paths) = capabilities.get("mediaPaths").and_then(Value::as_array) {
+            for name in paths.iter().filter_map(Value::as_str).filter_map(|path| path.strip_prefix("network_interface:")) {
+                interfaces.entry(name.to_owned()).or_default().push(worker.clone());
+            }
+        }
+    }
+    Ok(Json(json!({ "items": interfaces.into_iter().map(|(name, workers)| json!({ "name": name, "workers": workers })).collect::<Vec<_>>() })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -6002,6 +6023,7 @@ mod tests {
         drop(reservation);
         let source_profile = SourceMediaProfile::RtpL16 {
             bind_address: Ipv4Addr::LOCALHOST.into(), port, payload_type: 96,
+            network_interface: None,
         };
         let source = catalog::create_source(&pool, &format!("hls-{worker_id}"), "rtp_l16",
             serde_json::to_value(source_profile).unwrap()).await.unwrap();
@@ -6393,6 +6415,7 @@ mod tests {
         let source = catalog::create_source(&pool, &format!("recovery-{worker_id}"), "rtp_l16",
             serde_json::to_value(SourceMediaProfile::RtpL16 {
                 bind_address: Ipv4Addr::LOCALHOST.into(), port, payload_type: 96,
+                network_interface: None,
             }).unwrap()).await.unwrap();
         let source = catalog::validate_source_draft(&pool, source.id).await.unwrap();
         let mut icecast = RecoveryIcecast::new().await;
@@ -6590,11 +6613,14 @@ mod tests {
             bind_address: address,
             port: 5200,
             payload_type: 96,
+            network_interface: None,
         };
         let destination_profile = DestinationMediaProfile::RtpL16 {
             address,
             port: 5202,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let source = catalog::create_source(
             &pool,
@@ -6624,6 +6650,7 @@ mod tests {
                 bind_address: address,
                 port,
                 payload_type: 96,
+                network_interface: None,
             })
             .collect::<Vec<_>>();
         let mut replacement_source_ids = Vec::new();
@@ -8470,11 +8497,14 @@ mod tests {
             bind_address: IpAddr::from([0, 0, 0, 0]),
             port: 5000,
             payload_type: 96,
+            network_interface: None,
         };
         let destination_profile = DestinationMediaProfile::RtpL16 {
             address: IpAddr::from([127, 0, 0, 1]),
             port: 5002,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let source = catalog::create_source(
             &pool,
@@ -8744,11 +8774,14 @@ mod tests {
             bind_address: IpAddr::from([0, 0, 0, 0]),
             port: 50_000,
             payload_type: 96,
+            network_interface: None,
         };
         let destination_profile = DestinationMediaProfile::RtpL16 {
             address: IpAddr::from([127, 0, 0, 1]),
             port: 50_002,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let source = catalog::create_source(
             &pool,
@@ -9087,11 +9120,13 @@ mod tests {
         let source_profile = SourceMediaProfile::RtpMp2t {
             bind_address: loopback.into(),
             port: rtp_port,
+            network_interface: None,
         };
         let destination_profile = DestinationMediaProfile::SrtMpegTs {
             host: loopback.to_string(),
             port: srt_port,
             mode: arc_domain::SrtMode::Caller,
+            network_interface: None,
         };
         let source = catalog::create_source(
             &pool,
@@ -9357,11 +9392,14 @@ mod tests {
             bind_address: address,
             port: 5100,
             payload_type: 96,
+            network_interface: None,
         };
         let destination_profile = DestinationMediaProfile::RtpL16 {
             address,
             port: 5102,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let source = catalog::create_source(
             &pool,
@@ -9393,6 +9431,8 @@ mod tests {
             address,
             port: 5104,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let second_destination = catalog::create_destination(
             &pool,

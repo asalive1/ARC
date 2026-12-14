@@ -207,6 +207,7 @@ async fn icecast_publishing_round_trips_mp3_and_ogg_opus_and_restarts() {
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 port,
                 payload_type: 96,
+                network_interface: None,
             };
             let mount = match codec {
                 arc_domain::StreamingCodec::Mp3 => "/roundtrip-mp3",
@@ -238,6 +239,8 @@ async fn icecast_publishing_round_trips_mp3_and_ogg_opus_and_restarts() {
                     address: Ipv4Addr::LOCALHOST.into(),
                     port: destination_port,
                     payload_type: 96,
+                    packet_time_us: None,
+                    network_interface: None,
                 },
                 shared,
             );
@@ -248,6 +251,8 @@ async fn icecast_publishing_round_trips_mp3_and_ogg_opus_and_restarts() {
                     address: Ipv4Addr::LOCALHOST.into(),
                     port: sibling_port,
                     payload_type: 96,
+                    packet_time_us: None,
+                    network_interface: None,
                 },
                 shared,
             );
@@ -330,6 +335,7 @@ async fn icecast_publishing_rejects_bad_authentication_without_stopping_a_siblin
         bind_address: Ipv4Addr::LOCALHOST.into(),
         port,
         payload_type: 96,
+        network_interface: None,
     };
     let (receiver, sink, destination_port) = pcm_receiver();
     let sibling = specification(
@@ -338,6 +344,8 @@ async fn icecast_publishing_rejects_bad_authentication_without_stopping_a_siblin
             address: Ipv4Addr::LOCALHOST.into(),
             port: destination_port,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         },
         true,
     );
@@ -417,6 +425,7 @@ async fn icecast_probe_auth_challenge_is_reported_as_socket_failure() {
     let output = specification(
         &SourceMediaProfile::RtpL16 {
             bind_address: Ipv4Addr::LOCALHOST.into(), port, payload_type: 96,
+            network_interface: None,
         },
         &DestinationMediaProfile::Icecast {
             host: "127.0.0.1".to_owned(), port: server_port, mount: "/radio".to_owned(),
@@ -463,6 +472,7 @@ async fn icecast_transient_failure_can_recover_without_restarting_siblings() {
         drop(reservation);
         let source = SourceMediaProfile::RtpL16 {
             bind_address: Ipv4Addr::LOCALHOST.into(), port, payload_type: 96,
+            network_interface: None,
         };
         let output = specification(&source, &DestinationMediaProfile::Icecast {
             host: "127.0.0.1".to_owned(), port: server.port, mount: "/recovery".to_owned(),
@@ -471,6 +481,8 @@ async fn icecast_transient_failure_can_recover_without_restarting_siblings() {
         let (receiver, sink, sibling_port) = pcm_receiver();
         let mut sibling = specification(&source, &DestinationMediaProfile::RtpL16 {
             address: Ipv4Addr::LOCALHOST.into(), port: sibling_port, payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         }, shared);
         sibling.source_identity = output.source_identity;
         media.prepare(&output).await.unwrap();
@@ -511,6 +523,8 @@ async fn icecast_transient_failure_can_recover_without_restarting_siblings() {
             &SourceMediaProfile::Icecast { uri: server.uri("/recovery") },
             &DestinationMediaProfile::RtpL16 {
                 address: Ipv4Addr::LOCALHOST.into(), port: playback_port, payload_type: 96,
+                packet_time_us: None,
+                network_interface: None,
             },
             false,
         );
@@ -711,6 +725,22 @@ async fn assert_pcm(sink: &AppSink) {
     .expect("HTTP input produces nonzero stereo L16 PCM");
 }
 
+fn assert_pcm_continuity(sink: &AppSink) {
+    for window in 0..4 {
+        let started = std::time::Instant::now();
+        let mut bytes = 0;
+        while started.elapsed() < Duration::from_secs(1) {
+            if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(20)) {
+                bytes += sample.buffer().unwrap().size();
+            }
+        }
+        assert!(
+            (48_000..=320_000).contains(&bytes),
+            "HLS PCM window {window} contained {bytes} bytes, expected continuously paced audio"
+        );
+    }
+}
+
 #[tokio::test]
 async fn phase4_hls_publishes_numbered_aac_segments_and_plays_over_http() {
     gst::init().unwrap();
@@ -724,6 +754,7 @@ async fn phase4_hls_publishes_numbered_aac_segments_and_plays_over_http() {
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port,
             payload_type: 96,
+            network_interface: None,
         };
         let location = fixture
             .root
@@ -794,6 +825,8 @@ async fn phase4_hls_publishes_numbered_aac_segments_and_plays_over_http() {
                 address: Ipv4Addr::LOCALHOST.into(),
                 port: destination_port,
                 payload_type: 96,
+                packet_time_us: None,
+                network_interface: None,
             },
             shared,
         );
@@ -801,6 +834,7 @@ async fn phase4_hls_publishes_numbered_aac_segments_and_plays_over_http() {
         media.prepare(&input).await.unwrap();
         media.start(input.pipeline_id, 1).await.unwrap();
         assert_pcm(&sink).await;
+        assert_pcm_continuity(&sink);
         media.stop(input.pipeline_id, 1).await.unwrap();
         assert!(matches!(
             media.observe(output.pipeline_id).await.unwrap().state,
@@ -843,6 +877,7 @@ async fn phase4_hls_idle_start_stop_delayed_audio_and_gap_recovery() {
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port,
             payload_type: 96,
+            network_interface: None,
         };
         let mut output = specification(
             &source,
@@ -894,6 +929,8 @@ async fn phase4_hls_idle_start_stop_delayed_audio_and_gap_recovery() {
                 address: Ipv4Addr::LOCALHOST.into(),
                 port: sibling_port,
                 payload_type: 96,
+                packet_time_us: None,
+                network_interface: None,
             },
             shared,
         );
@@ -961,6 +998,8 @@ async fn phase4_hls_idle_start_stop_delayed_audio_and_gap_recovery() {
                 address: Ipv4Addr::LOCALHOST.into(),
                 port: destination_port,
                 payload_type: 96,
+                packet_time_us: None,
+                network_interface: None,
             },
             shared,
         );
@@ -1026,6 +1065,8 @@ async fn phase4_icecast_http_inputs_decode_aac_mp3_and_ogg_opus_in_shared_routes
                 address: Ipv4Addr::LOCALHOST.into(),
                 port,
                 payload_type: 96,
+                packet_time_us: None,
+                network_interface: None,
             },
             true,
         );

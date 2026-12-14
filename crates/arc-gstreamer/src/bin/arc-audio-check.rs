@@ -232,6 +232,8 @@ mod tests {
             address: "127.0.0.1".parse().unwrap(),
             port: 5004,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         assert!(specification(&config).is_err());
     }

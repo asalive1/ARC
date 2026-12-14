@@ -1,13 +1,25 @@
 use std::net::IpAddr;
 
-use arc_domain::automation::{AutomationAction, AutomationCommand, AutomationSelector};
+use arc_domain::automation::{AutomationAction, AutomationCommand, AutomationSelector, GpoState};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::{Acquire, FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::gpo::{insert_event, resolve_gpo, SignalEvent};
 use crate::routes::{lock_destination, DesiredRouteChange, PgRoutes, RouteAction, RouteWriteError};
+
+pub const ROUTES_WRITE_SCOPE: &str = "routes.write";
+pub const GPO_WRITE_SCOPE: &str = "gpo.write";
+
+/// What an accepted automation command committed. GPO delivery happens after
+/// commit so a slow device cannot hold database locks.
+#[derive(Clone, Copy, Debug)]
+pub enum AutomationAdmission {
+    Route { operation_id: Uuid },
+    Gpo { output_id: Uuid, state: GpoState },
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct AutomationError {
@@ -67,6 +79,7 @@ pub struct AutomationAuditRecord {
     pub outcome: String,
     pub code: String,
     pub route_operation_id: Option<Uuid>,
+    pub gpo_output_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -95,6 +108,7 @@ impl PgAutomation {
         name: &str,
         description: &str,
         allowed_ips: Vec<String>,
+        scopes: &[&str],
         expires_at: DateTime<Utc>,
         key_hash: &str,
     ) -> Result<AutomationKeyRecord, AutomationError> {
@@ -106,13 +120,13 @@ impl PgAutomation {
             .bind(format!("automation:{id}"))
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO api_keys (id, principal_id, key_hash, scopes, expires_at) VALUES ($1, $2, $3, '[\"routes.write\"]', $4)")
-            .bind(id).bind(principal).bind(key_hash).bind(expires_at).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO api_keys (id, principal_id, key_hash, scopes, expires_at) VALUES ($1, $2, $3, $4, $5)")
+            .bind(id).bind(principal).bind(key_hash).bind(json!(scopes)).bind(expires_at).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO automation_api_keys (key_id, name, description, owner_admin_id, allowed_ips) VALUES ($1, $2, $3, $4, $5)")
             .bind(id).bind(name).bind(description).bind(owner_admin_id).bind(allowed_ips).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO audit_records (id, principal_id, action, resource_type, resource_id, safe_diff) VALUES ($1, $2, 'automation_key_created', 'api_key', $3, $4)")
             .bind(Uuid::new_v4()).bind(principal).bind(id)
-            .bind(json!({"ownerAdminId":owner_admin_id,"scopes":["routes.write"]}))
+            .bind(json!({"ownerAdminId":owner_admin_id,"scopes":scopes}))
             .execute(&mut *tx).await?;
         tx.commit().await?;
         self.get_key(id).await?.ok_or(AutomationError {
@@ -164,7 +178,7 @@ impl PgAutomation {
 
     pub async fn audits(&self, offset: i64) -> Result<Vec<AutomationAuditRecord>, AutomationError> {
         Ok(sqlx::query_as(
-            "SELECT id, key_id, peer_ip, outcome, code, route_operation_id, created_at \
+            "SELECT id, key_id, peer_ip, outcome, code, route_operation_id, gpo_output_id, created_at \
              FROM automation_command_audits ORDER BY created_at DESC, id LIMIT 100 OFFSET $1",
         )
         .bind(offset)
@@ -277,7 +291,7 @@ impl PgAutomation {
         key_hash: &str,
         command: &AutomationCommand<'_>,
         commands_per_minute: i32,
-    ) -> Result<Uuid, AutomationError> {
+    ) -> Result<AutomationAdmission, AutomationError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL lock_timeout = '5s'")
             .execute(&mut *tx)
@@ -287,10 +301,18 @@ impl PgAutomation {
             .await?;
         let identity: Option<(Uuid, bool, bool, bool)> = sqlx::query_as(
             "SELECT k.id, (k.revoked_at IS NULL AND k.expires_at > clock_timestamp() AND p.status = 'active'), \
-             ($2 = ANY(m.allowed_ips)), (k.scopes ? 'routes.write') \
+             ($2 = ANY(m.allowed_ips)), (k.scopes ? $3) \
              FROM api_keys k JOIN automation_api_keys m ON m.key_id = k.id \
              JOIN principals p ON p.id = k.principal_id WHERE k.key_hash = $1 FOR UPDATE OF k, m, p",
-        ).bind(key_hash).bind(peer.to_canonical().to_string()).fetch_optional(&mut *tx).await?;
+        )
+        .bind(key_hash)
+        .bind(peer.to_canonical().to_string())
+        .bind(match command.action {
+            AutomationAction::Gpo { .. } => GPO_WRITE_SCOPE,
+            _ => ROUTES_WRITE_SCOPE,
+        })
+        .fetch_optional(&mut *tx)
+        .await?;
         let key_id = identity.map(|identity| identity.0);
         let rejection = match identity {
             None | Some((_, false, _, _)) => Some("automation_authentication_failed"),
@@ -319,7 +341,14 @@ impl PgAutomation {
             })
         } else {
             let mut work = tx.begin().await?;
-            let result = admit_route(&mut work, request_id, command.action).await;
+            let result = match command.action {
+                AutomationAction::Gpo { output, state } => {
+                    admit_gpo(&mut work, request_id, output, state).await
+                }
+                action => admit_route(&mut work, request_id, action)
+                    .await
+                    .map(|operation_id| AutomationAdmission::Route { operation_id }),
+            };
             if result.is_ok() {
                 work.commit().await?;
             } else {
@@ -327,6 +356,23 @@ impl PgAutomation {
             }
             result
         };
+        if let (AutomationAction::Gpo { state, .. }, Err(error)) = (command.action, result) {
+            insert_event(
+                &mut *tx,
+                SignalEvent {
+                    origin: "automation",
+                    event_type: "gpo_command",
+                    gpo_output_id: None,
+                    gpo_output_name: None,
+                    action: Some(gpo_action(state)),
+                    outcome: "rejected",
+                    code: error.code,
+                    correlation_id: request_id,
+                    detail: json!({"peerIp":peer.to_canonical().to_string()}),
+                },
+            )
+            .await?;
+        }
         audit(&mut tx, request_id, Some(key_id), peer, result).await?;
         tx.commit().await?;
         result
@@ -338,14 +384,61 @@ async fn audit(
     id: Uuid,
     key_id: Option<Uuid>,
     peer: IpAddr,
-    result: Result<Uuid, AutomationError>,
+    result: Result<AutomationAdmission, AutomationError>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO automation_command_audits (id, key_id, peer_ip, outcome, code, route_operation_id) VALUES ($1, $2, $3, $4, $5, $6)")
+    let (code, operation, gpo) = match result {
+        Ok(AutomationAdmission::Route { operation_id }) => ("route_accepted", Some(operation_id), None),
+        Ok(AutomationAdmission::Gpo { output_id, .. }) => ("gpo_accepted", None, Some(output_id)),
+        Err(error) => (error.code, None, None),
+    };
+    sqlx::query("INSERT INTO automation_command_audits (id, key_id, peer_ip, outcome, code, route_operation_id, gpo_output_id) VALUES ($1, $2, $3, $4, $5, $6, $7)")
         .bind(id).bind(key_id).bind(peer.to_canonical().to_string())
         .bind(if result.is_ok() { "accepted" } else { "rejected" })
-        .bind(result.err().map_or("route_accepted", |error| error.code))
-        .bind(result.ok()).execute(&mut **tx).await?;
+        .bind(code).bind(operation).bind(gpo).execute(&mut **tx).await?;
     Ok(())
+}
+
+pub const fn gpo_action(state: GpoState) -> &'static str {
+    match state {
+        GpoState::High => "high",
+        GpoState::Low => "low",
+        GpoState::Pulse => "pulse",
+    }
+}
+
+async fn admit_gpo(
+    tx: &mut Transaction<'_, Postgres>,
+    request_id: Uuid,
+    selector: AutomationSelector<'_>,
+    state: GpoState,
+) -> Result<AutomationAdmission, AutomationError> {
+    let output = resolve_gpo(tx, selector).await?.ok_or(AutomationError {
+        code: "automation_resource_not_found",
+    })?;
+    if !output.enabled {
+        return Err(AutomationError {
+            code: "gpo_disabled",
+        });
+    }
+    insert_event(
+        &mut **tx,
+        SignalEvent {
+            origin: "automation",
+            event_type: "gpo_command",
+            gpo_output_id: Some(output.id),
+            gpo_output_name: Some(&output.friendly_name),
+            action: Some(gpo_action(state)),
+            outcome: "accepted",
+            code: "gpo_accepted",
+            correlation_id: request_id,
+            detail: json!({}),
+        },
+    )
+    .await?;
+    Ok(AutomationAdmission::Gpo {
+        output_id: output.id,
+        state,
+    })
 }
 
 async fn admit_route(
@@ -361,7 +454,7 @@ async fn admit_route(
         AutomationAction::Unroute { destination } => (None, destination),
         AutomationAction::Gpo { .. } => {
             return Err(AutomationError {
-                code: "automation_gpo_not_supported",
+                code: "automation_invalid_command",
             })
         }
     };

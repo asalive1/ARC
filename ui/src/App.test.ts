@@ -2,9 +2,48 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { DestinationFields, GpioMonitorPanel, SectionHeading, SidebarBrand, validGpioProviderFields, validSoftwareGpioDebounce, validZephyrAudioBuffer, zephyrIdentityConfirmed } from "./App";
+import { DestinationFields, SourceFields, GpioMonitorPanel, SectionHeading, SidebarBrand, validGpioProviderFields, validSoftwareGpioDebounce, validZephyrAudioBuffer, zephyrIdentityConfirmed } from "./App";
 
 describe("workspace headings", () => {
+  it("uses only the stream URI for HLS and Icecast input networking", () => {
+    const props: Parameters<typeof SourceFields>[0] = {
+      kind: "input", loading: false, error: "", records: [], previewBusy: false,
+      onPreview: () => {}, onDelete: async () => {}, saveError: "", onEdit: () => {},
+      onCancelEdit: () => {}, validationError: "", onValidate: () => {}, onSubmit: () => {},
+      name: "", onNameChange: () => {}, profileKind: "hls", onProfileKindChange: () => {},
+      disabled: false, sourceDevice: "", onSourceDeviceChange: () => {},
+      sourceUri: "https://example.test/live.m3u8", onSourceUriChange: () => {},
+      sourceHost: "", onSourceHostChange: () => {}, sourceBindAddress: "0.0.0.0",
+      onSourceBindAddressChange: () => {}, sourcePort: "5000", onSourcePortChange: () => {},
+      sourcePayloadType: "96", onSourcePayloadTypeChange: () => {},
+      sourceMulticastInterface: "", onSourceMulticastInterfaceChange: () => {},
+      sourceTcpControlEnabled: false, onSourceTcpControlEnabledChange: () => {},
+      sourceInterfaceId: "", onSourceInterfaceIdChange: () => {},
+      sourceAllowedAddress: "", onSourceAllowedAddressChange: () => {},
+      sourceAllowedPort: "", onSourceAllowedPortChange: () => {},
+      sourceGpioPayloadType: 25, onSourceGpioPayloadTypeChange: () => {},
+      sourceAudioSsrc: "", onSourceAudioSsrcChange: () => {}, sourceGpioSsrc: "",
+      onSourceGpioSsrcChange: () => {}, sourceAutoRelearn: false,
+      sourceSoftwarePins: [], onSourceSoftwarePinsChange: () => {},
+      sourceDebounceMs: "0", onSourceDebounceMsChange: () => {},
+      sourceAudioBufferMs: "500", onSourceAudioBufferMsChange: () => {},
+      sourceProviderFields: [], onSourceProviderFieldsChange: () => {},
+      sourceGroupOffset: "", onSourceGroupOffsetChange: () => {}, discoveryError: "",
+      discovering: false, onDiscover: () => {}, onConfirmDiscovery: () => {},
+      onDismissDiscovery: () => {}, sourceMode: "caller", onSourceModeChange: () => {},
+      saving: false,
+    };
+    for (const profileKind of ["hls", "icecast"] as const) {
+      const html = renderToStaticMarkup(createElement(SourceFields, { ...props, profileKind }));
+      expect(html).toContain(profileKind === "hls" ? "HLS URI" : "Icecast stream URI");
+      expect(html).not.toContain("Bind address");
+      expect(html).not.toMatch(/<label[^>]*>UDP port/);
+    }
+    const rtp = renderToStaticMarkup(createElement(SourceFields, { ...props, profileKind: "rtp_l16" }));
+    expect(rtp).toContain("Bind address");
+    expect(rtp).toContain("UDP port");
+  });
+
   it("edits native output devices without unrelated network fields", () => {
     const props: Parameters<typeof DestinationFields>[0] = {
       kind: "output", loading: false, error: "", records: [], onDelete: async () => {},
@@ -15,6 +54,7 @@ describe("workspace headings", () => {
       destinationAddress: "127.0.0.1", onDestinationAddressChange: () => {},
       destinationPort: "6000", onDestinationPortChange: () => {},
       destinationPayloadType: "96", onDestinationPayloadTypeChange: () => {},
+      destinationPacketTime: "", onDestinationPacketTimeChange: () => {},
       destinationLocation: "", onDestinationLocationChange: () => {},
       destinationIcecastHost: "", onDestinationIcecastHostChange: () => {},
       destinationIcecastMount: "", onDestinationIcecastMountChange: () => {},
@@ -29,6 +69,7 @@ describe("workspace headings", () => {
     expect(wasapi).toContain("{endpoint-id}");
     expect(wasapi).not.toContain("Destination port");
     expect(wasapi).not.toContain("RTP payload type");
+    expect(wasapi).not.toContain("RTP packet time (microseconds)");
     const alsa = renderToStaticMarkup(createElement(DestinationFields, {
       ...props, profileKind: "alsa_l16", destinationDevice: "hw:1,0",
     }));
@@ -40,7 +81,13 @@ describe("workspace headings", () => {
     }));
     expect(rtp).toContain("Destination port");
     expect(rtp).toContain("RTP payload type");
+    expect(rtp).toContain("RTP packet time (microseconds)");
     expect(rtp).not.toContain("WASAPI endpoint ID");
+    const rtp24 = renderToStaticMarkup(createElement(DestinationFields, {
+      ...props, profileKind: "rtp_l24", destinationPacketTime: "250",
+    }));
+    expect(rtp24).toContain("RTP packet time (microseconds)");
+    expect(rtp24).toContain('value="250"');
   });
 
   it("shows a centered, bold controller name without the ARC text heading", () => {

@@ -527,6 +527,7 @@ impl GstreamerMediaPipeline {
 
     pub fn worker_capabilities(&self, enable_alsa: bool) -> WorkerCapabilities {
         let mut capabilities = WorkerCapabilities::default();
+        Self::refresh_network_interfaces(&mut capabilities);
         let available = |elements: &[&str]| {
             elements
                 .iter()
@@ -633,12 +634,46 @@ impl GstreamerMediaPipeline {
                 .destination_adapters
                 .insert("rtp_l24".to_owned());
         }
+        if available(&["audioconvert"]) {
+            for path in [
+                MediaPath::AlsaL16ToRtpL24,
+                MediaPath::RtpL16ToRtpL24,
+                MediaPath::RtpL24ToRtpL16,
+                MediaPath::RtpL24ToAlsaL16,
+                MediaPath::RtpL24ToHls,
+                MediaPath::RtpL24ToIcecast,
+                MediaPath::HlsToRtpL24,
+                MediaPath::IcecastToRtpL24,
+                MediaPath::ZephyrConnectRtpToRtpL24,
+                MediaPath::ZephyrConnectTcpToRtpL24,
+            ] {
+                capabilities.media_paths.insert(path.as_str().to_owned());
+            }
+        }
+        if available(&["rtpL16pay"]) {
+            capabilities.media_paths.insert("rtp_l16_packet_time".to_owned());
+        }
+        if available(&["rtpL24pay"]) {
+            capabilities.media_paths.insert("rtp_l24_packet_time".to_owned());
+        }
         if available(&["srtsink"]) {
             capabilities
                 .destination_adapters
                 .insert("srt_mpeg_ts".to_owned());
         }
         capabilities
+    }
+
+    pub fn refresh_network_interfaces(capabilities: &mut WorkerCapabilities) {
+        capabilities.media_paths.retain(|name| !name.starts_with("network_interface:"));
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        for (name, network) in &sysinfo::Networks::new_with_refreshed_list() {
+            if network.ip_networks().iter().any(|ip| !ip.addr.is_unspecified()) {
+                capabilities.media_paths.insert(format!("network_interface:{name}"));
+            }
+        }
     }
 
     /// Attach without opening another source. The tap ends with the last route.
@@ -671,7 +706,7 @@ impl GstreamerMediaPipeline {
             ));
         }
         let group = state.source_groups.get(&identity);
-        if group.is_some_and(|group| group.description != description) {
+        if group.is_some_and(|group| canonical_network_description(&group.description) != canonical_network_description(&description)) {
             return Err(pipeline_error(
                 "source_group_configuration_conflict",
                 "preview source configuration does not match the active revision",
@@ -702,7 +737,7 @@ impl GstreamerMediaPipeline {
              audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved ! \
              appsink name=preview_sink sync=false async=false max-buffers=4 drop=true"
         );
-        prepare_shared_pipeline(
+        prepare_shared_pipeline_with_bindings(
             &mut state,
             pipeline_id,
             1,
@@ -710,6 +745,8 @@ impl GstreamerMediaPipeline {
             identity,
             description,
             branch,
+            Some(source),
+            None,
         )?;
         if matches!(source, SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. }) {
             if let Err(error) = attach_zephyr_profile(&mut state, identity, source) {
@@ -877,6 +914,7 @@ impl MediaPipeline for GstreamerMediaPipeline {
         };
         let independent_pipeline = if shared.is_none() {
             let pipeline = parse_pipeline(&description)?;
+            configure_network_sockets(&pipeline, Some(&route.source), Some(&route.destination))?;
             configure_hls_output(&pipeline)?;
             Some(pipeline)
         } else {
@@ -900,7 +938,7 @@ impl MediaPipeline for GstreamerMediaPipeline {
                         "a stopped assignment generation cannot be prepared again",
                     ));
                 }
-                if (!current.description.is_empty() && current.description != description)
+                if (!current.description.is_empty() && canonical_network_description(&current.description) != canonical_network_description(&description))
                     || current.source_identity != specification.source_identity
                 {
                     return Err(pipeline_error(
@@ -926,7 +964,7 @@ impl MediaPipeline for GstreamerMediaPipeline {
         }
 
         if let Some((identity, source_description, branch_description)) = shared {
-            prepare_shared_pipeline(
+            prepare_shared_pipeline_with_bindings(
                 &mut state,
                 specification.pipeline_id,
                 specification.assignment_generation,
@@ -934,6 +972,8 @@ impl MediaPipeline for GstreamerMediaPipeline {
                 identity,
                 source_description,
                 branch_description,
+                Some(&route.source),
+                Some(&route.destination),
             )?;
             if let Some(profile) =
                 matches!(&route.source, SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. })
@@ -1361,6 +1401,7 @@ fn parse_pipeline(description: &str) -> PortResult<gst::Pipeline> {
     })
 }
 
+#[cfg(test)]
 fn prepare_shared_pipeline(
     state: &mut PipelineState,
     pipeline_id: Uuid,
@@ -1370,6 +1411,22 @@ fn prepare_shared_pipeline(
     source_description: String,
     branch_description: String,
 ) -> PortResult<()> {
+    prepare_shared_pipeline_with_bindings(
+        state, pipeline_id, generation, description, identity, source_description, branch_description, None, None,
+    )
+}
+
+fn prepare_shared_pipeline_with_bindings(
+    state: &mut PipelineState,
+    pipeline_id: Uuid,
+    generation: i64,
+    description: String,
+    identity: PipelineSourceIdentity,
+    source_description: String,
+    branch_description: String,
+    source: Option<&SourceMediaProfile>,
+    destination: Option<&DestinationMediaProfile>,
+) -> PortResult<()> {
     let branch = gst::parse::bin_from_description(&branch_description, false).map_err(|error| {
         pipeline_error(
             "gstreamer_pipeline_prepare_failed",
@@ -1377,6 +1434,7 @@ fn prepare_shared_pipeline(
         )
     })?;
     branch.set_property("name", format!("arc-branch-{pipeline_id}"));
+    configure_network_sockets(&branch, None, destination)?;
     configure_hls_output(&branch)?;
     let icecast_problem = install_icecast_problem_handler(&branch)?;
     let target = branch
@@ -1422,7 +1480,7 @@ fn prepare_shared_pipeline(
     })?;
 
     if let Some(group) = state.source_groups.get(&identity) {
-        if group.description != source_description {
+        if canonical_network_description(&group.description) != canonical_network_description(&source_description) {
             return Err(pipeline_error(
                 "source_group_configuration_conflict",
                 "one source revision cannot prepare different source configurations",
@@ -1430,6 +1488,7 @@ fn prepare_shared_pipeline(
         }
     } else {
         let pipeline = parse_pipeline(&source_description)?;
+        configure_network_sockets(&pipeline, source, None)?;
         let tee = pipeline.by_name("source_tee").ok_or_else(|| {
             pipeline_error(
                 "gstreamer_pipeline_prepare_failed",
@@ -2500,11 +2559,27 @@ pub fn pipeline_description(
 ) -> PortResult<String> {
     let path = arc_domain::plan_media_path(source, destination)
         .map_err(|error| pipeline_error("invalid_media_profile", error.to_string()))?;
+    if source.network_interface().is_some() || destination.network_interface().is_some() || matches!(path,
+        MediaPath::AlsaL16ToRtpL24 | MediaPath::RtpL16ToRtpL24
+        | MediaPath::RtpL24ToRtpL16 | MediaPath::RtpL24ToAlsaL16
+        | MediaPath::RtpL24ToHls | MediaPath::RtpL24ToIcecast
+        | MediaPath::HlsToRtpL24 | MediaPath::IcecastToRtpL24
+        | MediaPath::ZephyrConnectRtpToRtpL24 | MediaPath::ZephyrConnectTcpToRtpL24)
+        || matches!(destination,
+            DestinationMediaProfile::RtpL16 { packet_time_us: Some(_), .. }
+            | DestinationMediaProfile::RtpL24 { packet_time_us: Some(_), .. })
+    {
+        return Ok(format!(
+            "{} source_tee. ! {}",
+            shared_source_description(source)?,
+            shared_branch_description(source, destination)?
+        ));
+    }
     let description = match (path, source, destination) {
         (
             MediaPath::UdpMpegTsToUdpMpegTs,
-            SourceMediaProfile::UdpMpegTs { bind_address, port: source_port },
-            DestinationMediaProfile::UdpMpegTs { address, port: destination_port },
+            SourceMediaProfile::UdpMpegTs { bind_address, port: source_port, .. },
+            DestinationMediaProfile::UdpMpegTs { address, port: destination_port, .. },
         ) => format!(
             "udpsrc address={} port={source_port} ! udpsink host={} port={destination_port} sync=false async=false",
             gst_string(&bind_address.to_string())?,
@@ -2517,6 +2592,7 @@ pub fn pipeline_description(
                 address,
                 port,
                 payload_type,
+                ..
             },
         ) => format!(
             "alsasrc device={} ! \
@@ -2533,11 +2609,13 @@ pub fn pipeline_description(
                 bind_address,
                 port: source_port,
                 payload_type: source_payload_type,
+                ..
             },
             DestinationMediaProfile::RtpL16 {
                 address,
                 port: destination_port,
                 payload_type: destination_payload_type,
+                ..
             },
         ) => rtp_audio_description(
             bind_address.to_string(),
@@ -2558,11 +2636,13 @@ pub fn pipeline_description(
                 port: source_port,
                 payload_type: source_payload_type,
                 multicast_interface,
+                ..
             },
             DestinationMediaProfile::RtpL24 {
                 address,
                 port: destination_port,
                 payload_type: destination_payload_type,
+                ..
             },
         ) => rtp_audio_description(
             bind_address.to_string(),
@@ -2578,11 +2658,12 @@ pub fn pipeline_description(
         )?,
         (
             MediaPath::RtpMp2tToSrtMpegTs,
-            SourceMediaProfile::RtpMp2t { bind_address, port },
+            SourceMediaProfile::RtpMp2t { bind_address, port, .. },
             DestinationMediaProfile::SrtMpegTs {
                 host,
                 port: destination_port,
                 mode,
+                ..
             },
         ) => format!(
             "udpsrc address={} port={port} caps={} ! \
@@ -2600,11 +2681,13 @@ pub fn pipeline_description(
                 host: source_host,
                 port: source_port,
                 mode: source_mode,
+                ..
             },
             DestinationMediaProfile::SrtMpegTs {
                 host: destination_host,
                 port: destination_port,
                 mode: destination_mode,
+                ..
             },
         ) => format!(
             "srtsrc uri={} ! srtsink uri={} async=false",
@@ -2617,8 +2700,8 @@ pub fn pipeline_description(
         ),
         (
             MediaPath::UdpMpegTsToSrtMpegTs,
-            SourceMediaProfile::UdpMpegTs { bind_address, port },
-            DestinationMediaProfile::SrtMpegTs { host, port: destination_port, mode },
+            SourceMediaProfile::UdpMpegTs { bind_address, port, .. },
+            DestinationMediaProfile::SrtMpegTs { host, port: destination_port, mode, .. },
         ) => format!(
             "udpsrc address={} port={port} ! srtsink uri={} async=false",
             gst_string(&bind_address.to_string())?,
@@ -2626,8 +2709,8 @@ pub fn pipeline_description(
         ),
         (
             MediaPath::SrtMpegTsToUdpMpegTs,
-            SourceMediaProfile::SrtMpegTs { host, port, mode },
-            DestinationMediaProfile::UdpMpegTs { address, port: destination_port },
+            SourceMediaProfile::SrtMpegTs { host, port, mode, .. },
+            DestinationMediaProfile::UdpMpegTs { address, port: destination_port, .. },
         ) => format!(
             "srtsrc uri={} ! udpsink host={} port={destination_port} sync=false async=false",
             gst_string(&srt_uri(host, *port, *mode)?)?,
@@ -2635,7 +2718,7 @@ pub fn pipeline_description(
         ),
         (
             MediaPath::RtpL16ToAlsaL16,
-            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type },
+            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type, .. },
             DestinationMediaProfile::AlsaL16 { device },
         ) => format!(
             "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
@@ -2654,7 +2737,7 @@ pub fn pipeline_description(
         ),
         (
             MediaPath::RtpL16ToWasapiL16,
-            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type },
+            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type, .. },
             DestinationMediaProfile::WasapiL16 { device },
         ) => format!(
             "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
@@ -2664,7 +2747,7 @@ pub fn pipeline_description(
         ),
         (
             MediaPath::RtpL24ToWasapiL16,
-            SourceMediaProfile::RtpL24 { bind_address, port, payload_type, multicast_interface },
+            SourceMediaProfile::RtpL24 { bind_address, port, payload_type, multicast_interface, .. },
             DestinationMediaProfile::WasapiL16 { device },
         ) => format!(
             "{} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! audioconvert ! wasapisink device={} sync=false async=false",
@@ -2674,10 +2757,10 @@ pub fn pipeline_description(
         (
             MediaPath::HlsToRtpL16,
             SourceMediaProfile::Hls { uri },
-            DestinationMediaProfile::RtpL16 { address, port, payload_type },
+            DestinationMediaProfile::RtpL16 { address, port, payload_type, .. },
         ) => format!(
             "souphttpsrc location={} ! hlsdemux ! decodebin ! audioconvert ! audioresample ! \
-             audio/x-raw,format=S16BE,rate=48000,channels=2 ! rtpL16pay pt={payload_type} ! \
+             audio/x-raw,format=S16BE,rate=48000,channels=2 ! identity sync=true ! rtpL16pay pt={payload_type} ! \
              udpsink host={} port={port} sync=false async=false",
             gst_string(uri)?,
             gst_string(&address.to_string())?,
@@ -2685,7 +2768,7 @@ pub fn pipeline_description(
         (
             MediaPath::IcecastToRtpL16,
             SourceMediaProfile::Icecast { uri },
-            DestinationMediaProfile::RtpL16 { address, port, payload_type },
+            DestinationMediaProfile::RtpL16 { address, port, payload_type, .. },
         ) => format!(
             "souphttpsrc location={} ! decodebin ! audioconvert ! audioresample ! \
              audio/x-raw,format=S16BE,rate=48000,channels=2 ! rtpL16pay pt={payload_type} ! \
@@ -2695,7 +2778,7 @@ pub fn pipeline_description(
         ),
         (
             MediaPath::RtpL16ToHls,
-            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type },
+            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type, .. },
             DestinationMediaProfile::Hls { location },
         ) => format!(
             "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
@@ -2705,7 +2788,7 @@ pub fn pipeline_description(
         ),
         (
             MediaPath::RtpL16ToIcecast,
-            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type },
+            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type, .. },
             DestinationMediaProfile::Icecast { host, port, mount, username, password, codec },
         ) => format!(
                 "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
@@ -2720,6 +2803,7 @@ pub fn pipeline_description(
                 address,
                 port: destination_port,
                 payload_type: destination_payload_type,
+                ..
             },
         ) => format!(
             "{} ! rtpL16pay pt={destination_payload_type} ! \
@@ -2757,6 +2841,7 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
             bind_address,
             port,
             payload_type,
+            ..
         } => rtp_source_description(
             bind_address.to_string(),
             *port,
@@ -2770,6 +2855,7 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
             port,
             payload_type,
             multicast_interface,
+            ..
         } => rtp_source_description(
             bind_address.to_string(),
             *port,
@@ -2778,7 +2864,7 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
             "rtpL24depay",
             multicast_interface.as_deref(),
         )?,
-        SourceMediaProfile::RtpMp2t { bind_address, port } => format!(
+        SourceMediaProfile::RtpMp2t { bind_address, port, .. } => format!(
             "udpsrc address={} port={port} caps={} ! \
              rtpjitterbuffer ! rtpmp2tdepay ! tee name=source_tee",
             gst_string(&bind_address.to_string())?,
@@ -2787,13 +2873,13 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
                  encoding-name=(string)MP2T,payload=(int)33"
             )?,
         ),
-        SourceMediaProfile::UdpMpegTs { bind_address, port } => format!(
+        SourceMediaProfile::UdpMpegTs { bind_address, port, .. } => format!(
             "udpsrc address={} port={port} ! tee name=source_tee",
             gst_string(&bind_address.to_string())?,
         ),
         SourceMediaProfile::Hls { uri } => format!(
             "souphttpsrc location={} ! hlsdemux ! decodebin ! audioconvert ! audioresample ! \
-             audio/x-raw,format=S16BE,rate=48000,channels=2 ! tee name=source_tee",
+             audio/x-raw,format=S16BE,rate=48000,channels=2 ! identity sync=true ! tee name=source_tee",
             gst_string(uri)?,
         ),
         SourceMediaProfile::Icecast { uri } => format!(
@@ -2801,14 +2887,14 @@ fn shared_source_description(source: &SourceMediaProfile) -> PortResult<String> 
              audio/x-raw,format=S16BE,rate=48000,channels=2 ! tee name=source_tee",
             gst_string(uri)?,
         ),
-        SourceMediaProfile::SrtMpegTs { host, port, mode } => format!(
+        SourceMediaProfile::SrtMpegTs { host, port, mode, .. } => format!(
             "srtsrc uri={} ! tee name=source_tee",
             gst_string(&srt_uri(host, *port, *mode)?)?,
         ),
         SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. } =>
             format!("{} ! tee name=source_tee", zephyr_audio_source_description(source)?),
     };
-    Ok(description)
+    bind_selected_source(source, description)
 }
 
 fn zephyr_audio_source_description(source: &SourceMediaProfile) -> PortResult<String> {
@@ -2843,65 +2929,75 @@ fn shared_branch_description(
     ) {
         (
             Ok(MediaPath::UdpMpegTsToUdpMpegTs),
-            DestinationMediaProfile::UdpMpegTs { address, port },
+            DestinationMediaProfile::UdpMpegTs { address, port, .. },
         ) => format!(
             "{queue} ! udpsink host={} port={port} sync=false async=false",
             gst_string(&address.to_string())?,
         ),
         (
             Ok(MediaPath::UdpMpegTsToSrtMpegTs),
-            DestinationMediaProfile::SrtMpegTs { host, port, mode },
+            DestinationMediaProfile::SrtMpegTs { host, port, mode, .. },
         ) => format!(
             "{queue} ! srtsink uri={} async=false wait-for-connection=false",
             gst_string(&srt_uri(host, *port, *mode)?)?,
         ),
         (
             Ok(MediaPath::SrtMpegTsToUdpMpegTs),
-            DestinationMediaProfile::UdpMpegTs { address, port },
+            DestinationMediaProfile::UdpMpegTs { address, port, .. },
         ) => format!(
             "{queue} ! udpsink host={} port={port} sync=false async=false",
             gst_string(&address.to_string())?,
         ),
         (
-            Ok(MediaPath::AlsaL16ToRtpL16 | MediaPath::RtpL16ToRtpL16 | MediaPath::HlsToRtpL16 | MediaPath::IcecastToRtpL16),
+            Ok(MediaPath::AlsaL16ToRtpL16 | MediaPath::RtpL16ToRtpL16 | MediaPath::HlsToRtpL16 | MediaPath::IcecastToRtpL16 | MediaPath::RtpL24ToRtpL16 | MediaPath::ZephyrConnectRtpToRtpL16 | MediaPath::ZephyrConnectTcpToRtpL16),
             DestinationMediaProfile::RtpL16 {
                 address,
                 port,
                 payload_type,
+                packet_time_us,
+                ..
             },
         ) => format!(
-            "{queue} ! rtpL16pay pt={payload_type} ! \
-             udpsink host={} port={port} sync=false async=false",
+            "{queue} ! {}rtpL16pay pt={payload_type}{} ! \
+             udpsink host={} port={port} sync={} async=false",
+            if matches!(source, SourceMediaProfile::RtpL24 { .. }) { "audioconvert ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! " } else { "" },
+            rtp_packet_time_properties(*packet_time_us),
             gst_string(&address.to_string())?,
+            packet_time_us.is_some(),
         ),
         (
-            Ok(MediaPath::RtpL24ToRtpL24),
+            Ok(MediaPath::RtpL24ToRtpL24 | MediaPath::AlsaL16ToRtpL24 | MediaPath::RtpL16ToRtpL24 | MediaPath::HlsToRtpL24 | MediaPath::IcecastToRtpL24 | MediaPath::ZephyrConnectRtpToRtpL24 | MediaPath::ZephyrConnectTcpToRtpL24),
             DestinationMediaProfile::RtpL24 {
                 address,
                 port,
                 payload_type,
+                packet_time_us,
+                ..
             },
         ) => format!(
-            "{queue} ! rtpL24pay pt={payload_type} ! \
-             udpsink host={} port={port} sync=false async=false",
+            "{queue} ! {}rtpL24pay pt={payload_type}{} ! \
+             udpsink host={} port={port} sync={} async=false",
+            if matches!(source, SourceMediaProfile::RtpL24 { .. }) { "" } else { "audioconvert ! audio/x-raw,format=S24BE,rate=48000,channels=2 ! " },
+            rtp_packet_time_properties(*packet_time_us),
             gst_string(&address.to_string())?,
+            packet_time_us.is_some(),
         ),
         (
-            Ok(MediaPath::RtpL16ToHls),
+            Ok(MediaPath::RtpL16ToHls | MediaPath::RtpL24ToHls),
             DestinationMediaProfile::Hls { location },
         ) => format!(
             "{queue} ! {}",
             hls_destination_description(location)?,
         ),
         (
-            Ok(MediaPath::RtpL16ToIcecast),
+            Ok(MediaPath::RtpL16ToIcecast | MediaPath::RtpL24ToIcecast),
             DestinationMediaProfile::Icecast { host, port, mount, username, password, codec },
         ) => format!(
             "{queue} ! {}",
             icecast_destination_description(host, *port, mount, username, password, *codec)?,
         ),
         (
-            Ok(MediaPath::RtpL16ToAlsaL16 | MediaPath::AlsaL16ToAlsaL16),
+            Ok(MediaPath::RtpL16ToAlsaL16 | MediaPath::RtpL24ToAlsaL16 | MediaPath::AlsaL16ToAlsaL16),
             DestinationMediaProfile::AlsaL16 { device },
         ) => format!(
             "{queue} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! alsasink device={} sync=false async=false",
@@ -2916,7 +3012,7 @@ fn shared_branch_description(
         ),
         (
             Ok(MediaPath::RtpMp2tToSrtMpegTs | MediaPath::SrtMpegTsToSrtMpegTs),
-            DestinationMediaProfile::SrtMpegTs { host, port, mode },
+            DestinationMediaProfile::SrtMpegTs { host, port, mode, .. },
         ) => {
             // A disconnected sink must not block serialized queries on the shared tee.
             format!(
@@ -2924,18 +3020,6 @@ fn shared_branch_description(
                 gst_string(&srt_uri(host, *port, *mode)?)?,
             )
         }
-        (
-            Ok(MediaPath::ZephyrConnectRtpToRtpL16 | MediaPath::ZephyrConnectTcpToRtpL16),
-            DestinationMediaProfile::RtpL16 {
-                address,
-                port,
-                payload_type,
-            },
-        ) => format!(
-            "{queue} ! rtpL16pay pt={payload_type} ! \
-             udpsink host={} port={port} sync=false async=false",
-            gst_string(&address.to_string())?,
-        ),
         _ => {
             return Err(pipeline_error(
                 "unsupported_media_path",
@@ -2943,7 +3027,194 @@ fn shared_branch_description(
             ))
         }
     };
-    Ok(description)
+    bind_selected_destination(destination, description)
+}
+
+fn selected_interface_address(name: &str, ipv4: bool) -> PortResult<std::net::IpAddr> {
+    let networks = sysinfo::Networks::new_with_refreshed_list();
+    let network = networks.list().get(name).ok_or_else(|| {
+        pipeline_error("network_interface_unavailable", format!("network interface {name:?} is unavailable"))
+    })?;
+    let mut addresses: Vec<_> = network.ip_networks().iter()
+        .map(|network| network.addr)
+        .filter(|address| address.is_ipv4() == ipv4 && !address.is_unspecified())
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    match addresses.as_slice() {
+        [address] => Ok(*address),
+        [] => Err(pipeline_error("network_interface_unavailable", format!("network interface {name:?} has no compatible address"))),
+        _ => Err(pipeline_error("network_interface_ambiguous", format!("network interface {name:?} has multiple compatible addresses"))),
+    }
+}
+
+fn canonical_network_description(description: &str) -> String {
+    let mut result = String::new();
+    let mut remaining = description;
+    while let Some((before, after)) = remaining.split_once(" localport=") {
+        result.push_str(before);
+        result.push_str(" localport=automatic");
+        remaining = after.trim_start_matches(|character: char| character.is_ascii_digit());
+    }
+    result.push_str(remaining);
+    result
+}
+
+fn srt_interface_properties(name: &str, host: &str, mode: arc_domain::SrtMode) -> PortResult<String> {
+    let ipv4 = host.parse::<std::net::IpAddr>().map_or(true, |address| address.is_ipv4());
+    let address = selected_interface_address(name, ipv4)?;
+    if mode == arc_domain::SrtMode::Listener {
+        let listen_address = host.parse::<std::net::IpAddr>().map_err(|_| {
+            pipeline_error("network_interface_mismatch", "SRT listener address must be an IP address when an interface is selected")
+        })?;
+        if !listen_address.is_unspecified() && listen_address != address {
+            return Err(pipeline_error("network_interface_mismatch", "SRT listener address is not on the selected interface"));
+        }
+    }
+    let local_port = if mode == arc_domain::SrtMode::Caller {
+        let socket = std::net::UdpSocket::bind(std::net::SocketAddr::new(address, 0))
+            .map_err(|error| pipeline_error("network_interface_unavailable", format!("cannot allocate SRT caller port on {name:?}: {error}")))?;
+        Some(socket.local_addr().map_err(|error| pipeline_error("network_interface_unavailable", error.to_string()))?.port())
+    } else {
+        None
+    };
+    Ok(format!(" localaddress={}{}", gst_string(&address.to_string())?,
+        local_port.map_or_else(String::new, |port| format!(" localport={port}"))))
+}
+
+fn bind_selected_source(source: &SourceMediaProfile, description: String) -> PortResult<String> {
+    let Some(interface) = source.network_interface() else { return Ok(description) };
+    match source {
+        SourceMediaProfile::SrtMpegTs { host, port, mode, .. } => {
+            let properties = srt_interface_properties(interface, host, *mode)?;
+            let description = bind_srt_interface(description, interface, host, *port, *mode)?;
+            Ok(description.replacen(" ! ", &format!("{properties} ! "), 1))
+        }
+        SourceMediaProfile::RtpL16 { bind_address, .. }
+        | SourceMediaProfile::RtpL24 { bind_address, .. }
+        | SourceMediaProfile::RtpMp2t { bind_address, .. }
+        | SourceMediaProfile::UdpMpegTs { bind_address, .. } => {
+            let local = selected_interface_address(interface, bind_address.is_ipv4())?;
+            let description = description.replacen("udpsrc ", "udpsrc name=arc_network_source ", 1);
+            if bind_address.is_multicast() {
+                let property = format!(" multicast-iface={}", gst_string(interface)?);
+                Ok(description.replacen(" ! ", &format!("{property} ! "), 1))
+            } else {
+                if !bind_address.is_unspecified() && *bind_address != local {
+                    return Err(pipeline_error("network_interface_mismatch", "input bind address is not on the selected interface"));
+                }
+                Ok(description.replacen(
+                    &format!("address={}", gst_string(&bind_address.to_string())?),
+                    &format!("address={}", gst_string(&local.to_string())?), 1))
+            }
+        }
+        _ => Err(pipeline_error("network_interface_unsupported", "input does not support interface selection")),
+    }
+}
+
+fn bind_selected_destination(destination: &DestinationMediaProfile, description: String) -> PortResult<String> {
+    let Some(interface) = destination.network_interface() else { return Ok(description) };
+    match destination {
+        DestinationMediaProfile::SrtMpegTs { host, port, mode, .. } => {
+            let description = bind_srt_interface(description, interface, host, *port, *mode)?;
+            Ok(format!("{description}{}", srt_interface_properties(interface, host, *mode)?))
+        }
+        DestinationMediaProfile::RtpL16 { address, .. }
+        | DestinationMediaProfile::RtpL24 { address, .. }
+        | DestinationMediaProfile::UdpMpegTs { address, .. } => {
+            let local = selected_interface_address(interface, address.is_ipv4())?;
+            let description = description.replacen("udpsink ", "udpsink name=arc_network_destination ", 1);
+            Ok(format!("{description} bind-address={}{}", gst_string(&local.to_string())?,
+                if address.is_multicast() { format!(" multicast-iface={}", gst_string(interface)?) } else { String::new() }))
+        }
+        _ => Err(pipeline_error("network_interface_unsupported", "output does not support interface selection")),
+    }
+}
+
+fn bind_srt_interface(description: String, interface: &str, host: &str, port: u16, mode: SrtMode) -> PortResult<String> {
+    if !cfg!(target_os = "linux") {
+        return Err(pipeline_error("network_interface_unsupported", "strict SRT interface selection requires Linux"));
+    }
+    let original = srt_uri(host, port, mode)?;
+    let mut selected = url::Url::parse(&original)
+        .map_err(|error| pipeline_error("invalid_media_profile", format!("invalid SRT URI: {error}")))?;
+    selected.query_pairs_mut().append_pair("bindtodevice", interface);
+    let original = gst_string(&original)?;
+    if !description.contains(&original) {
+        return Err(pipeline_error("gstreamer_pipeline_prepare_failed", "SRT graph is missing its configured URI"));
+    }
+    Ok(description.replacen(&original, &gst_string(selected.as_str())?, 1))
+}
+
+fn configure_network_sockets(
+    graph: &impl IsA<gst::Bin>,
+    source: Option<&SourceMediaProfile>,
+    destination: Option<&DestinationMediaProfile>,
+) -> PortResult<()> {
+    if let Some(source) = source {
+        if let Some(interface) = source.network_interface() {
+            let binding = match source {
+                SourceMediaProfile::RtpL16 { bind_address, port, .. }
+                | SourceMediaProfile::RtpL24 { bind_address, port, .. }
+                | SourceMediaProfile::RtpMp2t { bind_address, port, .. }
+                | SourceMediaProfile::UdpMpegTs { bind_address, port, .. } => Some((*bind_address, *port)),
+                _ => None,
+            };
+            if let Some((address, port)) = binding {
+                let local = if address.is_multicast() {
+                    if address.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() }
+                } else {
+                    selected_interface_address(interface, address.is_ipv4())?
+                };
+                bind_udp_socket(graph, "arc_network_source", interface, std::net::SocketAddr::new(local, port), true)?;
+            }
+        }
+    }
+    if let Some(destination) = destination {
+        if let Some(interface) = destination.network_interface() {
+            let address = match destination {
+                DestinationMediaProfile::RtpL16 { address, .. }
+                | DestinationMediaProfile::RtpL24 { address, .. }
+                | DestinationMediaProfile::UdpMpegTs { address, .. } => Some(*address),
+                _ => None,
+            };
+            if let Some(address) = address {
+                let local = selected_interface_address(interface, address.is_ipv4())?;
+                bind_udp_socket(graph, "arc_network_destination", interface, std::net::SocketAddr::new(local, 0), false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn bind_udp_socket(graph: &impl IsA<gst::Bin>, element_name: &str, interface: &str, local: std::net::SocketAddr, reuse: bool) -> PortResult<()> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let failed = |error: String| pipeline_error("network_interface_bind_failed", format!("cannot bind UDP socket to interface {interface:?}: {error}"));
+    let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP)).map_err(|error| failed(error.to_string()))?;
+    socket.bind_device(Some(interface.as_bytes())).map_err(|error| failed(error.to_string()))?;
+    if reuse {
+        socket.set_reuse_address(true).map_err(|error| failed(error.to_string()))?;
+    }
+    socket.bind(&local.into()).map_err(|error| failed(error.to_string()))?;
+    let socket = gio::Socket::from_fd(socket.into()).map_err(|error| failed(error.to_string()))?;
+    let element = graph.by_name(element_name).ok_or_else(|| {
+        pipeline_error("gstreamer_pipeline_prepare_failed", format!("media graph is missing {element_name}"))
+    })?;
+    element.set_property("socket", socket);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_udp_socket(_graph: &impl IsA<gst::Bin>, _element_name: &str, _interface: &str, _local: std::net::SocketAddr, _reuse: bool) -> PortResult<()> {
+    Err(pipeline_error("network_interface_unsupported", "strict UDP interface selection requires Linux"))
+}
+
+fn rtp_packet_time_properties(packet_time_us: Option<u32>) -> String {
+    packet_time_us.map_or_else(String::new, |value| {
+        let nanoseconds = u64::from(value) * 1000;
+        format!(" min-ptime={nanoseconds} max-ptime={nanoseconds}")
+    })
 }
 
 fn icecast_destination_description(
@@ -3120,6 +3391,425 @@ mod tests {
     use super::*;
     use gstreamer_app::{AppSink, AppSinkCallbacks};
 
+    #[test]
+    fn network_interface_profiles_remain_compatible_with_old_json() {
+        let old = serde_json::json!({"kind":"rtp_l16", "bindAddress":"0.0.0.0", "port":5004, "payloadType":96});
+        let source: SourceMediaProfile = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(source).unwrap(), old);
+        let new = serde_json::json!({"kind":"rtp_l16", "bindAddress":"239.192.57.33", "port":5004, "payloadType":96, "networkInterface":"audio0"});
+        let source: SourceMediaProfile = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(source).unwrap(), new);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_interfaces_bind_shared_and_standalone_graphs() {
+        let source = SourceMediaProfile::RtpL16 {
+            bind_address: IpAddr::from([239, 192, 57, 33]),
+            port: 5004,
+            payload_type: 96,
+            network_interface: Some("lo".to_owned()),
+        };
+        let destination = DestinationMediaProfile::RtpL16 {
+            address: IpAddr::from([239, 192, 60, 148]),
+            port: 5004,
+            payload_type: 96,
+            packet_time_us: None,
+            network_interface: Some("lo".to_owned()),
+        };
+        let input = shared_source_description(&source).unwrap();
+        let output = shared_branch_description(&source, &destination).unwrap();
+        assert!(input.contains("multicast-iface=\"lo\""));
+        assert!(output.contains("bind-address=\"127.0.0.1\" multicast-iface=\"lo\""));
+        let standalone = pipeline_description(&source, &destination).unwrap();
+        assert!(standalone.contains(&input));
+        assert!(standalone.contains(&output));
+        let missing = SourceMediaProfile::RtpL16 {
+            bind_address: IpAddr::from([239, 192, 57, 33]),
+            port: 5004,
+            payload_type: 96,
+            network_interface: Some("arc-no-such-interface".to_owned()),
+        };
+        assert_eq!(shared_source_description(&missing).unwrap_err().code, "network_interface_unavailable");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_srt_caller_has_local_address_and_automatic_port() {
+        let source = SourceMediaProfile::SrtMpegTs {
+            host: "127.0.0.1".to_owned(),
+            port: 5000,
+            mode: SrtMode::Caller,
+            network_interface: Some("lo".to_owned()),
+        };
+        let destination = DestinationMediaProfile::UdpMpegTs {
+            address: Ipv4Addr::LOCALHOST.into(),
+            port: 5001,
+            network_interface: Some("lo".to_owned()),
+        };
+        let graph = pipeline_description(&source, &destination).unwrap();
+        assert!(graph.contains("bindtodevice=lo"));
+        assert!(graph.contains("localaddress=\"127.0.0.1\" localport="));
+        assert!(graph.contains("bind-address=\"127.0.0.1\""));
+        let another = pipeline_description(&source, &destination).unwrap();
+        assert_eq!(canonical_network_description(&graph), canonical_network_description(&another));
+        let listener = SourceMediaProfile::SrtMpegTs {
+            host: "192.0.2.1".to_owned(),
+            port: 5000,
+            mode: SrtMode::Listener,
+            network_interface: Some("lo".to_owned()),
+        };
+        assert_eq!(shared_source_description(&listener).unwrap_err().code, "network_interface_mismatch");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_udp_interfaces_forward_real_datagrams() {
+        gst::init().unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let source_port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let source = SourceMediaProfile::UdpMpegTs {
+            bind_address: IpAddr::from([0, 0, 0, 0]),
+            port: source_port,
+            network_interface: Some("lo".to_owned()),
+        };
+        let destination = DestinationMediaProfile::UdpMpegTs {
+            address: Ipv4Addr::LOCALHOST.into(),
+            port: receiver.local_addr().unwrap().port(),
+            network_interface: Some("lo".to_owned()),
+        };
+        let pipeline = parse_pipeline(&pipeline_description(&source, &destination).unwrap()).unwrap();
+        configure_network_sockets(&pipeline, Some(&source), Some(&destination)).unwrap();
+        for name in ["arc_network_source", "arc_network_destination"] {
+            let element = pipeline.by_name(name).unwrap();
+            let socket = element.property::<gio::Socket>("socket");
+            let socket = socket2::SockRef::from(&socket);
+            assert_eq!(socket.device().unwrap().as_deref(), Some(b"lo".as_slice()));
+        }
+        transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.send_to(b"interface-check", (Ipv4Addr::LOCALHOST, source_port)).unwrap();
+        let mut bytes = [0; 64];
+        let (size, peer) = receiver.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..size], b"interface-check");
+        assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn selected_udp_interfaces_work_through_shared_preparation() {
+        let media = GstreamerMediaPipeline::new().unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let source_port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let source = SourceMediaProfile::UdpMpegTs {
+            bind_address: Ipv4Addr::UNSPECIFIED.into(), port: source_port,
+            network_interface: Some("lo".to_owned()),
+        };
+        let destination = DestinationMediaProfile::UdpMpegTs {
+            address: Ipv4Addr::LOCALHOST.into(), port: receiver.local_addr().unwrap().port(),
+            network_interface: Some("lo".to_owned()),
+        };
+        let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
+        let specification = PipelineSpecification {
+            pipeline_id: Uuid::new_v4(), assignment_generation: 1, source_identity: Some(identity),
+            requirements: estimate_pipeline_requirements(&source, &destination).unwrap().requirements,
+            configuration: serde_json::json!({ "source": source, "destination": destination }),
+        };
+        media.prepare(&specification).await.unwrap();
+        {
+            let state = media.lock_pipelines().unwrap();
+            let input = state.source_groups[&identity].pipeline.by_name("arc_network_source").unwrap();
+            let output = state.pipelines[&specification.pipeline_id].branch.as_ref().unwrap()
+                .by_name("arc_network_destination").unwrap();
+            for element in [input, output] {
+                let socket = element.property::<gio::Socket>("socket");
+                assert_eq!(socket2::SockRef::from(&socket).device().unwrap().as_deref(), Some(b"lo".as_slice()));
+            }
+        }
+        media.start(specification.pipeline_id, 1).await.unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.send_to(b"shared-interface-check", (Ipv4Addr::LOCALHOST, source_port)).unwrap();
+        let mut bytes = [0; 64];
+        let (size, _) = receiver.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..size], b"shared-interface-check");
+        media.stop(specification.pipeline_id, 1).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_udp_multicast_joins_and_receives_on_the_device() {
+        gst::init().unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let source_port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let source = SourceMediaProfile::UdpMpegTs {
+            bind_address: IpAddr::from([239, 255, 60, 148]), port: source_port,
+            network_interface: Some("lo".to_owned()),
+        };
+        let destination = DestinationMediaProfile::UdpMpegTs {
+            address: Ipv4Addr::LOCALHOST.into(), port: receiver.local_addr().unwrap().port(),
+            network_interface: Some("lo".to_owned()),
+        };
+        let pipeline = parse_pipeline(&pipeline_description(&source, &destination).unwrap()).unwrap();
+        configure_network_sockets(&pipeline, Some(&source), Some(&destination)).unwrap();
+        transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket2::SockRef::from(&sender).set_multicast_if_v4(&Ipv4Addr::LOCALHOST).unwrap();
+        sender.send_to(b"multicast-interface-check", (Ipv4Addr::new(239, 255, 60, 148), source_port)).unwrap();
+        let mut bytes = [0; 64];
+        let (size, _) = receiver.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..size], b"multicast-interface-check");
+        transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+    }
+
+    #[test]
+    fn rtp_packet_time_and_cross_conversion_produce_expected_packets() {
+        gst::init().unwrap();
+        for source_l24 in [false, true] {
+            for output_l24 in [false, true] {
+                for packet_time_us in [125u32, 250, 1000, 4000] {
+                    for shared in [false, true] {
+                        let source = if source_l24 {
+                            SourceMediaProfile::RtpL24 {
+                                bind_address: Ipv4Addr::LOCALHOST.into(), port: 5004,
+                                payload_type: 96, multicast_interface: None,
+                                network_interface: None,
+                            }
+                        } else {
+                            SourceMediaProfile::RtpL16 {
+                                bind_address: Ipv4Addr::LOCALHOST.into(), port: 5004, payload_type: 96,
+                                network_interface: None,
+                            }
+                        };
+                        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                        receiver.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        let address = Ipv4Addr::LOCALHOST.into();
+                        let port = receiver.local_addr().unwrap().port();
+                        let destination = if output_l24 {
+                            DestinationMediaProfile::RtpL24 {
+                                address, port, payload_type: 96, packet_time_us: Some(packet_time_us),
+                                network_interface: None,
+                            }
+                        } else {
+                            DestinationMediaProfile::RtpL16 {
+                                address, port, payload_type: 96, packet_time_us: Some(packet_time_us),
+                                network_interface: None,
+                            }
+                        };
+                        let description = if shared {
+                            format!("{} source_tee. ! {}",
+                                shared_source_description(&source).unwrap(),
+                                shared_branch_description(&source, &destination).unwrap())
+                        } else {
+                            pipeline_description(&source, &destination).unwrap()
+                        };
+                        let (_, after_source) = description.split_once(" ! rtpjitterbuffer").unwrap();
+                        let encoding = if source_l24 { "L24" } else { "L16" };
+                        let graph = format!(
+                            "appsrc name=input is-live=true format=time do-timestamp=true caps=\"application/x-rtp,media=audio,encoding-name={encoding},clock-rate=48000,channels=2,payload=96\" ! rtpjitterbuffer{after_source}"
+                        );
+                        let pipeline = parse_pipeline(&graph).unwrap();
+                        let input = pipeline.by_name("input").unwrap().downcast::<AppSrc>().unwrap();
+                        transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+                        let payload = if source_l24 {
+                            [0x40, 0x00, 0x00, 0xc0, 0x00, 0x00].repeat(160)
+                        } else {
+                            [0x40, 0x00, 0xc0, 0x00].repeat(160)
+                        };
+                        for sequence in 0..20u16 {
+                            let packet = build_zephyr_rtp_packet(
+                                96, 123, sequence, u32::from(sequence) * 160, &payload,
+                            );
+                            input.push_buffer(gst::Buffer::from_mut_slice(packet)).unwrap();
+                        }
+                        let samples = packet_time_us * 48_000 / 1_000_000;
+                        let bytes_per_frame = if output_l24 { 6 } else { 4 };
+                        let mut previous = None;
+                        let mut packet = [0u8; 2048];
+                        for _ in 0..8 {
+                            let size = receiver.recv(&mut packet).expect("RTP output packet");
+                            assert_eq!(size, 12 + samples as usize * bytes_per_frame);
+                            let (left, right) = if output_l24 {
+                                (
+                                    i32::from_be_bytes([packet[12], packet[13], packet[14], 0]) >> 8,
+                                    i32::from_be_bytes([packet[15], packet[16], packet[17], 0]) >> 8,
+                                )
+                            } else {
+                                (
+                                    i32::from(i16::from_be_bytes([packet[12], packet[13]])) << 8,
+                                    i32::from(i16::from_be_bytes([packet[14], packet[15]])) << 8,
+                                )
+                            };
+                            assert!((left - 0x400000).abs() <= 256);
+                            assert!((right + 0x400000).abs() <= 256);
+                            let timestamp = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+                            if let Some(last) = previous {
+                                assert_eq!(timestamp.wrapping_sub(last), samples);
+                            }
+                            previous = Some(timestamp);
+                        }
+                        transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_rtp_profile_serialization_keeps_packet_time_unset() {
+        for kind in ["rtp_l16", "rtp_l24"] {
+            let mut json = serde_json::json!({
+                "kind": kind, "address": "127.0.0.1", "port": 5004, "payloadType": 96
+            });
+            let profile: DestinationMediaProfile = serde_json::from_value(json.clone()).unwrap();
+            assert!(serde_json::to_value(profile).unwrap().get("packetTimeUs").is_none());
+            json["packetTimeUs"] = 250.into();
+            let configured: DestinationMediaProfile = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(configured).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn configured_rtp_packet_time_paces_output_on_the_pipeline_clock() {
+        gst::init().unwrap();
+        let source = SourceMediaProfile::RtpL16 {
+            bind_address: Ipv4Addr::LOCALHOST.into(), port: 5004, payload_type: 96,
+            network_interface: None,
+        };
+        for output_l24 in [false, true] {
+            for (packet_time_us, minimum_elapsed_ms) in [(250, 3), (1000, 14)] {
+                let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                receiver.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let address = Ipv4Addr::LOCALHOST.into();
+                let port = receiver.local_addr().unwrap().port();
+                let destination = if output_l24 {
+                    DestinationMediaProfile::RtpL24 {
+                        address, port, payload_type: 96, packet_time_us: Some(packet_time_us),
+                        network_interface: None,
+                    }
+                } else {
+                    DestinationMediaProfile::RtpL16 {
+                        address, port, payload_type: 96, packet_time_us: Some(packet_time_us),
+                        network_interface: None,
+                    }
+                };
+                let branch = shared_branch_description(&source, &destination).unwrap();
+                assert!(branch.contains(" sync=true async=false"));
+                let graph = format!(
+                    "audiotestsrc is-live=true samplesperbuffer=480 ! \
+                     audio/x-raw,format=S16BE,rate=48000,channels=2 ! tee name=source_tee source_tee. ! {branch}"
+                );
+                let pipeline = parse_pipeline(&graph).unwrap();
+                transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+                let mut packet = [0u8; 2048];
+                receiver.recv(&mut packet).expect("first paced packet");
+                let first = Instant::now();
+                for _ in 0..19 {
+                    receiver.recv(&mut packet).expect("subsequent paced packet");
+                }
+                assert!(first.elapsed() >= Duration::from_millis(minimum_elapsed_ms));
+                transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+            }
+        }
+        let legacy = DestinationMediaProfile::RtpL16 {
+            address: Ipv4Addr::LOCALHOST.into(), port: 5006, payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
+        };
+        assert!(shared_branch_description(&source, &legacy).unwrap().contains(" sync=false async=false"));
+    }
+
+    #[test]
+    fn shared_rtp_source_fans_out_to_both_pcm_depths() {
+        gst::init().unwrap();
+        let source = SourceMediaProfile::RtpL24 {
+            bind_address: Ipv4Addr::LOCALHOST.into(), port: 5004,
+            payload_type: 96, multicast_interface: None,
+            network_interface: None,
+        };
+        let receivers: Vec<_> = (0..2).map(|_| {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            socket
+        }).collect();
+        let outputs = [
+            DestinationMediaProfile::RtpL16 {
+                address: Ipv4Addr::LOCALHOST.into(), port: receivers[0].local_addr().unwrap().port(),
+                payload_type: 96, packet_time_us: Some(1000),
+                network_interface: None,
+            },
+            DestinationMediaProfile::RtpL24 {
+                address: Ipv4Addr::LOCALHOST.into(), port: receivers[1].local_addr().unwrap().port(),
+                payload_type: 96, packet_time_us: Some(1000),
+                network_interface: None,
+            },
+        ];
+        let graph = format!(
+            "appsrc name=input is-live=true format=time do-timestamp=true caps=\"application/x-rtp,media=audio,encoding-name=L24,clock-rate=48000,channels=2,payload=96\" ! \
+             rtpjitterbuffer ! rtpL24depay ! tee name=source_tee source_tee. ! {} source_tee. ! {}",
+            shared_branch_description(&source, &outputs[0]).unwrap(),
+            shared_branch_description(&source, &outputs[1]).unwrap(),
+        );
+        let pipeline = parse_pipeline(&graph).unwrap();
+        let input = pipeline.by_name("input").unwrap().downcast::<AppSrc>().unwrap();
+        transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+        let payload = [0x40, 0, 0, 0xc0, 0, 0].repeat(160);
+        for sequence in 0..20u16 {
+            let packet = build_zephyr_rtp_packet(96, 123, sequence, u32::from(sequence) * 160, &payload);
+            input.push_buffer(gst::Buffer::from_mut_slice(packet)).unwrap();
+        }
+        for (receiver, expected_size) in receivers.iter().zip([12 + 48 * 4, 12 + 48 * 6]) {
+            let mut packet = [0u8; 2048];
+            let size = receiver.recv(&mut packet).expect("mixed-depth output packet");
+            assert_eq!(size, expected_size);
+            assert!(packet[12..size].iter().any(|byte| *byte != 0));
+        }
+        transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
+    }
+
+    #[test]
+    fn l24_parity_graphs_cover_existing_l16_source_types() {
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let sources = [
+            SourceMediaProfile::AlsaL16 { device: "test".to_owned() },
+            SourceMediaProfile::Hls { uri: "http://127.0.0.1/test.m3u8".to_owned() },
+            SourceMediaProfile::Icecast { uri: "http://127.0.0.1/test".to_owned() },
+            SourceMediaProfile::ZephyrConnectTcp {
+                interface_id: "test".to_owned(), bind_address: address, port: 9150,
+                allowed_source_address: address, adts: arc_domain::AdtsProfile::default(),
+                interleaved_gpio: None,
+            },
+            SourceMediaProfile::ZephyrConnectRtp {
+                interface_id: "test".to_owned(), bind_address: address, port: 9150,
+                allowed_source_address: address, allowed_source_port: 9151,
+                audio_payload_type: 99, gpio_payload_type: 25, audio_ssrc: 1, gpio_ssrc: 2,
+                auto_relearn_identity: false, audio_buffer_ms: 500,
+                adts: arc_domain::AdtsProfile::default(), gpio: arc_domain::ZephyrGpioProfile::default(),
+            },
+        ];
+        let destination = DestinationMediaProfile::RtpL24 {
+            address, port: 5006, payload_type: 96, packet_time_us: None,
+            network_interface: None,
+        };
+        for source in sources {
+            let estimate = arc_domain::estimate_pipeline_requirements(&source, &destination).unwrap();
+            assert!(estimate.requirements.media_paths.contains(estimate.media_path.as_str()));
+            let branch = shared_branch_description(&source, &destination).unwrap();
+            assert!(branch.contains("audioconvert ! audio/x-raw,format=S24BE"));
+            assert!(branch.contains("rtpL24pay"));
+            assert!(pipeline_description(&source, &destination).unwrap().contains(&branch));
+        }
+    }
+
     mod failing_stop_element {
         use super::*;
         use gst::glib;
@@ -3175,9 +3865,11 @@ mod tests {
         let id = Uuid::new_v4();
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: Ipv4Addr::LOCALHOST.into(), port: 11001,
+            network_interface: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: 11002,
+            network_interface: None,
         };
         let specification = PipelineSpecification {
             pipeline_id: id,
@@ -3229,9 +3921,11 @@ mod tests {
         drop(socket);
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: Ipv4Addr::LOCALHOST.into(), port,
+            network_interface: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: 11002,
+            network_interface: None,
         };
         let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
         let specification = PipelineSpecification {
@@ -3297,9 +3991,11 @@ mod tests {
         drop(socket);
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: Ipv4Addr::LOCALHOST.into(), port,
+            network_interface: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: 11002,
+            network_interface: None,
         };
         let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
         let specification = PipelineSpecification {
@@ -4005,6 +4701,8 @@ mod tests {
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 5004,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let mut specification = PipelineSpecification {
             pipeline_id: Uuid::new_v4(),
@@ -4212,6 +4910,8 @@ mod tests {
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: output.local_addr().unwrap().port(),
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let identity = PipelineSourceIdentity {
             source_id: Uuid::new_v4(),
@@ -4332,6 +5032,8 @@ mod tests {
                 address: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: output.local_addr().unwrap().port(),
                 payload_type: 96,
+                packet_time_us: None,
+                network_interface: None,
             };
             let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
             let pipeline_id = Uuid::new_v4();
@@ -4406,6 +5108,8 @@ mod tests {
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: output.local_addr().unwrap().port(),
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
         let pipeline_id = Uuid::new_v4();
@@ -4463,6 +5167,8 @@ mod tests {
         })).unwrap();
         let destination = DestinationMediaProfile::RtpL24 {
             address: Ipv4Addr::LOCALHOST.into(), port: 5006, payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         assert!(!shared_source_description(&source).unwrap().contains("multicast-iface"));
         assert!(!pipeline_description(&source, &destination).unwrap().contains("multicast-iface"));
@@ -4497,6 +5203,8 @@ mod tests {
                     address: output,
                     port: 5004,
                     payload_type: 96,
+                    packet_time_us: None,
+                    network_interface: None,
                 },
                 "alsasrc device=\"hw:1,0\"",
             ),
@@ -4505,11 +5213,14 @@ mod tests {
                     bind_address: rtp_source,
                     port: 5004,
                     payload_type: 96,
+                    network_interface: None,
                 },
                 DestinationMediaProfile::RtpL16 {
                     address: output,
                     port: 5006,
                     payload_type: 97,
+                    packet_time_us: None,
+                    network_interface: None,
                 },
                 "rtpL16depay ! rtpL16pay pt=97",
             ),
@@ -4519,11 +5230,14 @@ mod tests {
                     port: 5004,
                     payload_type: 96,
                     multicast_interface: None,
+                    network_interface: None,
                 },
                 DestinationMediaProfile::RtpL24 {
                     address: output,
                     port: 5006,
                     payload_type: 97,
+                    packet_time_us: None,
+                    network_interface: None,
                 },
                 "rtpL24depay ! rtpL24pay pt=97",
             ),
@@ -4531,11 +5245,13 @@ mod tests {
                 SourceMediaProfile::RtpMp2t {
                     bind_address: rtp_source,
                     port: 5000,
+                    network_interface: None,
                 },
                 DestinationMediaProfile::SrtMpegTs {
                     host: "127.0.0.1".to_owned(),
                     port: 6000,
                     mode: SrtMode::Caller,
+                    network_interface: None,
                 },
                 "rtpmp2tdepay ! srtsink",
             ),
@@ -4544,11 +5260,13 @@ mod tests {
                     host: "0.0.0.0".to_owned(),
                     port: 6000,
                     mode: SrtMode::Listener,
+                    network_interface: None,
                 },
                 DestinationMediaProfile::SrtMpegTs {
                     host: "127.0.0.1".to_owned(),
                     port: 6002,
                     mode: SrtMode::Caller,
+                    network_interface: None,
                 },
                 "srtsrc uri=",
             ),
@@ -4593,6 +5311,8 @@ mod tests {
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 5004,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let pipeline = pipeline_description(&source, &destination).unwrap();
         assert!(pipeline.contains("appsrc"));
@@ -4692,6 +5412,7 @@ mod tests {
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port: 5000,
             payload_type: 96,
+            network_interface: None,
         };
         for (destination, sink) in [
             (DestinationMediaProfile::AlsaL16 { device: "test".to_owned() }, "alsasink"),
@@ -4740,6 +5461,7 @@ mod tests {
             (
                 SourceMediaProfile::RtpL16 {
                     bind_address: Ipv4Addr::LOCALHOST.into(), port: 5004, payload_type: 96,
+                    network_interface: None,
                 },
                 "L16",
                 [0x40, 0x00, 0xc0, 0x00].repeat(160),
@@ -4748,6 +5470,7 @@ mod tests {
                 SourceMediaProfile::RtpL24 {
                     bind_address: Ipv4Addr::LOCALHOST.into(), port: 5004,
                     payload_type: 96, multicast_interface: None,
+                    network_interface: None,
                 },
                 "L24",
                 [0x40, 0x00, 0x00, 0xc0, 0x00, 0x00].repeat(160),
@@ -4793,56 +5516,61 @@ mod tests {
     }
 
     #[test]
-    fn wasapi_output_graphs_convert_rtp_l24_to_stereo_l16() {
+    fn native_output_graphs_convert_rtp_l24_to_stereo_l16() {
         gst::init().unwrap();
         let source = SourceMediaProfile::RtpL24 {
             bind_address: Ipv4Addr::new(239, 192, 80, 125).into(),
             port: 5004,
             payload_type: 96,
             multicast_interface: Some("test-interface".to_owned()),
+            network_interface: None,
         };
-        let destination = DestinationMediaProfile::WasapiL16 { device: "test".to_owned() };
-        for shared in [false, true] {
-            let description = if shared {
-                format!(
-                    "{} source_tee. ! {}",
-                    shared_source_description(&source).unwrap(),
-                    shared_branch_description(&source, &destination).unwrap()
-                )
-            } else {
-                pipeline_description(&source, &destination).unwrap()
-            };
-            assert!(description.contains("multicast-iface=\"test-interface\""));
-            let (_, after_source) = description.split_once(" ! rtpjitterbuffer").unwrap();
-            let (before_sink, _) = after_source.split_once(" ! wasapisink ").unwrap();
-            let graph = format!(
-                "appsrc name=input is-live=true format=time caps=\"application/x-rtp,media=audio,encoding-name=L24,clock-rate=48000,channels=2,payload=96\" ! \
-                 rtpjitterbuffer{before_sink} ! appsink name=output sync=false async=false"
-            );
-            let pipeline = gst::parse::launch(&graph).unwrap().downcast::<gst::Pipeline>().unwrap();
-            let input = pipeline.by_name("input").unwrap().downcast::<gstreamer_app::AppSrc>().unwrap();
-            let output = pipeline.by_name("output").unwrap().downcast::<AppSink>().unwrap();
-            transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
-            let payload = [0x12, 0x34, 0x00, 0xa9, 0x88, 0x00].repeat(160);
-            for sequence in 0..10u16 {
-                let packet = build_zephyr_rtp_packet(96, 123, sequence, u32::from(sequence) * 160, &payload);
-                input.push_buffer(gst::Buffer::from_mut_slice(packet)).unwrap();
+        for (destination, sink) in [
+            (DestinationMediaProfile::WasapiL16 { device: "test".to_owned() }, "wasapisink"),
+            (DestinationMediaProfile::AlsaL16 { device: "test".to_owned() }, "alsasink"),
+        ] {
+            for shared in [false, true] {
+                let description = if shared {
+                    format!(
+                        "{} source_tee. ! {}",
+                        shared_source_description(&source).unwrap(),
+                        shared_branch_description(&source, &destination).unwrap()
+                    )
+                } else {
+                    pipeline_description(&source, &destination).unwrap()
+                };
+                assert!(description.contains("multicast-iface=\"test-interface\""));
+                let (_, after_source) = description.split_once(" ! rtpjitterbuffer").unwrap();
+                let (before_sink, _) = after_source.split_once(&format!(" ! {sink} ")).unwrap();
+                let graph = format!(
+                    "appsrc name=input is-live=true format=time caps=\"application/x-rtp,media=audio,encoding-name=L24,clock-rate=48000,channels=2,payload=96\" ! \
+                     rtpjitterbuffer{before_sink} ! appsink name=output sync=false async=false"
+                );
+                let pipeline = gst::parse::launch(&graph).unwrap().downcast::<gst::Pipeline>().unwrap();
+                let input = pipeline.by_name("input").unwrap().downcast::<gstreamer_app::AppSrc>().unwrap();
+                let output = pipeline.by_name("output").unwrap().downcast::<AppSink>().unwrap();
+                transition_pipeline(&pipeline, gst::State::Playing, "test_start_failed").unwrap();
+                let payload = [0x12, 0x34, 0x00, 0xa9, 0x88, 0x00].repeat(160);
+                for sequence in 0..10u16 {
+                    let packet = build_zephyr_rtp_packet(96, 123, sequence, u32::from(sequence) * 160, &payload);
+                    input.push_buffer(gst::Buffer::from_mut_slice(packet)).unwrap();
+                }
+                let sample = output.try_pull_sample(gst::ClockTime::from_seconds(3))
+                    .expect("L24 native output graph produces PCM");
+                let caps = sample.caps().unwrap().structure(0).unwrap();
+                assert_eq!(caps.get::<&str>("format").unwrap(), "S16LE");
+                assert_eq!(caps.get::<i32>("rate").unwrap(), 48_000);
+                assert_eq!(caps.get::<i32>("channels").unwrap(), 2);
+                let mapped = sample.buffer().unwrap().map_readable().unwrap();
+                assert_eq!(mapped.len(), 160 * 4);
+                for frame in mapped.as_slice().chunks_exact(4) {
+                    let left = i16::from_le_bytes([frame[0], frame[1]]);
+                    let right = i16::from_le_bytes([frame[2], frame[3]]);
+                    assert!((i32::from(left) - 0x1234).abs() <= 1);
+                    assert!((i32::from(right) - i32::from(0xa988u16 as i16)).abs() <= 1);
+                }
+                transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
             }
-            let sample = output.try_pull_sample(gst::ClockTime::from_seconds(3))
-                .expect("L24 native output graph produces PCM");
-            let caps = sample.caps().unwrap().structure(0).unwrap();
-            assert_eq!(caps.get::<&str>("format").unwrap(), "S16LE");
-            assert_eq!(caps.get::<i32>("rate").unwrap(), 48_000);
-            assert_eq!(caps.get::<i32>("channels").unwrap(), 2);
-            let mapped = sample.buffer().unwrap().map_readable().unwrap();
-            assert_eq!(mapped.len(), 160 * 4);
-            for frame in mapped.as_slice().chunks_exact(4) {
-                let left = i16::from_le_bytes([frame[0], frame[1]]);
-                let right = i16::from_le_bytes([frame[2], frame[3]]);
-                assert!((i32::from(left) - 0x1234).abs() <= 1);
-                assert!((i32::from(right) - i32::from(0xa988u16 as i16)).abs() <= 1);
-            }
-            transition_pipeline(&pipeline, gst::State::Null, "test_stop_failed").unwrap();
         }
     }
 
@@ -4855,12 +5583,14 @@ mod tests {
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 port: 5000,
                 payload_type: 96,
+                network_interface: None,
             },
             SourceMediaProfile::RtpL24 {
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 port: 5004,
                 payload_type: 96,
                 multicast_interface: None,
+                network_interface: None,
             },
         ];
         let endpoint = r"{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}";
@@ -4923,6 +5653,7 @@ mod tests {
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port: 5000,
             payload_type: 96,
+            network_interface: None,
         };
         let destination = DestinationMediaProfile::AlsaL16 { device: "null".to_owned() };
         for shared in [false, true] {
@@ -4979,6 +5710,13 @@ mod tests {
             pipelines: Mutex::new(PipelineState::default()),
         }
         .worker_capabilities(false);
+        for (factory, feature) in [
+            ("rtpL16pay", "rtp_l16_packet_time"),
+            ("rtpL24pay", "rtp_l24_packet_time"),
+            ("audioconvert", "rtp_l16_to_rtp_l24"),
+        ] {
+            assert_eq!(capabilities.media_paths.contains(feature), gst::ElementFactory::find(factory).is_some());
+        }
         assert!(!capabilities.source_adapters.contains("alsa_l16"));
         assert_eq!(
             capabilities.audio_backends.contains("wasapi"),
@@ -5080,6 +5818,8 @@ mod tests {
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 5004,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let requirements = estimate_pipeline_requirements(&source, &destination)
             .unwrap()
@@ -5194,6 +5934,7 @@ mod tests {
             bind_address: loopback.into(),
             port,
             payload_type: 96,
+            network_interface: None,
         };
         let identity = PipelineSourceIdentity {
             source_id: Uuid::new_v4(),
@@ -5284,6 +6025,7 @@ mod tests {
             bind_address: loopback.into(),
             port,
             payload_type: 97,
+            network_interface: None,
         };
         assert_eq!(
             media
@@ -5478,6 +6220,7 @@ mod tests {
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port,
             payload_type: 96,
+            network_interface: None,
         };
         let mut preview = media.start_pcm_preview(identity, &source, true).unwrap();
         let provider: Arc<dyn MediaPipeline> = media.clone();
@@ -5489,6 +6232,7 @@ mod tests {
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port,
             payload_type: 97,
+            network_interface: None,
         };
         assert_eq!(
             media
@@ -5667,6 +6411,7 @@ mod tests {
             host: Ipv4Addr::LOCALHOST.to_string(),
             port: source_port,
             mode: SrtMode::Listener,
+            network_interface: None,
         };
         let route_id = Uuid::new_v4();
         let count = Arc::new(AtomicUsize::new(0));
@@ -5685,6 +6430,7 @@ mod tests {
                         host: Ipv4Addr::LOCALHOST.to_string(),
                         port: destination_port,
                         mode: destination_mode,
+                        network_interface: None,
                     },
                 )
                 .unwrap(),
@@ -5786,6 +6532,7 @@ mod tests {
         let source = SourceMediaProfile::RtpL24 {
             bind_address: Ipv4Addr::LOCALHOST.into(), port, payload_type: 96,
             multicast_interface: None,
+            network_interface: None,
         };
         let mut preview = media.start_pcm_preview(identity, &source, true).unwrap();
         let started = Instant::now();
@@ -5827,6 +6574,7 @@ mod tests {
             host: Ipv4Addr::LOCALHOST.to_string(),
             port: srt_port,
             mode: SrtMode::Listener,
+            network_interface: None,
         };
         let route_id = Uuid::new_v4();
         {
@@ -5851,6 +6599,7 @@ mod tests {
             port: rtp_port,
             payload_type: 96,
             multicast_interface: None,
+            network_interface: None,
         };
         let mut rtp_preview = media
             .start_pcm_preview(
@@ -5944,14 +6693,17 @@ mod tests {
                 host: Ipv4Addr::LOCALHOST.to_string(),
                 port,
                 mode: SrtMode::Listener,
+                network_interface: None,
             },
             TestMpegTsTransport::Rtp => SourceMediaProfile::RtpMp2t {
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 port,
+                network_interface: None,
             },
             TestMpegTsTransport::Udp => SourceMediaProfile::UdpMpegTs {
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 port,
+                network_interface: None,
             },
         };
         assert_eq!(
@@ -6127,11 +6879,13 @@ mod tests {
                         host: Ipv4Addr::LOCALHOST.to_string(),
                         port: source_port,
                         mode: SrtMode::Listener,
+                        network_interface: None,
                     }
                 } else {
                     SourceMediaProfile::UdpMpegTs {
                         bind_address: Ipv4Addr::LOCALHOST.into(),
                         port: source_port,
+                        network_interface: None,
                     }
                 };
                 let destination = if srt_destination {
@@ -6139,11 +6893,13 @@ mod tests {
                         host: Ipv4Addr::LOCALHOST.to_string(),
                         port: destination_port,
                         mode: SrtMode::Caller,
+                        network_interface: None,
                     }
                 } else {
                     DestinationMediaProfile::UdpMpegTs {
                         address: Ipv4Addr::LOCALHOST.into(),
                         port: destination_port,
+                        network_interface: None,
                     }
                 };
                 let (receiver, sink) = if srt_destination {
@@ -6217,15 +6973,18 @@ mod tests {
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port: source_port,
+            network_interface: None,
         };
         let identity = Some(PipelineSourceIdentity {
             source_id: Uuid::new_v4(), source_revision: 1,
         });
         let udp = phase4_ts_specification(&source, &DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: udp_port,
+            network_interface: None,
         }, identity);
         let srt = phase4_ts_specification(&source, &DestinationMediaProfile::SrtMpegTs {
             host: Ipv4Addr::LOCALHOST.to_string(), port: srt_port, mode: SrtMode::Caller,
+            network_interface: None,
         }, identity);
         let (receiver, sink) = srt_receiver(srt_port);
         let udp_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, udp_port)).unwrap();
@@ -6284,16 +7043,19 @@ mod tests {
         let source = SourceMediaProfile::RtpMp2t {
             bind_address: loopback.into(),
             port: rtp_port,
+            network_interface: None,
         };
         let first_destination = DestinationMediaProfile::SrtMpegTs {
             host: loopback.to_string(),
             port: srt_ports[0],
             mode: SrtMode::Caller,
+            network_interface: None,
         };
         let second_destination = DestinationMediaProfile::SrtMpegTs {
             host: loopback.to_string(),
             port: srt_ports[1],
             mode: SrtMode::Caller,
+            network_interface: None,
         };
         let estimate = estimate_pipeline_requirements(&source, &first_destination)
             .expect("RTP MPEG-TS to SRT requirements are supported");

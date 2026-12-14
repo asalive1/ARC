@@ -14,9 +14,11 @@ fleet, physical endpoint, long-soak or release/license acceptance.
   at `192.168.50.155:9995`; it remains disabled by default elsewhere. Actual TCP
   replacement/restoration and removal of temporary verification IP access pass.
   Private plaintext exposes keys
-  and permits replay. Native TLS, live sender/network acceptance, GPO execution,
-  key-management UI and linked rotation metadata remain open. GPO syntax is
-  parsed but explicitly rejected, never reported as executed.
+  and permits replay. Native TLS, live sender/network acceptance,
+  key-management UI and linked rotation metadata remain open. GPO outputs
+  drive TCP/UDP message devices and are deployed on the test server, but are
+  not yet device-accepted. ARC reports the last commanded GPO state, not read-back
+  device state, and assumes one API instance for pulse timing.
 
 - Native ALSA hardware, RTP/SRT and physical destination soak evidence remain
   operator-owned acceptance tasks.

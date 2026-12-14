@@ -10,6 +10,7 @@ import {
   deleteDestination,
   discoverZephyr,
   fetchGpioMonitor,
+  fetchNetworkInterfaces,
   fetchPipelineAssignment,
   fetchCapacityRequest,
   fetchAdminAuthStatus,
@@ -37,6 +38,28 @@ import {
 } from "./api";
 
 describe("API error details", () => {
+  it("retrieves worker interface choices and surfaces discovery errors", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(JSON.stringify({ items: [{ name: "enp7s0", workers: ["worker-a"] }] })),
+    ).mockResolvedValueOnce(new Response(JSON.stringify({ message: "unavailable" }), { status: 503 }));
+    await expect(fetchNetworkInterfaces("", fetcher)).resolves.toEqual({
+      items: [{ name: "enp7s0", workers: ["worker-a"] }],
+    });
+    expect(fetcher).toHaveBeenCalledWith("/api/v1/network/interfaces", undefined);
+    await expect(fetchNetworkInterfaces("", fetcher)).rejects.toMatchObject({ status: 503 });
+  });
+
+  it("sends selected interfaces and allows clearing them", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response("{}"));
+    const profile = { kind: "rtp_l16" as const, bindAddress: "239.192.57.33", port: 5004,
+      payloadType: 96, networkInterface: "enp7s0" };
+    await createSource("L16", profile, "", fetcher);
+    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body)).profile.networkInterface).toBe("enp7s0");
+    fetcher.mockResolvedValue(new Response("{}"));
+    await updateSource("id", "L16", { ...profile, networkInterface: undefined }, "", fetcher);
+    expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body)).profile).not.toHaveProperty("networkInterface");
+  });
+
   it("saves a guarded routing number without changing media configuration", async () => {
     const endpoint = { id: "input", resourceType: "source", friendlyName: "Input", automationNumber: "17" };
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(endpoint)));
@@ -101,6 +124,25 @@ describe("API error details", () => {
         )).resolves.toEqual({ mediaPath });
       },
     );
+  });
+
+  it.each([
+    "alsa_l16_to_rtp_l24", "rtp_l16_to_rtp_l24", "rtp_l24_to_rtp_l16",
+    "rtp_l24_to_alsa_l16", "rtp_l24_to_hls", "rtp_l24_to_icecast",
+    "hls_to_rtp_l24", "icecast_to_rtp_l24",
+    "zephyr_connect_rtp_to_rtp_l24", "zephyr_connect_tcp_to_rtp_l24",
+  ])("accepts the new %s route plan", async (mediaPath) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ mediaPath }), { status: 200 }),
+    );
+    const destination = {
+      kind: "rtp_l24" as const, address: "127.0.0.1", port: 5004,
+      payloadType: 96, packetTimeUs: 250,
+    };
+    await expect(planRoute(
+      { kind: "alsa_l16", device: "test" }, destination, "", fetcher,
+    )).resolves.toEqual({ mediaPath });
+    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body)).destination).toEqual(destination);
   });
 
   it("uses the same error details for authentication requests", async () => {

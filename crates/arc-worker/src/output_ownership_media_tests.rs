@@ -349,6 +349,8 @@ async fn fixture(
         address: Ipv4Addr::LOCALHOST.into(),
         port: output_port,
         payload_type: 96,
+        packet_time_us: None,
+        network_interface: None,
     };
     let destination = catalog::create_destination_with_validation(
         &pool,
@@ -381,6 +383,7 @@ async fn fixture(
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port: input_ports[index],
             payload_type: 96,
+            network_interface: None,
         };
         let source = catalog::create_source_with_validation(
             &pool,

@@ -87,6 +87,8 @@ async fn run_five_channel_soak(duration: Duration) {
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: output.local_addr().unwrap().port(),
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
         let pipeline = Uuid::new_v4();

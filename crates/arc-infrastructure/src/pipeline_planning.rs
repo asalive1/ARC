@@ -640,11 +640,14 @@ mod tests {
             bind_address: address,
             port: 5000,
             payload_type: 96,
+            network_interface: None,
         };
         let destination_profile = DestinationMediaProfile::RtpL16 {
             address,
             port: 5002,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let source_record = catalog::create_source(
             &pool,
@@ -672,6 +675,8 @@ mod tests {
             address,
             port: 5004,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let second_destination_record = catalog::create_destination(
             &pool,
@@ -701,6 +706,7 @@ mod tests {
             bind_address: address,
             port: 0,
             payload_type: 96,
+            network_interface: None,
         };
         let invalid_source = catalog::create_source(
             &pool,
@@ -845,6 +851,7 @@ mod tests {
             bind_address: address,
             port: 5010,
             payload_type: 96,
+            network_interface: None,
         };
         let updated_source = catalog::update_source(
             &pool,
@@ -1051,6 +1058,7 @@ mod tests {
             bind_address: address,
             port: 5100,
             payload_type: 96,
+            network_interface: None,
         };
         let source = catalog::create_source(
             &pool,
@@ -1067,6 +1075,8 @@ mod tests {
             address,
             port,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let first_destination = catalog::create_destination(
             &pool,

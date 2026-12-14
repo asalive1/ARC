@@ -1,4 +1,5 @@
 pub mod automation;
+pub mod gpo;
 pub mod media;
 pub mod worker;
 pub mod zephyr;

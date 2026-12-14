@@ -14,6 +14,17 @@ deployment images change. Record what was added, removed, or changed, and
 distinguish planned components from those actually shipped. Refresh the
 full-graph inventory and release review when the dependency closure changes.
 
+The source-tree network-interface work enables the `network` feature of the
+already locked `sysinfo` crate and adds it to `arc-gstreamer`. Strict Linux
+UDP interface binding also uses the Rust `gio` and `socket2` crates. Recheck
+their complete platform-specific dependency closure, notices and distribution
+inventory before release; this feature change is not a release approval.
+The experimental 2026-12-14 test deployment uses `arc-gpo-api:32d118d3`,
+`arc-interface-worker:32d118d3`, and `arc-gpo-ui:32d118d3`. The API and UI
+images were rebuilt from the existing Dockerfiles for the GPO slice with no new
+dependencies; the 2026-12-11 `arc-interface-{api,ui}:32d118d3` images remain
+the rollback.
+
 The 2026-12-04 experimental test deployment now uses
 `arc-phase45-api:20261204`, `arc-phase45-ui:20261204` and
 `arc-phase45-worker:20261204a`; earlier source-only/no-image-change milestone

@@ -406,7 +406,24 @@ remain open.
 | 3 - Zephyr Connect | Same-port audio/GPIO demux; parser, bounded ADTS reassembly, AAC decode, baseline/state, API/UI profile, simulator and fixtures | Five-channel synthetic suite/soak; live sender; real output; timing evidence. Device Server integration is deferred to the backlog by the user. |
 | 4 - Transport expansion | SRT MPEG-TS and UDP MPEG-TS inputs/outputs; selected HLS/Icecast; ALSA/WASAPI adapters | Capability-aware tests and Linux/Windows deployment documentation |
 | 5 - Signals and integrations | Normalized signal engine; SCTE-35/additional approved formats; mappings; GPO; Device Server mock/native plugin; automation command listener | Signal timing, plugin state/reconnect, permissions/audit, device acceptance |
-| 6 - Hardening | Backup/restore; security/permission and fault-injection suites; performance/soak; ARM64/Windows validation; operations/install docs | Full definition of done and acceptance report; unresolved gaps explicitly listed |
+| 6 - Any-to-any routing | Composable source/conversion/destination planner; every same-worker input-to-output pair; MPEG-TS audio decode to PCM (first audio stream, optional PID); PCM to MPEG-TS encode (AAC-LC default, MP3 option) for UDP/SRT outputs; RTP MP2T to UDP MPEG-TS; removal of HLS and Icecast outputs | Generated graph tests for every pair, real loopback per conversion class, updated validation matrix, capacity measured per conversion. Cross-worker routing (for example ALSA on Linux to WASAPI on Windows) is deferred; operators chain an RTP output and an RTP input. |
+| 7 - Hardening | Backup/restore; security/permission and fault-injection suites; performance/soak; ARM64/Windows validation; operations/install docs | Full definition of done and acceptance report; unresolved gaps explicitly listed |
+
+On 2026-12-14 the operator added a requirement that any input type can route
+to any output type and made it Phase 6; hardening moved to Phase 7. Phase 5
+signal integrations continue in parallel. The gap analysis and decisions are
+in the [any-to-any routing review](any-to-any-routing-review.md).
+
+The first Phase 5 signal slice is implemented in source: numbered logical GPO
+outputs with TCP/UDP message drivers, `GPO:... STATE:H/L/P` execution for keys
+holding the new `gpo.write` scope, admin High/Low/Pulse controls, and a
+`signal_events` log with a live Configuration monitor (migration 0021). Domain,
+PostgreSQL end-to-end GPO, automation integration and UI tests pass, including
+pulse extension/cancellation and delivery-failure events. No dependency was
+added. It was deployed to the test server on 2026-12-14 without a worker
+restart. Device acceptance, Zephyr GPI-to-GPO mappings, SCTE-35
+extraction, Zephyr GPIO emit and SCTE-35 insert remain open; the last two
+need Phase 6 output adapters.
 
 The operator initially approved Phase 5 source work in parallel with the
 remaining Phase 4 gates. On 2026-12-04 the operator additionally approved a

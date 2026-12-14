@@ -614,11 +614,14 @@ mod tests {
             bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: input_port,
             payload_type: 96,
+            network_interface: None,
         };
         let destination = DestinationMediaProfile::RtpL16 {
             address: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: output.local_addr().unwrap().port(),
             payload_type: 97,
+            packet_time_us: None,
+            network_interface: None,
         };
         let identity = PipelineSourceIdentity {
             source_id: Uuid::new_v4(),

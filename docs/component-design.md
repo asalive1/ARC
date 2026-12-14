@@ -106,7 +106,8 @@ the supplied input. Parsing does **not** validate the key or authorize execution
 The source-tree API now hosts a separate opt-in TCP listener, with bounded
 EOF framing, per-peer admission limits and durable per-key rate limits.
 Administrator-session/CSRF-protected endpoints issue high-entropy,
-`routes.write`-only keys, store only SHA-256 verifiers, return secrets once,
+scoped keys (`routes.write` by default, `gpo.write` for GPO commands), store
+only SHA-256 verifiers, return secrets once,
 list metadata and revoke keys. Each key has a required future expiry, owner,
 description, exact sender-IP allowlist and last-used time. Revocation and
 principal disablement are checked for every command under row locks.
@@ -146,9 +147,9 @@ cause an allocation on unrelated updates. Ambiguous names remain rejected.
 An isolated native TCP/API/PostgreSQL/GStreamer test verifies real RTP PCM
 identity before/after immediate replacement, clean Unroute, admin/CSRF gates,
 key/IP/scope/expiry/rate/revocation decisions, ambiguity rejection and atomic
-audit rollback. GPO commands are explicitly rejected with
-`automation_gpo_not_supported`; physical/configured GPO execution is still
-unimplemented. Key-management UI, linked rotation metadata, native TLS and
+audit rollback. GPO commands require `gpo.write` and drive configured logical
+outputs; see [GPO outputs and signal events](#gpo-outputs-and-signal-events).
+Key-management UI, linked rotation metadata, native TLS and
 operator sender acceptance remain open. The operator subsequently approved
 the 2026-12-04 coordinated test deployment; TCP route execution is now enabled
 on its approved private interface with exact listener/key sender allowlists.
@@ -156,3 +157,33 @@ Real replacement/restoration, measured RTP output changes and removal of
 temporary verification access were checked. See the current
 [deployment evidence](deployment.md#current-phase-45-test-server-rollout-2026-12-04);
 this is not production or full Phase 5 acceptance.
+
+## GPO outputs and signal events
+
+A GPO output is a logical, numbered output (`friendlyName`, automation number,
+enabled flag, pulse duration 10-60,000 ms) bound to a message driver. The
+first drivers send one UTF-8 message per TCP connection (connect, write,
+close) or per UDP datagram, unicast or multicast, with configured high, low
+and optional pulse messages and a `none`/`cr`/`lf`/`crlf` line ending.
+Messages are 1-1,024 bytes without control characters. GPO numbers form a
+third namespace, separate from sources and destinations, serialized by the
+`arc-automation-gpo-numbers` advisory lock; a blank number takes the next
+unused number. Names are unique case-insensitively and cannot contain `'`.
+
+`H` and `L` send the high or low message. `P` sends `pulseMessage` when set;
+otherwise it sends high, then low after the pulse duration. A retrigger
+during a pulse extends it, and `H`/`L` cancel the pending low. Deliveries are
+serialized per output after the admission transaction commits, so a slow
+device never holds database locks, with a 2-second delivery timeout. The
+stored state (`unknown`, `low`, `high`, `pulsing`) is the last commanded state
+after delivery, or `unknown` after a failed delivery; ARC does not read back
+device state. On API restart, outstanding pulses end at their recorded time.
+Generation tracking is process-local, so one API instance is assumed.
+
+Every admin, automation and pulse-end action appends a `signal_events` row:
+`gpo_command` (accepted or rejected admission) and `gpo_dispatch` (dispatched or
+failed delivery), sharing a correlation ID. Automation audits record
+`gpo_accepted` with the output ID; acceptance does not prove delivery. The
+Configuration GPO page lists outputs as `Name (001)` with High, Low and Pulse
+controls and a live event monitor. Zephyr GPI-to-GPO mappings, SCTE-35, Zephyr
+GPIO emit and SCTE-35 insert remain planned.

@@ -34,6 +34,7 @@ import {
   createTheme,
 } from "@mui/material";
 
+import { GpoWorkspace } from "./GpoWorkspace";
 import { RoutingWorkspace } from "./RoutingWorkspace";
 import { usePreviewController } from "./PreviewController";
 import type { StereoLevels } from "./pcmPreview";
@@ -52,6 +53,7 @@ import {
   deleteDestination,
   discoverZephyr,
   fetchDestinations,
+  fetchNetworkInterfaces,
   fetchGpioMonitor,
   fetchReadiness,
   fetchPipelineAssignment,
@@ -205,7 +207,7 @@ const navigation: { id: Section; label: string; badge?: string }[] = [
   { id: "workspace", label: "Crosspoint Grid" },
   { id: "inputs", label: "Inputs" },
   { id: "outputs", label: "Outputs" },
-  { id: "gpio", label: "GPIO Configuration", badge: "Planned" },
+  { id: "gpio", label: "GPIO Configuration" },
   { id: "salvos", label: "Salvo" },
   { id: "admin", label: "Admin Settings" },
 ];
@@ -223,7 +225,7 @@ const sectionDescriptions: Partial<Record<Section, string>> = {
   workspace: "Route connections and signal flow.",
   inputs: "Configure audio sources. Configuration checks run automatically on save.",
   outputs: "Configure audio destinations. Configuration checks run automatically on save.",
-  gpio: "Configure GPIO devices and signal mappings.",
+  gpio: "Configure GPO outputs and monitor signal events.",
   salvos: "Save and take groups of crosspoint routes.",
   admin: "Manage system settings, security and worker diagnostics.",
 };
@@ -591,6 +593,11 @@ function WorkspaceApp({
 }) {
   const queryClient = useQueryClient();
   const preview = usePreviewController(apiBaseUrl);
+  const interfaces = useQuery({
+    queryKey: ["network-interfaces"],
+    queryFn: () => fetchNetworkInterfaces(apiBaseUrl),
+    refetchInterval: 30000,
+  });
   const [section, setSection] = useState<Section>("workspace");
   const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
   const [sourceName, setSourceName] = useState("");
@@ -615,6 +622,7 @@ function WorkspaceApp({
   const [sourcePort, setSourcePort] = useState("5000");
   const [sourcePayloadType, setSourcePayloadType] = useState("96");
   const [sourceMulticastInterface, setSourceMulticastInterface] = useState("");
+  const [sourceNetworkInterface, setSourceNetworkInterface] = useState("");
   const [sourceTcpControlEnabled, setSourceTcpControlEnabled] = useState(false);
   const [sourceInterfaceId, setSourceInterfaceId] = useState("");
   const [sourceAllowedAddress, setSourceAllowedAddress] = useState("");
@@ -635,6 +643,8 @@ function WorkspaceApp({
     useState("127.0.0.1");
   const [destinationPort, setDestinationPort] = useState("6000");
   const [destinationPayloadType, setDestinationPayloadType] = useState("96");
+  const [destinationPacketTime, setDestinationPacketTime] = useState("");
+  const [destinationNetworkInterface, setDestinationNetworkInterface] = useState("");
   const [destinationLocation, setDestinationLocation] = useState("/var/lib/arc/hls/segment%05d.ts");
   const [destinationIcecastHost, setDestinationIcecastHost] = useState("127.0.0.1");
   const [destinationIcecastMount, setDestinationIcecastMount] = useState("/arc");
@@ -821,6 +831,7 @@ function WorkspaceApp({
 
     if ("sourceType" in record) {
       setEditingSourceId(record.id);
+      setSourceNetworkInterface("networkInterface" in record.configuration ? record.configuration.networkInterface ?? "" : "");
       setSourceMulticastInterface("");
       setSourceTcpControlEnabled(false);
       setSourceAdts(undefined);
@@ -887,8 +898,10 @@ function WorkspaceApp({
     }
 
     setEditingDestinationId(record.id);
+    setDestinationNetworkInterface("networkInterface" in record.configuration ? record.configuration.networkInterface ?? "" : "");
     setDestinationName(record.friendlyName);
     setDestinationKind(record.configuration.kind);
+    setDestinationPacketTime("");
     if (record.configuration.kind === "srt_mpeg_ts") {
       setDestinationAddress(record.configuration.host);
       setDestinationPort(String(record.configuration.port));
@@ -911,6 +924,7 @@ function WorkspaceApp({
       setDestinationAddress(record.configuration.address);
       setDestinationPort(String(record.configuration.port));
       setDestinationPayloadType(String(record.configuration.payloadType));
+      setDestinationPacketTime(record.configuration.packetTimeUs === undefined ? "" : String(record.configuration.packetTimeUs));
     }
   }
 
@@ -938,6 +952,7 @@ function WorkspaceApp({
     setSourcePort("5000");
     setSourcePayloadType("96");
     setSourceMulticastInterface("");
+    setSourceNetworkInterface("");
     setSourceTcpControlEnabled(false);
     setSourceInterfaceId("");
     setSourceAllowedAddress("");
@@ -963,6 +978,8 @@ function WorkspaceApp({
     setDestinationAddress("127.0.0.1");
     setDestinationPort("6000");
     setDestinationPayloadType("96");
+    setDestinationPacketTime("");
+    setDestinationNetworkInterface("");
     setDestinationMode("caller");
   }
 
@@ -993,7 +1010,7 @@ function WorkspaceApp({
         return { kind: "wasapi_l16", device: sourceDevice };
       }
       if (sourceKind === "udp_mpeg_ts") {
-        return { kind: "udp_mpeg_ts", bindAddress: sourceBindAddress, port: Number(sourcePort) };
+        return { kind: "udp_mpeg_ts", bindAddress: sourceBindAddress, port: Number(sourcePort), networkInterface: sourceNetworkInterface || undefined };
       }
       if (sourceKind === "hls") {
         return { kind: "hls", uri: sourceUri };
@@ -1007,6 +1024,7 @@ function WorkspaceApp({
           host: sourceHost,
           port: Number(sourcePort),
           mode: sourceMode,
+          networkInterface: sourceNetworkInterface || undefined,
         };
       }
       if (sourceKind === "rtp_l16") {
@@ -1015,6 +1033,7 @@ function WorkspaceApp({
           bindAddress: sourceBindAddress,
           port: Number(sourcePort),
           payloadType: Number(sourcePayloadType),
+          networkInterface: sourceNetworkInterface || undefined,
         };
       }
       if (sourceKind === "rtp_l24") {
@@ -1024,6 +1043,7 @@ function WorkspaceApp({
           port: Number(sourcePort),
           payloadType: Number(sourcePayloadType),
           multicastInterface: sourceMulticastInterface.trim() || undefined,
+          networkInterface: sourceNetworkInterface || undefined,
         };
       }
       if (sourceKind === "zephyr_connect_tcp") {
@@ -1091,6 +1111,7 @@ function WorkspaceApp({
         kind: "rtp_mp2t",
         bindAddress: sourceBindAddress,
         port: Number(sourcePort),
+        networkInterface: sourceNetworkInterface || undefined,
       };
     })();
     if (editingSourceId) {
@@ -1113,10 +1134,11 @@ function WorkspaceApp({
           host: destinationAddress,
           port: Number(destinationPort),
           mode: destinationMode,
+          networkInterface: destinationNetworkInterface || undefined,
         };
       }
       if (destinationKind === "udp_mpeg_ts") {
-        return { kind: "udp_mpeg_ts", address: destinationAddress, port: Number(destinationPort) };
+        return { kind: "udp_mpeg_ts", address: destinationAddress, port: Number(destinationPort), networkInterface: destinationNetworkInterface || undefined };
       }
       if (destinationKind === "hls") {
         return { kind: "hls", location: destinationLocation };
@@ -1143,6 +1165,8 @@ function WorkspaceApp({
         address: destinationAddress,
         port: Number(destinationPort),
         payloadType: Number(destinationPayloadType),
+        networkInterface: destinationNetworkInterface || undefined,
+        ...(destinationPacketTime === "" ? {} : { packetTimeUs: Number(destinationPacketTime) }),
       };
     })();
     if (editingDestinationId) {
@@ -1360,6 +1384,13 @@ function WorkspaceApp({
                 <ResourceWorkspace
                   kind="input"
                   apiBaseUrl={apiBaseUrl}
+                  interfaces={interfaces.data?.items ?? []}
+                  interfaceError={interfaces.isError ? interfaces.error.message : ""}
+                  selectedInterface={sourceNetworkInterface}
+                  onInterfaceChange={(value) => {
+                    setSourceNetworkInterface(value);
+                    setSourceMulticastInterface("");
+                  }}
                   onNumberSaved={async () => { await queryClient.invalidateQueries({ queryKey: ["sources"] }); }}
                   loading={sources.isLoading}
                   error={sources.isError ? sources.error.message : ""}
@@ -1556,6 +1587,10 @@ function WorkspaceApp({
                 <ResourceWorkspace
                   kind="output"
                   apiBaseUrl={apiBaseUrl}
+                  interfaces={interfaces.data?.items ?? []}
+                  interfaceError={interfaces.isError ? interfaces.error.message : ""}
+                  selectedInterface={destinationNetworkInterface}
+                  onInterfaceChange={setDestinationNetworkInterface}
                   onNumberSaved={async () => { await queryClient.invalidateQueries({ queryKey: ["destinations"] }); }}
                   loading={destinations.isLoading}
                   error={destinations.isError ? destinations.error.message : ""}
@@ -1600,6 +1635,8 @@ function WorkspaceApp({
                   onDestinationPortChange={setDestinationPort}
                   destinationPayloadType={destinationPayloadType}
                   onDestinationPayloadTypeChange={setDestinationPayloadType}
+                  destinationPacketTime={destinationPacketTime}
+                  onDestinationPacketTimeChange={setDestinationPacketTime}
                   destinationLocation={destinationLocation}
                   onDestinationLocationChange={setDestinationLocation}
                   destinationIcecastHost={destinationIcecastHost}
@@ -1620,7 +1657,7 @@ function WorkspaceApp({
                 />
               )}
 
-              {section === "gpio" && <PlannedWorkspace title="GPIO configuration" />}
+              {section === "gpio" && <GpoWorkspace apiBaseUrl={apiBaseUrl} />}
               {section === "admin" && (
                 <AdminWorkspace
                   themeMode={themeMode}
@@ -2517,6 +2554,8 @@ type ResourceWorkspaceProps =
       onDestinationPortChange: (value: string) => void;
       destinationPayloadType: string;
       onDestinationPayloadTypeChange: (value: string) => void;
+      destinationPacketTime: string;
+      onDestinationPacketTimeChange: (value: string) => void;
       destinationLocation: string;
       onDestinationLocationChange: (value: string) => void;
       destinationIcecastHost: string;
@@ -2537,6 +2576,10 @@ type ResourceWorkspaceProps =
 function ResourceWorkspace(props: ResourceWorkspaceProps & {
   apiBaseUrl: string;
   onNumberSaved: () => Promise<void>;
+  interfaces: { name: string; workers: string[] }[];
+  interfaceError: string;
+  selectedInterface: string;
+  onInterfaceChange: (value: string) => void;
 }) {
   const isInput = props.kind === "input";
   const label = isInput ? "Input" : "Output";
@@ -2572,6 +2615,24 @@ function ResourceWorkspace(props: ResourceWorkspaceProps & {
         <SourceFields {...props} disabled={readOnly || busy} />
       ) : (
         <DestinationFields {...props} disabled={readOnly || busy} />
+      )}
+      {["srt_mpeg_ts", "udp_mpeg_ts", "rtp_mp2t", "rtp_l16", "rtp_l24"].includes(props.profileKind) && (
+        <>
+          {props.interfaceError && <Alert severity="error">Network interfaces could not be loaded: {props.interfaceError}</Alert>}
+          <TextField select label="Network interface" disabled={readOnly || busy}
+            value={props.selectedInterface} onChange={(event) => props.onInterfaceChange(event.target.value)}
+            helperText={props.kind === "input"
+              ? "Automatic uses system routing. Strict selection currently requires Linux. For multicast, use the group as the bind address."
+              : "Automatic uses system routing. Strict selection currently requires Linux; matching names may be on different networks."}>
+            <MenuItem value="">Automatic</MenuItem>
+            {props.selectedInterface && !props.interfaces.some((item) => item.name === props.selectedInterface) && (
+              <MenuItem value={props.selectedInterface}>{props.selectedInterface} (not currently available)</MenuItem>
+            )}
+            {props.interfaces.map((item) => (
+              <MenuItem key={item.name} value={item.name}>{item.name} ({item.workers.join(", ")})</MenuItem>
+            ))}
+          </TextField>
+        </>
       )}
       {props.saveError && (
         <Alert severity="error">{label} could not be saved: {props.saveError}</Alert>
@@ -2735,7 +2796,7 @@ function ResourceWorkspace(props: ResourceWorkspaceProps & {
   );
 }
 
-function SourceFields(
+export function SourceFields(
   props: Extract<ResourceWorkspaceProps, { kind: "input" }> & { disabled: boolean },
 ) {
   return (
@@ -2768,6 +2829,9 @@ function SourceFields(
       {(props.profileKind === "hls" || props.profileKind === "icecast") && (
         <TextField
           label={props.profileKind === "hls" ? "HLS URI" : "Icecast stream URI"}
+          helperText={props.profileKind === "hls"
+            ? "ARC fetches this playlist URL; no separate UDP port is needed."
+            : "ARC fetches an existing AAC, MP3 or Ogg/Opus stream URL; direct publishing to ARC is not yet supported."}
           disabled={props.disabled}
           value={props.sourceUri}
           onChange={(event) => props.onSourceUriChange(event.target.value)}
@@ -2789,7 +2853,7 @@ function SourceFields(
           onChange={(event) => props.onSourceDeviceChange(event.target.value)}
           required
         />
-      ) : (
+      ) : props.profileKind !== "hls" && props.profileKind !== "icecast" ? (
         <>
           <TextField
             disabled={props.disabled}
@@ -3049,7 +3113,7 @@ function SourceFields(
             </TextField>
           )}
         </>
-      )}
+      ) : null}
     </>
   );
 }
@@ -3117,6 +3181,17 @@ export function DestinationFields(
         <Typography variant="caption" color="text.secondary">
           48 kHz stereo linear PCM · dynamic RTP payload type
         </Typography>
+      )}
+      {(props.profileKind === "rtp_l16" || props.profileKind === "rtp_l24") && (
+        <TextField
+          label="RTP packet time (microseconds)"
+          helperText="Optional: 125–4000 in steps of 125; also enables clock-paced output. Leave blank for the existing default."
+          disabled={props.disabled}
+          type="number"
+          value={props.destinationPacketTime}
+          onChange={(event) => props.onDestinationPacketTimeChange(event.target.value)}
+          inputProps={{ min: 125, max: 4000, step: 125 }}
+        />
       )}
       {(props.profileKind === "alsa_l16" || props.profileKind === "wasapi_l16") ? (
         <TextField
@@ -3270,22 +3345,6 @@ export function ResourceRow({
             variant="outlined"
           />
     </Box>
-  );
-}
-
-function PlannedWorkspace({ title }: { title: string }) {
-  return (
-    <Paper variant="outlined" sx={{ p: { xs: 3, md: 5 }, textAlign: "center" }}>
-      <Stack spacing={1.5} alignItems="center">
-        <Chip label="Planned" color="warning" variant="outlined" />
-        <Typography variant="h6">{title} is not available yet</Typography>
-        <Typography color="text.secondary" sx={{ maxWidth: 560 }}>
-          This workspace is reserved for the next implementation phase. No
-          controls are shown until GPIO discovery, configuration, and runtime
-          behavior are supported.
-        </Typography>
-      </Stack>
-    </Paper>
   );
 }
 

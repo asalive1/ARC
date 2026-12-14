@@ -392,11 +392,14 @@ mod tests {
                 bind_address: ip,
                 port: 5000,
                 payload_type: 96,
+                network_interface: None,
             },
             DestinationMediaProfile::RtpL16 {
                 address: ip,
                 port: 5002,
                 payload_type: 96,
+                packet_time_us: None,
+                network_interface: None,
             },
         )
         .await;
@@ -407,11 +410,14 @@ mod tests {
                 port: 5004,
                 payload_type: 97,
                 multicast_interface: None,
+                network_interface: None,
             },
             DestinationMediaProfile::RtpL24 {
                 address: ip,
                 port: 5006,
                 payload_type: 97,
+                packet_time_us: None,
+                network_interface: None,
             },
         )
         .await;
@@ -704,6 +710,7 @@ mod tests {
             bind_address: ip,
             port: 5008,
             payload_type: 96,
+            network_interface: None,
         };
         catalog::update_source(
             &pool,

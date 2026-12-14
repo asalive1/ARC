@@ -328,6 +328,7 @@ async fn run_worker() -> Result<(), Box<dyn Error>> {
                 }
             }
             _ = heartbeat.tick() => {
+                GstreamerMediaPipeline::refresh_network_interfaces(&mut worker.capabilities);
                 worker.state = if recovery_control.ready_for_assignments() {
                     WorkerState::Ready
                 } else {

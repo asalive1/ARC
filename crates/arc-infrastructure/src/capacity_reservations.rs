@@ -379,6 +379,9 @@ impl PgCapacityReservations {
             capacity_units: 2,
             ..PipelineRequirements::default()
         };
+        if let Some(interface) = source.network_interface() {
+            requirements.media_paths.insert(format!("network_interface:{interface}"));
+        }
         if matches!(source, SourceMediaProfile::AlsaL16 { .. }) {
             requirements.platform = Some(Platform::Linux);
             requirements.audio_backends.insert("alsa".to_owned());
@@ -964,6 +967,7 @@ mod tests {
             bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             port: 5000,
             payload_type: 96,
+            network_interface: None,
         };
         let source_row = catalog::create_source(
             &pool,
@@ -1177,11 +1181,14 @@ mod tests {
             bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
             port: 5000,
             payload_type: 96,
+            network_interface: None,
         };
         let destination = arc_domain::DestinationMediaProfile::RtpL16 {
             address: std::net::Ipv4Addr::LOCALHOST.into(),
             port: 5002,
             payload_type: 96,
+            packet_time_us: None,
+            network_interface: None,
         };
         let source_row = catalog::create_source(
             &pool,

@@ -117,11 +117,14 @@ mod tests {
                 bind_address: address,
                 port: 5000,
                 payload_type: 96,
+                network_interface: None,
             },
             &DestinationMediaProfile::RtpL16 {
                 address,
                 port: 5002,
                 payload_type: 96,
+                packet_time_us: None,
+                network_interface: None,
             },
         )
         .unwrap()

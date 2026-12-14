@@ -3,6 +3,7 @@ pub mod automation;
 pub mod capacity_reservations;
 pub mod capacity_wait;
 pub mod catalog;
+pub mod gpo;
 pub mod output_ownership;
 pub mod pipeline_planning;
 pub mod postgres;

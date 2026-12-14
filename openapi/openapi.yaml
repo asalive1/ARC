@@ -36,8 +36,8 @@ paths:
           $ref: "#/components/responses/AutomationError"
     post:
       operationId: createAutomationKey
-      summary: Issue a routes.write key; the secret is returned only once
-      description: Requires an administrator session and X-Arc-CSRF-Token. Only the SHA-256 verifier is stored. Rotate by issuing a replacement key, updating the sender, and revoking the old key.
+      summary: Issue a scoped automation key; the secret is returned only once
+      description: Requires an administrator session and X-Arc-CSRF-Token. Scopes default to routes.write; GPO commands require gpo.write. Only the SHA-256 verifier is stored. Rotate by issuing a replacement key, updating the sender, and revoking the old key.
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
       requestBody:
@@ -168,6 +168,174 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AutomationEndpoint"
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /gpo-outputs:
+    get:
+      operationId: listGpoOutputs
+      summary: List logical GPO outputs ordered by automation number
+      parameters:
+        - $ref: "#/components/parameters/AutomationOffset"
+      responses:
+        "200":
+          description: Up to 100 outputs. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GpoOutput"
+        default:
+          $ref: "#/components/responses/AutomationError"
+    post:
+      operationId: createGpoOutput
+      summary: Create a GPO output; a blank automation number assigns the next unused number
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GpoOutputInput"
+      responses:
+        "201":
+          description: Created output in state unknown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GpoOutput"
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /gpo-outputs/{gpoOutputId}:
+    parameters:
+      - name: gpoOutputId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    put:
+      operationId: updateGpoOutput
+      summary: Replace GPO configuration guarded by expectedRevision
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/GpoOutputInput"
+                - type: object
+                  required: [expectedRevision]
+                  properties:
+                    expectedRevision:
+                      type: integer
+                      format: int64
+      responses:
+        "200":
+          description: Updated output; stale revisions return 409.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GpoOutput"
+        default:
+          $ref: "#/components/responses/AutomationError"
+    delete:
+      operationId: deleteGpoOutput
+      summary: Delete a GPO output and cancel any pending pulse end
+      description: Signal events are retained with their recorded output name.
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - name: expectedRevision
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
+                    const: true
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /gpo-outputs/{gpoOutputId}/state:
+    post:
+      operationId: setGpoOutputState
+      summary: Drive a GPO output high, low or pulse and wait for message delivery
+      description: Records an admin gpo_command event, sends the configured TCP/UDP message (2 s timeout) and records a gpo_dispatch event. Pulse without a pulse message sends the high message, then the low message after the configured duration; a retrigger extends the pulse and high/low cancels it. Disabled outputs return 409 and delivery failures 502.
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - name: gpoOutputId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [state]
+              properties:
+                state:
+                  type: string
+                  enum: [high, low, pulse]
+      responses:
+        "200":
+          description: Output after delivery.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GpoOutput"
+        default:
+          $ref: "#/components/responses/AutomationError"
+  /signal-events:
+    get:
+      operationId: listSignalEvents
+      summary: Read the newest GPO command and dispatch events
+      parameters:
+        - name: gpoOutputId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: Newest events first. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SignalEvent"
         default:
           $ref: "#/components/responses/AutomationError"
   /auth/status:
@@ -1501,6 +1669,14 @@ components:
           type: string
           format: date-time
           description: Required future expiry.
+        scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          default: [routes.write]
+          items:
+            type: string
+            enum: [routes.write, gpo.write]
     AutomationKey:
       type: object
       required: [id, name, description, ownerAdminId, scopes, allowedIps, createdAt, expiresAt, revokedAt, lastUsedAt]
@@ -1519,7 +1695,7 @@ components:
           type: array
           items:
             type: string
-            enum: [routes.write]
+            enum: [routes.write, gpo.write]
         allowedIps:
           type: array
           items:
@@ -1538,7 +1714,7 @@ components:
           format: date-time
     AutomationCommandAudit:
       type: object
-      required: [id, keyId, peerIp, outcome, code, routeOperationId, createdAt]
+      required: [id, keyId, peerIp, outcome, code, routeOperationId, gpoOutputId, createdAt]
       properties:
         id:
           type: string
@@ -1556,6 +1732,10 @@ components:
         routeOperationId:
           type: [string, "null"]
           format: uuid
+        gpoOutputId:
+          type: [string, "null"]
+          format: uuid
+          description: GPO output for accepted GPO commands; delivery results are signal events.
         createdAt:
           type: string
           format: date-time
@@ -1701,29 +1881,19 @@ components:
                 additionalProperties: true
     NetworkInterface:
       type: object
-      required: [stableId, name, addresses, linkUp, administrativeUp, multicastCapable]
+      required: [name, workers]
       properties:
-        stableId:
-          type: string
         name:
           type: string
-        addresses:
+        workers:
           type: array
           items:
             type: string
-            format: ip-address
-        mtu:
-          type: integer
-          minimum: 1
-        linkUp:
-          type: boolean
-        administrativeUp:
-          type: boolean
-        multicastCapable:
-          type: boolean
-        linkSpeedBitsPerSecond:
-          type: integer
-          minimum: 0
+    NetworkInterfaceSelection:
+      type: string
+      minLength: 1
+      maxLength: 255
+      description: Optional worker interface name. Omit for system routing; strict device selection currently requires a matching capable Linux worker.
     CreateSourceRequest:
       type: object
       required: [friendlyName, profile]
@@ -1821,6 +1991,7 @@ components:
             kind: {type: string, const: udp_mpeg_ts}
             bindAddress: {type: string}
             port: {type: integer, minimum: 1, maximum: 65535}
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
         - type: object
           required: [kind, uri]
           properties:
@@ -1859,12 +2030,14 @@ components:
             mode:
               type: string
               enum: [caller, listener]
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
         - type: object
           required: [kind, bindAddress, port]
           properties:
             kind:
               type: string
               const: rtp_mp2t
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
             bindAddress:
               type: string
             port:
@@ -1877,6 +2050,7 @@ components:
             kind:
               type: string
               const: rtp_l16
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
             bindAddress:
               type: string
             port:
@@ -1893,6 +2067,7 @@ components:
             kind:
               type: string
               const: rtp_l24
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
             bindAddress:
               type: string
             multicastInterface:
@@ -2108,6 +2283,7 @@ components:
             kind: {type: string, const: udp_mpeg_ts}
             address: {type: string}
             port: {type: integer, minimum: 1, maximum: 65535}
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
         - type: object
           required: [kind, location]
           properties:
@@ -2146,6 +2322,7 @@ components:
             kind:
               type: string
               const: rtp_l16
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
             address:
               type: string
             port:
@@ -2156,12 +2333,19 @@ components:
               type: integer
               minimum: 96
               maximum: 127
+            packetTimeUs:
+              type: integer
+              minimum: 125
+              maximum: 4000
+              multipleOf: 125
+              description: Optional packet time in microseconds; enables clock-paced output. Omission retains the existing behavior.
         - type: object
           required: [kind, address, port, payloadType]
           properties:
             kind:
               type: string
               const: rtp_l24
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
             address:
               type: string
             port:
@@ -2172,6 +2356,12 @@ components:
               type: integer
               minimum: 96
               maximum: 127
+            packetTimeUs:
+              type: integer
+              minimum: 125
+              maximum: 4000
+              multipleOf: 125
+              description: Optional packet time in microseconds; enables clock-paced output. Omission retains the existing behavior.
         - type: object
           required: [kind, host, port, mode]
           properties:
@@ -2187,6 +2377,7 @@ components:
             mode:
               type: string
               enum: [caller, listener]
+            networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
     RoutePlanRequest:
       type: object
       required: [source, destination]
@@ -2202,7 +2393,7 @@ components:
         mediaPath:
           type: string
           enum:
-            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, icecast_to_rtp_l16, rtp_l16_to_hls, rtp_l16_to_icecast, rtp_l16_to_alsa_l16, rtp_l16_to_wasapi_l16, rtp_l24_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l16]
+            [alsa_l16_to_rtp_l16, alsa_l16_to_rtp_l24, rtp_l16_to_rtp_l16, rtp_l16_to_rtp_l24, rtp_l24_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, hls_to_rtp_l24, icecast_to_rtp_l16, icecast_to_rtp_l24, rtp_l16_to_hls, rtp_l24_to_hls, rtp_l16_to_icecast, rtp_l24_to_icecast, rtp_l16_to_alsa_l16, rtp_l24_to_alsa_l16, rtp_l16_to_wasapi_l16, rtp_l24_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_rtp_to_rtp_l24, zephyr_connect_tcp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l24]
         estimate:
           $ref: "#/components/schemas/RouteResourceEstimate"
     PlanRouteAssignmentRequest:
@@ -2241,7 +2432,7 @@ components:
         mediaPath:
           type: string
           enum:
-            [alsa_l16_to_rtp_l16, rtp_l16_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, icecast_to_rtp_l16, rtp_l16_to_hls, rtp_l16_to_icecast, rtp_l16_to_alsa_l16, rtp_l16_to_wasapi_l16, rtp_l24_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l16]
+            [alsa_l16_to_rtp_l16, alsa_l16_to_rtp_l24, rtp_l16_to_rtp_l16, rtp_l16_to_rtp_l24, rtp_l24_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, hls_to_rtp_l24, icecast_to_rtp_l16, icecast_to_rtp_l24, rtp_l16_to_hls, rtp_l24_to_hls, rtp_l16_to_icecast, rtp_l24_to_icecast, rtp_l16_to_alsa_l16, rtp_l24_to_alsa_l16, rtp_l16_to_wasapi_l16, rtp_l24_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_rtp_to_rtp_l24, zephyr_connect_tcp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l24]
         estimate:
           $ref: "#/components/schemas/RouteResourceEstimate"
         assignment:
@@ -2654,3 +2845,123 @@ components:
         correlationId:
           type: string
           format: uuid
+    GpoDriver:
+      type: object
+      additionalProperties: false
+      required: [kind, address, port, highMessage, lowMessage]
+      description: One UTF-8 message per TCP connection (connect, write, close) or per UDP datagram. Messages are 1-1024 bytes without control characters; lineEnding is appended.
+      properties:
+        kind:
+          type: string
+          enum: [tcp_message, udp_message]
+        address:
+          type: string
+          description: Specific IP address. UDP may be multicast; TCP may not.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        highMessage:
+          type: string
+        lowMessage:
+          type: string
+        pulseMessage:
+          type: string
+          description: Optional single pulse message. When omitted, pulse sends highMessage then lowMessage after the pulse duration.
+        lineEnding:
+          type: string
+          enum: [none, cr, lf, crlf]
+          default: none
+    GpoOutputInput:
+      type: object
+      required: [friendlyName, enabled, pulseDurationMs, driver]
+      properties:
+        friendlyName:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Trimmed, unique case-insensitively, without control characters or single quotes.
+        automationNumber:
+          type: [string, "null"]
+          pattern: "^[0-9]+$"
+          description: 1-999999999; leading zeros normalize. Blank or null assigns the next unused GPO number.
+        enabled:
+          type: boolean
+        pulseDurationMs:
+          type: integer
+          minimum: 10
+          maximum: 60000
+        driver:
+          $ref: "#/components/schemas/GpoDriver"
+    GpoOutput:
+      type: object
+      required: [id, friendlyName, automationNumber, enabled, pulseDurationMs, driver, revision, state, stateChangedAt, pulseEndsAt, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        friendlyName:
+          type: string
+        automationNumber:
+          type: string
+          description: Canonical number without leading zeros; automation GPO:001 and GPO:1 select it.
+        enabled:
+          type: boolean
+        pulseDurationMs:
+          type: integer
+        driver:
+          $ref: "#/components/schemas/GpoDriver"
+        revision:
+          type: integer
+          format: int64
+        state:
+          type: string
+          enum: [unknown, low, high, pulsing]
+          description: Last commanded state after delivery; unknown after a failed delivery. ARC does not read back device state.
+        stateChangedAt:
+          type: [string, "null"]
+          format: date-time
+        pulseEndsAt:
+          type: [string, "null"]
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    SignalEvent:
+      type: object
+      required: [id, occurredAt, origin, eventType, gpoOutputId, gpoOutputName, action, outcome, code, correlationId, detail]
+      properties:
+        id:
+          type: string
+          format: uuid
+        occurredAt:
+          type: string
+          format: date-time
+        origin:
+          type: string
+          enum: [automation, admin, mapping, system]
+        eventType:
+          type: string
+          enum: [gpo_command, gpo_dispatch]
+        gpoOutputId:
+          type: [string, "null"]
+          format: uuid
+        gpoOutputName:
+          type: [string, "null"]
+        action:
+          type: [string, "null"]
+          enum: [high, low, pulse, pulse_end, null]
+        outcome:
+          type: string
+          enum: [accepted, dispatched, failed, rejected]
+        code:
+          type: string
+        correlationId:
+          type: string
+          format: uuid
+          description: Shared by a command and its dispatch/pulse-end events.
+        detail:
+          type: object

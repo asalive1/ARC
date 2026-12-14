@@ -55,6 +55,8 @@ deployment acceptance remain outstanding.
 
 ## Input and output configuration
 
+- See the [audio routing matrix and HLS/Icecast validation guide](docs/audio-routing-validation-guide.md)
+  for implemented pairs, test evidence, and endpoint setup.
 - **New input/output** is a collapsed, full-width panel. Expand its arrow to
   create a disabled draft.
 - Existing resources fill the available content width. Expand a row to edit

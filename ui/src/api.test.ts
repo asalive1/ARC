@@ -128,8 +128,8 @@ describe("API error details", () => {
 
   it.each([
     "alsa_l16_to_rtp_l24", "rtp_l16_to_rtp_l24", "rtp_l24_to_rtp_l16",
-    "rtp_l24_to_alsa_l16", "rtp_l24_to_hls", "rtp_l24_to_icecast",
-    "hls_to_rtp_l24", "icecast_to_rtp_l24",
+    "rtp_l24_to_alsa_l16", "hls_to_rtp_l24", "icecast_to_rtp_l24",
+    "alsa_l16_to_srt_mpeg_ts", "udp_mpeg_ts_to_alsa_l16", "srt_mpeg_ts_to_rtp_l24",
     "zephyr_connect_rtp_to_rtp_l24", "zephyr_connect_tcp_to_rtp_l24",
   ])("accepts the new %s route plan", async (mediaPath) => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(

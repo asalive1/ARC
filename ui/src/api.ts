@@ -22,10 +22,12 @@ export interface Readiness {
   database: "ready";
 }
 
+export type MpegTsAudioCodec = "aac" | "mp3";
+
 export type SourceMediaProfile =
   | { kind: "alsa_l16"; device: string }
   | { kind: "wasapi_l16"; device: string }
-  | { kind: "udp_mpeg_ts"; bindAddress: string; port: number; networkInterface?: string }
+  | { kind: "udp_mpeg_ts"; bindAddress: string; port: number; networkInterface?: string; audioPid?: number }
   | { kind: "hls"; uri: string }
   | { kind: "icecast"; uri: string }
   | {
@@ -34,8 +36,9 @@ export type SourceMediaProfile =
       port: number;
       mode: "caller" | "listener";
       networkInterface?: string;
+      audioPid?: number;
     }
-  | { kind: "rtp_mp2t"; bindAddress: string; port: number; networkInterface?: string }
+  | { kind: "rtp_mp2t"; bindAddress: string; port: number; networkInterface?: string; audioPid?: number }
   | {
       kind: "rtp_l16";
       bindAddress: string;
@@ -105,9 +108,14 @@ export type SourceMediaProfile =
 export type DestinationMediaProfile =
   | { kind: "rtp_l16"; address: string; port: number; payloadType: number; packetTimeUs?: number; networkInterface?: string }
   | { kind: "rtp_l24"; address: string; port: number; payloadType: number; packetTimeUs?: number; networkInterface?: string }
-  | { kind: "udp_mpeg_ts"; address: string; port: number; networkInterface?: string }
-  | { kind: "hls"; location: string }
-  | { kind: "icecast"; host: string; port: number; mount: string; username: string; password: string; codec: "aac" | "mp3" | "opus" }
+  | {
+      kind: "udp_mpeg_ts";
+      address: string;
+      port: number;
+      networkInterface?: string;
+      audioCodec?: MpegTsAudioCodec;
+      audioBitrateKbps?: number;
+    }
   | { kind: "alsa_l16"; device: string }
   | { kind: "wasapi_l16"; device: string }
   | {
@@ -116,7 +124,26 @@ export type DestinationMediaProfile =
       port: number;
       mode: "caller" | "listener";
       networkInterface?: string;
+      audioCodec?: MpegTsAudioCodec;
+      audioBitrateKbps?: number;
     };
+
+export const SOURCE_KINDS = [
+  "alsa_l16", "wasapi_l16", "rtp_l16", "rtp_l24", "rtp_mp2t", "udp_mpeg_ts",
+  "srt_mpeg_ts", "hls", "icecast", "zephyr_connect_rtp", "zephyr_connect_tcp",
+] as const satisfies readonly SourceMediaProfile["kind"][];
+
+export const DESTINATION_KINDS = [
+  "alsa_l16", "wasapi_l16", "rtp_l16", "rtp_l24", "udp_mpeg_ts", "srt_mpeg_ts",
+] as const satisfies readonly DestinationMediaProfile["kind"][];
+
+/** Any source kind may be planned to any destination kind; the API rejects unsupported pairs. */
+export type MediaPath =
+  `${(typeof SOURCE_KINDS)[number]}_to_${(typeof DESTINATION_KINDS)[number]}`;
+
+/** Audio bitrates (kbps) accepted for MP3 inside MPEG-TS; AAC accepts any value from 32 to 320. */
+export const MP3_BITRATES_KBPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320] as const;
+export const DEFAULT_MPEG_TS_AUDIO_BITRATE_KBPS = 128;
 
 interface CatalogRecord<Profile> {
   id: string;
@@ -139,37 +166,7 @@ export interface DestinationRecord
 }
 
 export interface RoutePlan {
-  mediaPath:
-    | "alsa_l16_to_rtp_l16"
-    | "alsa_l16_to_rtp_l24"
-    | "rtp_l16_to_rtp_l16"
-    | "rtp_l16_to_rtp_l24"
-    | "rtp_l24_to_rtp_l16"
-    | "rtp_l24_to_rtp_l24"
-    | "rtp_mp2t_to_srt_mpeg_ts"
-    | "srt_mpeg_ts_to_srt_mpeg_ts"
-    | "udp_mpeg_ts_to_udp_mpeg_ts"
-    | "udp_mpeg_ts_to_srt_mpeg_ts"
-    | "srt_mpeg_ts_to_udp_mpeg_ts"
-    | "hls_to_rtp_l16"
-    | "hls_to_rtp_l24"
-    | "icecast_to_rtp_l16"
-    | "icecast_to_rtp_l24"
-    | "rtp_l16_to_hls"
-    | "rtp_l24_to_hls"
-    | "rtp_l16_to_icecast"
-    | "rtp_l24_to_icecast"
-    | "rtp_l16_to_alsa_l16"
-    | "rtp_l24_to_alsa_l16"
-    | "rtp_l16_to_wasapi_l16"
-    | "rtp_l24_to_wasapi_l16"
-    | "alsa_l16_to_alsa_l16"
-    | "alsa_l16_to_wasapi_l16"
-    | "alsa_l16_to_udp_mpeg_ts"
-    | "zephyr_connect_rtp_to_rtp_l16"
-    | "zephyr_connect_rtp_to_rtp_l24"
-    | "zephyr_connect_tcp_to_rtp_l16"
-    | "zephyr_connect_tcp_to_rtp_l24";
+  mediaPath: MediaPath;
   estimate?: {
     capacityUnits: number;
     ingressPayloadBitsPerSecond: number | null;
@@ -1250,39 +1247,9 @@ function postAssignmentLifecycle(
   );
 }
 
-function isMediaPath(value: unknown): value is RoutePlan["mediaPath"] {
-  return (
-    value === "alsa_l16_to_rtp_l16" ||
-    value === "alsa_l16_to_rtp_l24" ||
-    value === "rtp_l16_to_rtp_l16" ||
-    value === "rtp_l16_to_rtp_l24" ||
-    value === "rtp_l24_to_rtp_l16" ||
-    value === "rtp_l24_to_rtp_l24" ||
-    value === "rtp_mp2t_to_srt_mpeg_ts" ||
-    value === "srt_mpeg_ts_to_srt_mpeg_ts" ||
-    value === "udp_mpeg_ts_to_udp_mpeg_ts" ||
-    value === "udp_mpeg_ts_to_srt_mpeg_ts" ||
-    value === "srt_mpeg_ts_to_udp_mpeg_ts" ||
-    value === "hls_to_rtp_l16" ||
-    value === "hls_to_rtp_l24" ||
-    value === "icecast_to_rtp_l16" ||
-    value === "icecast_to_rtp_l24" ||
-    value === "rtp_l16_to_hls" ||
-    value === "rtp_l24_to_hls" ||
-    value === "rtp_l16_to_icecast" ||
-    value === "rtp_l24_to_icecast" ||
-    value === "rtp_l16_to_alsa_l16" ||
-    value === "rtp_l24_to_alsa_l16" ||
-    value === "rtp_l16_to_wasapi_l16" ||
-    value === "rtp_l24_to_wasapi_l16" ||
-    value === "alsa_l16_to_alsa_l16" ||
-    value === "alsa_l16_to_wasapi_l16" ||
-    value === "alsa_l16_to_udp_mpeg_ts" ||
-    value === "zephyr_connect_rtp_to_rtp_l16" ||
-    value === "zephyr_connect_rtp_to_rtp_l24" ||
-    value === "zephyr_connect_tcp_to_rtp_l16" ||
-    value === "zephyr_connect_tcp_to_rtp_l24"
-  );
+function isMediaPath(value: unknown): value is MediaPath {
+  return typeof value === "string" && SOURCE_KINDS.some((source) =>
+    DESTINATION_KINDS.some((destination) => value === `${source}_to_${destination}`));
 }
 
 function isNonnegativeInteger(value: unknown): value is number {

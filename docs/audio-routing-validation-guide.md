@@ -1,71 +1,73 @@
 # Audio routing and HLS/Icecast validation guide
 
-**Snapshot: 2026-12-11.** This is a test-planning guide for the current
+**Snapshot: 2026-12-14.** This is a test-planning guide for the current
 experimental ARC implementation, not a production acceptance statement.
 Configuration validation checks the profile; it does not connect to a source,
 prove audio is arriving, or prove that a listener can hear it.
 
 ## Audio routing matrix
 
-This matrix describes the test server after the RTP timing and L24 deployment.
-Rows are ARC **inputs**, columns are ARC **outputs**. **P** means the planner
-admits the direct pair and a matching worker with the required plugins and
-device/network access is required. **X** means the operator reported testing
-and verifying that pairing, not every device, configuration or long-duration
-run. **N/A** identifies an output the operator no longer requires; its existing
-implementation has not yet been removed. **--** means the direct pair is not
-implemented. See the evidence notes below.
+Phase 6 (any-to-any routing) was **deployed to the test server on
+2026-12-14**; its Linux worker advertises every pair of its 10 input and 5
+output adapters (WASAPI cells need a Windows worker). Rows are ARC
+**inputs**, columns are ARC **outputs**. **P** means the planner admits the
+pair and a worker on which both endpoints exist must advertise the path and
+have the required plugins and device/network access. **X** means the operator
+reported testing and verifying that pairing, not every device, configuration
+or long-duration run. **--** means the pair cannot be a single route. HLS and
+Icecast outputs have been removed; they remain inputs.
 
-| Input \ Output | ALSA | WASAPI | RTP L16 | RTP L24 | UDP MPEG-TS | SRT MPEG-TS | HLS | Icecast |
-|---|---|---|---|---|---|---|---|---|
-| ALSA L16 | P X | -- | P X | P | -- | -- | -- | -- |
-| WASAPI L16 | -- | -- | -- | -- | -- | -- | -- | -- |
-| RTP L16 | P X | P | P X | P | -- | -- | P N/A | P N/A |
-| RTP L24 | P | P | P | P X | -- | -- | P N/A | P N/A |
-| UDP MPEG-TS | -- | -- | -- | -- | P X | P X | -- | -- |
-| SRT MPEG-TS | -- | -- | -- | -- | P | P | -- | -- |
-| HLS | -- | -- | P X | P | -- | -- | -- | -- |
-| Icecast / HTTP audio | -- | -- | P | P | -- | -- | -- | -- |
-| Zephyr Connect UDP/RTP | -- | -- | P X | P | -- | -- | -- | -- |
-| Zephyr Connect TCP/AAC | -- | -- | P X | P | -- | -- | -- | -- |
-| Legacy RTP MPEG-TS (MP2T) | -- | -- | -- | -- | -- | P | -- | -- |
+| Input \ Output | ALSA | WASAPI | RTP L16 | RTP L24 | UDP MPEG-TS | SRT MPEG-TS |
+|---|---|---|---|---|---|---|
+| ALSA L16 | P X | -- | P X | P | P (enc) | P (enc) |
+| WASAPI L16 | -- | P | P | P | P (enc) | P (enc) |
+| RTP L16 | P X | P | P X | P | P (enc) | P (enc) |
+| RTP L24 | P | P X | P | P X | P (enc) | P (enc) |
+| UDP MPEG-TS | P (dec) | P (dec) | P (dec) | P (dec) | P X | P X |
+| SRT MPEG-TS | P (dec) | P (dec) | P (dec) | P (dec) | P | P |
+| HLS | P | P | P X | P | P (enc) | P (enc) |
+| Icecast / HTTP audio | P | P | P | P | P (enc) | P (enc) |
+| Zephyr Connect UDP/RTP | P | P | P X | P | P (enc) | P (enc) |
+| Zephyr Connect TCP/AAC | P | P | P X | P | P (enc) | P (enc) |
+| Legacy RTP MPEG-TS (MP2T) | P (dec) | P (dec) | P (dec) | P (dec) | P | P |
 
-- ALSA is Linux-only; WASAPI output requires a suitable Windows worker. A
-  WASAPI input can be configured, but has no implemented routing path.
-- ALSA-to-ALSA and RTP L16-to-ALSA have now been reported as verified by the
-  operator for their tested configurations; other devices still need checking.
-  ALSA-to-RTP L16 has prior real loopback/RTP test-server evidence.
-- RTP L24-to-WASAPI has operator-confirmed clean Windows/Dante playback,
-  including a controller-driven Take and Unroute. Other Windows devices,
-  broader fleet behavior, and release packaging still require acceptance.
-- UDP/SRT MPEG-TS pairs pass through the multiplexed transport stream; they
-  are not general-purpose PCM-to-SRT encoders or SRT-to-PCM decoders. Legacy
-  RTP MP2T is retained for existing inputs, not offered as a new input profile.
+- **(enc)**: PCM is encoded into MPEG-TS. On the UDP/SRT output choose
+  **Audio codec** (`AAC`, the default, or `MP3`) and **Audio bitrate (kbps)**
+  (default 128; AAC 32-320, MP3 standard rates such as 128, 192, 256 or 320).
+  MPEG-TS inputs to these outputs pass through unchanged and ignore both
+  fields.
+- **(dec)**: the transport stream is demuxed and its AAC or MPEG (MP2/MP3)
+  audio is decoded to 48 kHz stereo PCM. Set the input's optional **Audio PID**
+  (16-8190) to select a stream; leave it blank to use the first audio stream.
+  A missing PID or another codec fails the route with an error. Each decoding
+  output decodes separately, so several PCM outputs of one TS input cost more
+  CPU than one.
+- ALSA is Linux-only and WASAPI is Windows-only, so ALSA <-> WASAPI cannot be
+  one route: chain an RTP output and an RTP input. Inputs and outputs of other
+  kinds route only when one worker supports both; ARC does not automatically
+  chain routes across workers.
+- RTP L24 -> WASAPI has operator-confirmed clean Windows/Dante playback,
+  including a controller-driven Take and Unroute. ALSA-to-ALSA and RTP
+  L16-to-ALSA are verified for their tested configurations.
 - RTP L16 and L24 are 48 kHz stereo linear PCM with dynamic payload types
-  96-127. The source and destination may use different configured payload
-  numbers. L16/L24 conversion is supported for the indicated paths, but
-  PCM/MPEG-TS conversion is not.
-- HLS and Icecast direct routing is limited to the pairs shown. AAC,
-  MP3 and Ogg/Opus Icecast-profile **input** decoding was tested with isolated
-  HTTP fixtures. MP3 and Ogg/Opus **output** publishing was tested against an
-  isolated real Icecast server. **AAC Icecast output is not supported.**
-  Generated HLS output and playback have isolated and packaged-runtime
-  evidence, but your external tools and endpoint combinations still need testing.
-- Zephyr UDP and TCP audio decode to RTP L16 or L24; their sender framing and
-  identity requirements differ. The operator previously reported clean live
-  Zephyr TCP audio; that does not establish all Zephyr UDP or GPIO cases.
+  96-127; source and destination payload numbers may differ.
+- HLS, Icecast and Zephyr inputs decode to 16-bit PCM, so an L24 output or a
+  re-encode does not imply 24-bit source precision. AAC, MP3 and Ogg/Opus
+  Icecast-profile **input** decoding was tested with isolated HTTP fixtures.
+- Zephyr UDP and TCP audio have different sender framing and identity
+  requirements. The operator previously reported clean live Zephyr TCP audio;
+  that does not establish all Zephyr UDP or GPIO cases.
+- New (P only) cells, including the encode/decode classes, have isolated
+  generated-audio tests but no operator or long-duration evidence yet.
 
-Examples: ALSA input -> ALSA output was **reported verified for the tested
-setup**; ALSA input -> SRT output is **not supported**. HLS input -> ALSA
-output and ALSA input -> HLS output are also **not direct paths**. An
-explicitly configured RTP L16 sender/receiver pair may be used as two separate
-routes for a test, but ARC does not automatically chain routes; avoid loops and
-use unique addresses/ports. If both legs use loopback they must run on the
-same host/network namespace.
+Example: ALSA input -> SRT output is a supported route: ARC encodes AAC (or MP3) into MPEG-TS and sends it over SRT. If two
+routes are chained manually, avoid loops and use unique addresses/ports; if
+both legs use loopback they must run on the same host/network namespace.
 
 The planner is authoritative in [media.rs](../crates/arc-domain/src/media.rs);
 the detailed evidence and remaining gates are in
-[delivery-plan.md](delivery-plan.md) and [deployment.md](deployment.md).
+[delivery-plan.md](delivery-plan.md), [deployment.md](deployment.md) and the
+[any-to-any routing review](any-to-any-routing-review.md).
 
 ### RTP changes under validation
 
@@ -76,7 +78,7 @@ before the controller assigns them. The updated Linux worker is connected and
 advertises these timing and conversion capabilities.
 
 The new paths cover ALSA, HLS, Icecast, and Zephyr inputs to RTP L24; RTP L24
-input to ALSA, legacy HLS and legacy Icecast outputs; and conversion between
+input to ALSA; and conversion between
 RTP L16 and L24 in both directions. The HLS, Icecast, and Zephyr shared input
 graphs currently decode to 16-bit PCM before conversion to L24, so an L24
 output does not imply 24-bit source precision.
@@ -118,10 +120,9 @@ directions, mixed-depth fan-out, and clock pacing at 250 and 1000 microseconds.
   retaining URL-pull inputs. The sender's source-publish protocol and
   authentication details are not yet known. This is **not implemented**:
   the current Icecast input connects out to an existing stream URL.
-- HLS and Icecast outputs are no longer needed for new configurations. The
-  operator selected compatibility for existing outputs; removing creation
-  while preserving existing configurations and routes is **pending**, not a
-  reason to delete them or their history.
+- HLS and Icecast outputs are no longer needed. Phase 6 removes them from
+  the source tree (no such outputs existed in the test database); HLS and
+  Icecast remain inputs.
 
 ### Investigation update (2026-12-11)
 
@@ -209,8 +210,9 @@ does not change other outputs or the host's default route.
    interrupt a production route. Record the input/output numbers shown in
    Configuration, endpoint addresses, codec, and test start/end times.
 2. The test server was inspected on 2026-12-07: its Linux worker uses host
-   networking and advertises HLS/Icecast input and output adapters plus AAC,
-   MP3, Opus and the corresponding selected encoders. Actual endpoint
+   networking and advertises HLS/Icecast input adapters plus AAC, MP3 and
+   Opus decoders. Phase 6 encode/decode paths are advertised only by a worker
+   built from the Phase 6 source with the AAC/MP3 encoders and decoders. Actual endpoint
    reachability, available capacity and audio are still to be verified.
    The Windows experimental worker has a different plugin set; do not assume
    the Linux streaming profiles are available there.
@@ -233,12 +235,8 @@ does not change other outputs or the host's default route.
 
 ### Current UI field caveat
 
-The deployed UI hides **Bind address** and **UDP port** on HLS/Icecast inputs;
-the URI determines the connection. HLS/Icecast outputs show generic **Address**,
-**Destination port** and **RTP payload type** fields. HLS uses none of them.
-Icecast uses **Destination port** as its actual Icecast server port; its generic
-Address and RTP payload type are not used. Leave unused required fields valid.
-This is a UI limitation, not an instruction to open these ports.
+The UI hides **Bind address** and **UDP port** on HLS/Icecast inputs; the URI
+determines the connection. These are not ports to open on ARC.
 
 ## HLS input: external HLS -> ARC -> RTP L16
 
@@ -262,47 +260,6 @@ decoder plugins on the chosen worker. Current placement requests AAC, MP3 and
 Opus decode capabilities for either HLS or Icecast input, even when the stream
 uses only one codec. A missing capability may prevent placement.
 
-## HLS output: RTP L16 -> ARC -> external HLS receiver
-
-1. Supply a known-good **RTP L16 input**: 48 kHz stereo, dynamic payload type
-   matching the sender, worker-local bind address and an unused UDP port.
-   Binding to an interface address selects where it listens; it is not the
-   sender's address.
-2. Prepare a dedicated directory writable by the selected worker and accessible
-   read-only to a separate HTTP server. The worker writes files; ARC does
-   **not** itself provide an HTTP server or publish an HLS network port.
-   On the test server, inspection on 2026-12-07 found **no persistent HLS
-   output bind mount**, and `/var/lib/arc/hls` was not present and writable.
-   A persistent host-directory mount and an HTTP server require a separately
-   planned, approved configuration change and potentially a coordinated
-   worker restart; do not assume the UI default is ready to use. The worker
-   runs as UID/GID `10001:10001`; grant the minimum required write access.
-3. Create an output with **Output profile: HLS** and **HLS segment location**,
-   for example `/var/lib/arc/hls/test/segment%05d.ts` inside the worker.
-   The directory must already exist. The filename must end in `.ts` and have
-   exactly one `%05d` or `%d` numeric placeholder. Use a separate directory
-   per output to avoid playlist and segment collisions.
-4. Take RTP L16 -> HLS. ARC encodes AAC and writes MPEG-TS segments with a
-   two-second target, a three-entry playlist and a five-file retention setting.
-   It may retain an additional open fragment. It derives the **literal**
-   playlist filename by appending `.m3u8` to the configured segment pattern:
-
-   ```text
-   /var/lib/arc/hls/test/segment%05d.ts.m3u8
-   /var/lib/arc/hls/test/segment00000.ts
-   ```
-
-5. Map the directory into the HTTP server and ensure both the playlist and
-   every relative segment URI it contains are readable from the receiver.
-   The literal `%` in the playlist filename is normally URL-encoded as `%25`:
-   an example URL is
-   `http://HLS_SERVER:8080/test/segment%2505d.ts.m3u8`. Confirm how your
-   HTTP server decodes the path; alternatively configure a safe HTTP alias.
-   Use HLS and MPEG-TS MIME types appropriate to the server and receiver.
-   Watch playlist updates, fetch a referenced segment, and listen using your
-   HLS receiver. Expect HLS buffering latency; do not use Running alone as
-   proof of playback.
-
 ## Icecast input: sender -> Icecast server -> ARC -> RTP L16
 
 1. Configure your sending tool to publish an **AAC-LC/ADTS** or **MP3**
@@ -324,55 +281,29 @@ the input profile provides only a URI and no dedicated credential fields;
 authenticated listener compatibility has not been validated. Avoid placing
 passwords or tokens in URLs: configuration is stored and may be displayed.
 
-## Icecast output: RTP L16 -> ARC -> Icecast server -> listener
+## PCM -> MPEG-TS and MPEG-TS -> PCM (Phase 6)
 
-1. Prepare a dedicated Icecast server mount, publishing username and password.
-   Give the ARC worker network access to the server's TCP port. ARC is the
-   source publisher; listeners connect to the Icecast server, not ARC.
-2. Create an RTP L16 input with a known-good 48 kHz stereo source.
-3. Create an output and enter:
-
-   | UI field | Example / meaning |
-   |---|---|
-   | Output profile | `Icecast` |
-   | Icecast host | `ICECAST_SERVER` (host/IP only; not a URL) |
-   | Destination port | `8000`, or the actual server TCP port |
-   | Mount | `/test-mp3`, including the leading `/` |
-   | Username | The mount's source username, e.g. `source` |
-   | Password | The mount's source password, entered privately |
-   | Codec | `MP3` or `Ogg/Opus` |
-
-   The generic Address and RTP payload type fields are not used for Icecast.
-   **AAC publishing is explicitly unavailable**, even though AAC Icecast input
-   and AAC HLS output are supported. The output form has no explicit TLS mode;
-   do not assume TLS is configured or verified for a given Icecast server.
-4. Take RTP L16 -> Icecast. Wait for the mount to become available, check the
-   operation/observed state and listen to
-   `http://ICECAST_SERVER:8000/test-mp3` from a separate client. Repeat with
-   an Ogg/Opus mount if needed. Verify wrong credentials fail explicitly and
-   test recovery only during an approved interruption window.
-
-The accepted test profile uses mount-specific source credentials and an
-Icecast `Connection: close` response header. The latter is server-wide and
-can affect other clients, so do not change a shared server without its
-operator's approval. See [Icecast metadata compatibility](deployment.md#icecast-metadata-compatibility)
-for the configuration shape and limitations. Default server/proxy behavior,
-TLS and your external server remain acceptance items.
-
-**Credential handling:** use a dedicated test credential, not a production
-password. Icecast output credentials are part of the stored destination
-configuration and can be returned through authorized configuration APIs;
-restrict database/API access and do not put real passwords in screenshots,
-logs, this guide or source control. Rotate the test credential when finished.
+1. **Encode:** create a UDP or SRT MPEG-TS output, choose **Audio codec** and
+   **Audio bitrate**, then route a PCM input (for example ALSA, RTP L24 or
+   HLS) to it. Receive with a tool that plays MPEG-TS (for example VLC or
+   `ffplay udp://@:PORT`) and confirm the codec, 48 kHz stereo and audible
+   audio.
+2. **Decode:** create a UDP/SRT MPEG-TS input from a sender carrying AAC or
+   MP2/MP3 audio. Enter **Audio PID** if the stream has several audio
+   programs, otherwise leave it blank. Route it to an ALSA, WASAPI or RTP
+   output and listen.
+3. Record the codec, bitrate, PID, the receiver used and any dropouts. Long
+   runs should check drift and buffering between network-clocked TS inputs
+   and device-clocked outputs.
 
 ## Suggested validation record
 
 For each applicable matrix cell, record the ARC input/output names and numbers,
 worker/build, addresses and ports, codec/framing, sample rate/channels, test
 signal, initial and final route operation, listener result, duration, and any
-dropouts or errors. For HLS record playlist/segment accessibility and latency;
-for Icecast record mount, codec, successful listener playback and outage
-recovery without recording credentials. Test Start, sustained playback,
+dropouts or errors. For HLS inputs record playlist/segment accessibility and
+latency; for Icecast inputs record the mount and codec without recording
+credentials; for MPEG-TS conversion record codec, bitrate and audio PID. Test Start, sustained playback,
 Unroute/confirmed Stop and, where approved, replacement and endpoint outage.
 Mark **not tested**, **failed**, or **passed** with evidence; do not mark a
 matrix P as passed merely because ARC accepts the profile.

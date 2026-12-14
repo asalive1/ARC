@@ -151,6 +151,23 @@ deployed worker executable. No live host was restarted or reconfigured for
 this milestone. Native platform adapters, WAN behavior, live endpoints and
 release/soak acceptance remain separate work.
 
+### Phase 6 any-to-any conversions
+
+Paths are named `<source kind>_to_<destination kind>`. Previous paths keep
+their graphs; other pairs are built from the source family and a conversion:
+
+- PCM -> PCM and MPEG-TS -> MPEG-TS reuse the existing branch descriptions.
+- MPEG-TS -> PCM: `tsdemux`, then `aacparse ! avdec_aac` or
+  `mpegaudioparse ! mpg123audiodec`, then audioconvert/audioresample to
+  48 kHz stereo. An optional audio PID selects the demuxer pad; otherwise the
+  first audio stream is linked. Decoding happens in each destination branch.
+- PCM -> MPEG-TS: `voaacenc ! aacparse` or `lamemp3enc ! mpegaudioparse` at
+  the output's bitrate, into `mpegtsmux`, then the UDP or SRT sink.
+
+A worker advertises a composed path only if it has both adapters and the
+conversion elements. HLS and Icecast outputs are removed; the HLS output
+material below is historical.
+
 ### Phase 4 HLS and HTTP input milestone
 
 The source-tree HLS output now uses `voaacenc ! aacparse` and the explicit

@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { DestinationFields, SourceFields, GpioMonitorPanel, SectionHeading, SidebarBrand, validGpioProviderFields, validSoftwareGpioDebounce, validZephyrAudioBuffer, zephyrIdentityConfirmed } from "./App";
+import { DestinationFields, SourceFields, GpioMonitorPanel, SectionHeading, SidebarBrand, validGpioProviderFields, validMpegTsAudioBitrate, validMpegTsAudioPid, validSoftwareGpioDebounce, validZephyrAudioBuffer, zephyrIdentityConfirmed } from "./App";
 
 describe("workspace headings", () => {
   it("uses only the stream URI for HLS and Icecast input networking", () => {
@@ -55,12 +55,8 @@ describe("workspace headings", () => {
       destinationPort: "6000", onDestinationPortChange: () => {},
       destinationPayloadType: "96", onDestinationPayloadTypeChange: () => {},
       destinationPacketTime: "", onDestinationPacketTimeChange: () => {},
-      destinationLocation: "", onDestinationLocationChange: () => {},
-      destinationIcecastHost: "", onDestinationIcecastHostChange: () => {},
-      destinationIcecastMount: "", onDestinationIcecastMountChange: () => {},
-      destinationIcecastUsername: "", onDestinationIcecastUsernameChange: () => {},
-      destinationIcecastPassword: "", onDestinationIcecastPasswordChange: () => {},
-      destinationIcecastCodec: "mp3", onDestinationIcecastCodecChange: () => {},
+      destinationAudioCodec: "aac", onDestinationAudioCodecChange: () => {},
+      destinationAudioBitrate: "128", onDestinationAudioBitrateChange: () => {},
       destinationMode: "caller", onDestinationModeChange: () => {}, saving: false,
     };
     const wasapi = renderToStaticMarkup(createElement(DestinationFields, props));
@@ -88,6 +84,25 @@ describe("workspace headings", () => {
     }));
     expect(rtp24).toContain("RTP packet time (microseconds)");
     expect(rtp24).toContain('value="250"');
+    expect(rtp24).not.toContain("Audio codec");
+    const udp = renderToStaticMarkup(createElement(DestinationFields, {
+      ...props, profileKind: "udp_mpeg_ts",
+    }));
+    expect(udp).toContain("Audio codec");
+    expect(udp).toContain("Audio bitrate (kbps)");
+    expect(udp).not.toContain("RTP payload type");
+    expect(udp).not.toContain("HLS segment location");
+  });
+
+  it("validates MPEG-TS audio PIDs and encoder bitrates", () => {
+    expect(validMpegTsAudioPid("")).toBe(true);
+    expect(validMpegTsAudioPid("256")).toBe(true);
+    expect(validMpegTsAudioPid("15")).toBe(false);
+    expect(validMpegTsAudioPid("8191")).toBe(false);
+    expect(validMpegTsAudioBitrate("aac", "96")).toBe(true);
+    expect(validMpegTsAudioBitrate("aac", "321")).toBe(false);
+    expect(validMpegTsAudioBitrate("mp3", "192")).toBe(true);
+    expect(validMpegTsAudioBitrate("mp3", "100")).toBe(false);
   });
 
   it("shows a centered, bold controller name without the ARC text heading", () => {

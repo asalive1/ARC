@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -13,8 +13,8 @@ use arc_application::{
     SoftwareGpioAction, SoftwareGpioSnapshot,
 };
 use arc_domain::{
-    estimate_pipeline_requirements, DestinationMediaProfile, MediaPath, SourceMediaProfile,
-    SrtMode, WorkerCapabilities,
+    estimate_pipeline_requirements, DestinationKind, DestinationMediaProfile, MediaConversion,
+    MediaPath, MpegTsAudioCodec, SourceKind, SourceMediaProfile, SrtMode, WorkerCapabilities,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -483,7 +483,6 @@ struct ManagedPipeline {
     tee_pad: Option<gst::Pad>,
     observed_state: PipelineObservedState,
     health_reasons: Vec<String>,
-    icecast_problem: Option<Arc<AtomicI32>>,
 }
 
 struct ManagedSourceGroup {
@@ -575,21 +574,14 @@ impl GstreamerMediaPipeline {
         if available(&["souphttpsrc", "decodebin", "typefind", "audioconvert", "audioresample"]) {
             capabilities.source_adapters.insert("icecast".to_owned());
         }
-        if available(&["hlssink2", "mpegtsmux", "splitmuxsink", "giostreamsink", "voaacenc", "aacparse", "audioconvert"]) {
-            capabilities.destination_adapters.insert("hls".to_owned());
-            capabilities.codecs.insert("aac-lc-encode".to_owned());
-        }
         for (factory, codec) in [("mpg123audiodec", "mp3"), ("opusdec", "opus")] {
             if available(&[factory]) {
                 capabilities.codecs.insert(codec.to_owned());
             }
         }
-        if available(&["shout2send", "audioconvert"]) {
-            capabilities.destination_adapters.insert("icecast".to_owned());
-        }
         for (factories, codec) in [
-            (&["lamemp3enc", "mpegaudioparse"][..], "mp3-encode"),
-            (&["opusenc", "oggmux"][..], "opus-encode"),
+            (&["voaacenc", "aacparse", "mpegtsmux"][..], "aac-lc-encode"),
+            (&["lamemp3enc", "mpegaudioparse", "mpegtsmux"][..], "mp3-encode"),
         ] {
             if available(factories) {
                 capabilities.codecs.insert(codec.to_owned());
@@ -602,9 +594,6 @@ impl GstreamerMediaPipeline {
         if available(&["wasapisink", "audioconvert"]) {
             capabilities.destination_adapters.insert("wasapi_l16".to_owned());
             capabilities.audio_backends.insert("wasapi".to_owned());
-            if available(&["udpsrc", "rtpjitterbuffer", "rtpL24depay"]) {
-                capabilities.media_paths.insert(MediaPath::RtpL24ToWasapiL16.as_str().to_owned());
-            }
         }
         if available(&[
             "appsrc",
@@ -634,22 +623,6 @@ impl GstreamerMediaPipeline {
                 .destination_adapters
                 .insert("rtp_l24".to_owned());
         }
-        if available(&["audioconvert"]) {
-            for path in [
-                MediaPath::AlsaL16ToRtpL24,
-                MediaPath::RtpL16ToRtpL24,
-                MediaPath::RtpL24ToRtpL16,
-                MediaPath::RtpL24ToAlsaL16,
-                MediaPath::RtpL24ToHls,
-                MediaPath::RtpL24ToIcecast,
-                MediaPath::HlsToRtpL24,
-                MediaPath::IcecastToRtpL24,
-                MediaPath::ZephyrConnectRtpToRtpL24,
-                MediaPath::ZephyrConnectTcpToRtpL24,
-            ] {
-                capabilities.media_paths.insert(path.as_str().to_owned());
-            }
-        }
         if available(&["rtpL16pay"]) {
             capabilities.media_paths.insert("rtp_l16_packet_time".to_owned());
         }
@@ -661,7 +634,36 @@ impl GstreamerMediaPipeline {
                 .destination_adapters
                 .insert("srt_mpeg_ts".to_owned());
         }
+        Self::advertise_media_paths(&mut capabilities, available);
         capabilities
+    }
+
+    /// Advertise every source/destination pair this worker can compose.
+    fn advertise_media_paths(capabilities: &mut WorkerCapabilities, available: impl Fn(&[&str]) -> bool) {
+        let decode = available(&["tsdemux", "audioconvert", "audioresample"])
+            && (available(&["aacparse", "avdec_aac"]) || available(&["mpegaudioparse", "mpg123audiodec"]));
+        let encode = available(&["mpegtsmux", "audioconvert", "audioresample"])
+            && (available(&["voaacenc", "aacparse"]) || available(&["lamemp3enc", "mpegaudioparse"]));
+        let pass_through = available(&["audioconvert"]);
+        for source in SourceKind::ALL {
+            if !capabilities.source_adapters.contains(source.as_str()) {
+                continue;
+            }
+            for destination in DestinationKind::ALL {
+                let path = MediaPath::new(source, destination);
+                let supported = match path.conversion() {
+                    MediaConversion::PassThrough => pass_through,
+                    MediaConversion::MpegTsDecode => decode,
+                    MediaConversion::MpegTsEncode => encode,
+                };
+                if supported
+                    && !path.requires_two_workers()
+                    && capabilities.destination_adapters.contains(destination.as_str())
+                {
+                    capabilities.media_paths.insert(path.id());
+                }
+            }
+        }
     }
 
     pub fn refresh_network_interfaces(capabilities: &mut WorkerCapabilities) {
@@ -915,13 +917,11 @@ impl MediaPipeline for GstreamerMediaPipeline {
         let independent_pipeline = if shared.is_none() {
             let pipeline = parse_pipeline(&description)?;
             configure_network_sockets(&pipeline, Some(&route.source), Some(&route.destination))?;
-            configure_hls_output(&pipeline)?;
+            configure_route_decode(pipeline.upcast_ref(), route.source.audio_pid())?;
             Some(pipeline)
         } else {
             None
         };
-        let icecast_problem = independent_pipeline.as_ref()
-            .map(install_icecast_problem_handler).transpose()?.flatten();
 
         let mut state = self.lock_pipelines()?;
         if let Some(current) = state.pipelines.get(&specification.pipeline_id) {
@@ -996,7 +996,6 @@ impl MediaPipeline for GstreamerMediaPipeline {
                     tee_pad: None,
                     observed_state: PipelineObservedState::Preparing,
                     health_reasons: Vec::new(),
-                    icecast_problem,
                 },
             );
         }
@@ -1080,8 +1079,7 @@ impl MediaPipeline for GstreamerMediaPipeline {
                     tee_pad: None,
                     observed_state: PipelineObservedState::Stopped,
                     health_reasons: Vec::new(),
-                    icecast_problem: None,
-                },
+                        },
             );
             return Ok(());
         };
@@ -1143,7 +1141,7 @@ impl MediaPipeline for GstreamerMediaPipeline {
                 managed.health_reasons = vec![reason];
                 stop_failed_pipeline(managed)?;
             } else {
-                let (state_change, state, pending) = pipeline.state(Some(gst::ClockTime::ZERO));
+                let (state_change, state, _) = pipeline.state(Some(gst::ClockTime::ZERO));
                 state_change.map_err(|error| {
                     pipeline_error(
                         "gstreamer_pipeline_observation_failed",
@@ -1152,17 +1150,12 @@ impl MediaPipeline for GstreamerMediaPipeline {
                 })?;
                 match state {
                     gst::State::Playing => {
-                        set_start_observation(managed, icecast_output_ready(&pipeline)?.unwrap_or(true));
+                        set_start_observation(managed, true);
                     }
                     gst::State::Null
                         if matches!(managed.observed_state, PipelineObservedState::Failed) => {}
                     gst::State::Null | gst::State::Ready => {
                         managed.observed_state = PipelineObservedState::Preparing;
-                    }
-                    gst::State::Paused if pipeline.by_name("hls_output").is_some()
-                        && pending == gst::State::Playing =>
-                    {
-                        set_start_observation(managed, false);
                     }
                     gst::State::Paused => {
                         managed.observed_state = PipelineObservedState::Degraded;
@@ -1186,60 +1179,6 @@ impl MediaPipeline for GstreamerMediaPipeline {
         })
     }
 
-    fn streaming_failure_is_retryable(&self, pipeline_id: Uuid, generation: i64) -> PortResult<bool> {
-        let state = self.lock_pipelines()?;
-        let managed = state.pipelines.get(&pipeline_id).ok_or_else(|| {
-            pipeline_error("pipeline_not_found", "pipeline has not been prepared on this worker")
-        })?;
-        if managed.generation != generation {
-            return Err(pipeline_error("stale_pipeline_generation", "streaming recovery generation changed"));
-        }
-        Ok(matches!(managed.observed_state, PipelineObservedState::Failed)
-            && managed.icecast_problem.as_ref().is_some_and(|problem| {
-                retryable_icecast_problem(problem.load(Ordering::Acquire))
-            }))
-    }
-
-    async fn recover_stream(&self, specification: &PipelineSpecification) -> PortResult<()> {
-        {
-            let mut state = self.lock_pipelines()?;
-            let mut managed = state.pipelines.remove(&specification.pipeline_id).ok_or_else(|| {
-                pipeline_error("pipeline_not_found", "pipeline has not been prepared on this worker")
-            })?;
-            if managed.generation != specification.assignment_generation
-                || !matches!(managed.observed_state, PipelineObservedState::Failed)
-                || !managed.icecast_problem.as_ref().is_some_and(|problem| {
-                    retryable_icecast_problem(problem.load(Ordering::Acquire))
-                })
-            {
-                state.pipelines.insert(specification.pipeline_id, managed);
-                return Err(pipeline_error("stream_recovery_stale", "streaming recovery is no longer applicable"));
-            }
-            let cleanup = if managed.source_identity.is_some() {
-                detach_shared_branch(&mut state, specification.pipeline_id, &mut managed)
-            } else if let Some(pipeline) = managed.pipeline.as_ref() {
-                transition_pipeline(pipeline, gst::State::Null, "gstreamer_pipeline_stop_failed")
-            } else {
-                Ok(())
-            };
-            if let Err(error) = cleanup {
-                state.pipelines.insert(specification.pipeline_id, managed);
-                return Err(error);
-            }
-            managed.branch = None;
-            managed.tee_pad = None;
-            managed.pipeline = None;
-            state.pipelines.insert(specification.pipeline_id, managed);
-        }
-        self.prepare(specification).await?;
-        let result = self.start(specification.pipeline_id, specification.assignment_generation).await;
-        if let Err(error) = &result {
-            if self.streaming_failure_is_retryable(specification.pipeline_id, specification.assignment_generation)? {
-                return Err(pipeline_error("stream_recovery_transient", format!("{}: {}", error.code, error.message)));
-            }
-        }
-        result
-    }
 }
 
 fn stop_failed_pipeline(managed: &mut ManagedPipeline) -> PortResult<()> {
@@ -1435,10 +1374,10 @@ fn prepare_shared_pipeline_with_bindings(
     })?;
     branch.set_property("name", format!("arc-branch-{pipeline_id}"));
     configure_network_sockets(&branch, None, destination)?;
-    configure_hls_output(&branch)?;
-    let icecast_problem = install_icecast_problem_handler(&branch)?;
+    configure_route_decode(&branch, source.and_then(SourceMediaProfile::audio_pid))?;
     let target = branch
         .by_name("preview_input")
+        .or_else(|| branch.by_name("branch_input"))
         .and_then(|input| input.static_pad("sink"))
         .or_else(|| branch.find_unlinked_pad(gst::PadDirection::Sink))
         .ok_or_else(|| {
@@ -1522,7 +1461,6 @@ fn prepare_shared_pipeline_with_bindings(
             tee_pad: None,
             observed_state: PipelineObservedState::Preparing,
             health_reasons: Vec::new(),
-            icecast_problem,
         },
     );
     Ok(())
@@ -2076,10 +2014,7 @@ fn start_shared_pipeline(state: &mut PipelineState, pipeline_id: Uuid) -> PortRe
             "pipeline state disappeared during branch activation",
         )
     })?;
-    let (_, branch_state, _) = branch.state(Some(gst::ClockTime::ZERO));
-    let ready = (branch.by_name("hls_output").is_none() || branch_state == gst::State::Playing)
-        && icecast_output_ready(&branch)?.unwrap_or(true);
-    set_start_observation(managed, ready);
+    set_start_observation(managed, true);
     Ok(())
 }
 
@@ -2356,20 +2291,7 @@ fn observe_shared_group(
     for branch_id in &group.active_branches {
         if let Some(managed) = state.pipelines.get_mut(branch_id) {
             if !matches!(managed.observed_state, PipelineObservedState::Failed) {
-                let icecast_ready = managed.branch.as_ref().map(icecast_output_ready).transpose()?.flatten();
-                if let Some(ready) = icecast_ready {
-                    set_start_observation(managed, ready);
-                } else if let Some(branch) = managed
-                    .branch
-                    .as_ref()
-                    .filter(|branch| branch.by_name("hls_output").is_some())
-                {
-                    let (change, branch_state, _) = branch.state(Some(gst::ClockTime::ZERO));
-                    change.map_err(|error| {
-                        pipeline_error("gstreamer_pipeline_observation_failed", error.to_string())
-                    })?;
-                    set_start_observation(managed, branch_state == gst::State::Playing);
-                } else if gst_state == gst::State::Playing {
+                if gst_state == gst::State::Playing {
                     managed.observed_state = PipelineObservedState::Running;
                     managed.health_reasons.clear();
                 }
@@ -2390,96 +2312,12 @@ fn set_start_observation(managed: &mut ManagedPipeline, ready: bool) {
 }
 
 fn activate_pipeline(pipeline: &gst::Pipeline) -> PortResult<bool> {
-    if pipeline.by_name("hls_output").is_none() {
-        transition_pipeline(
-            pipeline,
-            gst::State::Playing,
-            "gstreamer_pipeline_start_failed",
-        )?;
-        return Ok(icecast_output_ready(pipeline)?.unwrap_or(true));
-    }
-    pipeline
-        .set_state(gst::State::Playing)
-        .map_err(|error| pipeline_error("gstreamer_pipeline_start_failed", error.to_string()))?;
-    if let Some(reason) = bus_error(pipeline) {
-        return Err(pipeline_error("gstreamer_pipeline_start_failed", reason));
-    }
-    let (change, current, pending) = pipeline.state(Some(gst::ClockTime::ZERO));
-    change.map_err(|error| pipeline_error("gstreamer_pipeline_start_failed", error.to_string()))?;
-    if current == gst::State::Playing {
-        return Ok(true);
-    }
-    if pending == gst::State::Playing {
-        tracing::info!("HLS start accepted; waiting for asynchronous audio preroll");
-        return Ok(false);
-    }
-    Err(pipeline_error(
+    transition_pipeline(
+        pipeline,
+        gst::State::Playing,
         "gstreamer_pipeline_start_failed",
-        format!("HLS reached {current:?} with pending state {pending:?}"),
-    ))
-}
-
-fn icecast_output_ready(bin: &impl IsA<gst::Bin>) -> PortResult<Option<bool>> {
-    let Some(sink) = bin.by_name("icecast_output") else {
-        return Ok(None);
-    };
-    sink.property::<gst::Structure>("stats").get::<u64>("rendered")
-        .map(|rendered| Some(rendered > 0))
-        .map_err(|error| pipeline_error("gstreamer_pipeline_observation_failed", error.to_string()))
-}
-
-fn configure_hls_output(bin: &impl IsA<gst::Bin>) -> PortResult<()> {
-    let Some(sink) = bin.by_name("hls_output") else {
-        return Ok(());
-    };
-    let sink = sink.downcast::<gst::Bin>().map_err(|_| {
-        pipeline_error("gstreamer_pipeline_prepare_failed", "HLS output is not a bin")
-    })?;
-    let mut muxers = sink.children().into_iter().filter(|element| {
-        element.factory().is_some_and(|factory| factory.name() == "splitmuxsink")
-    });
-    let splitmux = muxers.next().ok_or_else(|| {
-        pipeline_error("gstreamer_pipeline_prepare_failed", "HLS output has no splitmuxsink")
-    })?;
-    if muxers.next().is_some() || splitmux.find_property("reset-muxer").is_none() {
-        return Err(pipeline_error(
-            "gstreamer_pipeline_prepare_failed",
-            "HLS output does not support safe muxer reset",
-        ));
-    }
-    // Resetting the muxer prevents segment state from surviving failed fragment opens.
-    splitmux.set_property("reset-muxer", true);
-    Ok(())
-}
-
-fn install_icecast_problem_handler(bin: &impl IsA<gst::Bin>) -> PortResult<Option<Arc<AtomicI32>>> {
-    let Some(sink) = bin.by_name("icecast_output") else {
-        return Ok(None);
-    };
-    if gst::glib::subclass::SignalId::lookup("connection-problem", sink.type_()).is_none() {
-        return Err(pipeline_error(
-            "icecast_recovery_unsupported",
-            "the Icecast sink does not expose connection failure details",
-        ));
-    }
-    let problem = Arc::new(AtomicI32::new(0));
-    let handler = Arc::clone(&problem);
-    sink.connect("connection-problem", false, move |values| {
-        match values.get(1).and_then(|value| value.get::<i32>().ok()) {
-            Some(code) => handler.store(code, Ordering::Release),
-            None => {
-                handler.store(i32::MIN, Ordering::Release);
-                tracing::error!("Icecast sink reported an invalid connection failure");
-            }
-        }
-        None
-    });
-    Ok(Some(problem))
-}
-
-fn retryable_icecast_problem(code: i32) -> bool {
-    // libshout connection, socket, disconnected, busy and retry errors; login failures are terminal.
-    matches!(code, -2 | -4 | -8 | -10 | -13)
+    )?;
+    Ok(true)
 }
 
 fn drain_pipeline_errors(pipeline: &gst::Pipeline) -> Vec<(Option<Uuid>, String)> {
@@ -2562,7 +2400,6 @@ pub fn pipeline_description(
     if source.network_interface().is_some() || destination.network_interface().is_some() || matches!(path,
         MediaPath::AlsaL16ToRtpL24 | MediaPath::RtpL16ToRtpL24
         | MediaPath::RtpL24ToRtpL16 | MediaPath::RtpL24ToAlsaL16
-        | MediaPath::RtpL24ToHls | MediaPath::RtpL24ToIcecast
         | MediaPath::HlsToRtpL24 | MediaPath::IcecastToRtpL24
         | MediaPath::ZephyrConnectRtpToRtpL24 | MediaPath::ZephyrConnectTcpToRtpL24)
         || matches!(destination,
@@ -2777,26 +2614,6 @@ pub fn pipeline_description(
             gst_string(&address.to_string())?,
         ),
         (
-            MediaPath::RtpL16ToHls,
-            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type, .. },
-            DestinationMediaProfile::Hls { location },
-        ) => format!(
-            "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
-             rtpjitterbuffer ! rtpL16depay ! {}",
-            gst_string(&bind_address.to_string())?,
-            hls_destination_description(location)?,
-        ),
-        (
-            MediaPath::RtpL16ToIcecast,
-            SourceMediaProfile::RtpL16 { bind_address, port: source_port, payload_type: source_payload_type, .. },
-            DestinationMediaProfile::Icecast { host, port, mount, username, password, codec },
-        ) => format!(
-                "udpsrc address={} port={source_port} ! application/x-rtp,media=audio,encoding-name=L16,clock-rate=48000,channels=2,payload={source_payload_type} ! \
-                 rtpjitterbuffer ! rtpL16depay ! {}",
-                gst_string(&bind_address.to_string())?,
-                icecast_destination_description(host, *port, mount, username, password, *codec)?,
-            ),
-        (
             MediaPath::ZephyrConnectRtpToRtpL16 | MediaPath::ZephyrConnectTcpToRtpL16,
             SourceMediaProfile::ZephyrConnectRtp { .. } | SourceMediaProfile::ZephyrConnectTcp { .. },
             DestinationMediaProfile::RtpL16 {
@@ -2811,12 +2628,12 @@ pub fn pipeline_description(
             zephyr_audio_source_description(source)?,
             gst_string(&address.to_string())?,
         ),
-        _ => {
-            return Err(pipeline_error(
-                "unsupported_media_path",
-                "media path does not have a GStreamer implementation",
-            ))
-        }
+        // Composed paths share the source graph and branch used for fan-out.
+        _ => format!(
+            "{} source_tee. ! {}",
+            shared_source_description(source)?,
+            shared_branch_description(source, destination)?
+        ),
     };
     Ok(description)
 }
@@ -2919,115 +2736,165 @@ fn shared_branch_description(
     source: &SourceMediaProfile,
     destination: &DestinationMediaProfile,
 ) -> PortResult<String> {
+    let path = arc_domain::plan_media_path(source, destination)
+        .map_err(|error| pipeline_error("invalid_media_profile", error.to_string()))?;
     let queue = format!(
         "queue max-size-buffers={BRANCH_QUEUE_MAX_BUFFERS} \
          max-size-bytes=0 max-size-time=0 leaky=downstream"
     );
-    let description = match (
-        arc_domain::plan_media_path(source, destination),
-        destination,
-    ) {
-        (
-            Ok(MediaPath::UdpMpegTsToUdpMpegTs),
-            DestinationMediaProfile::UdpMpegTs { address, port, .. },
-        ) => format!(
-            "{queue} ! udpsink host={} port={port} sync=false async=false",
+    // MPEG-TS inputs are decoded per branch; the demuxer pad is linked at runtime.
+    let input = match path.conversion() {
+        MediaConversion::MpegTsDecode => format!(
+            "queue name=branch_input max-size-buffers={BRANCH_QUEUE_MAX_BUFFERS} \
+             max-size-bytes=0 max-size-time=0 leaky=downstream ! tsdemux name=route_demux \
+             audioconvert name=route_convert ! audioresample ! \
+             audio/x-raw,format=S16BE,rate=48000,channels=2"
+        ),
+        _ => queue.clone(),
+    };
+    let source_is_l24 = matches!(source, SourceMediaProfile::RtpL24 { .. });
+    let description = match destination {
+        DestinationMediaProfile::RtpL16 { address, port, payload_type, packet_time_us, .. } => format!(
+            "{input} ! {}rtpL16pay pt={payload_type}{} ! \
+             udpsink host={} port={port} sync={} async=false",
+            if source_is_l24 { "audioconvert ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! " } else { "" },
+            rtp_packet_time_properties(*packet_time_us),
+            gst_string(&address.to_string())?,
+            packet_time_us.is_some(),
+        ),
+        DestinationMediaProfile::RtpL24 { address, port, payload_type, packet_time_us, .. } => format!(
+            "{input} ! {}rtpL24pay pt={payload_type}{} ! \
+             udpsink host={} port={port} sync={} async=false",
+            if source_is_l24 { "" } else { "audioconvert ! audio/x-raw,format=S24BE,rate=48000,channels=2 ! " },
+            rtp_packet_time_properties(*packet_time_us),
+            gst_string(&address.to_string())?,
+            packet_time_us.is_some(),
+        ),
+        DestinationMediaProfile::AlsaL16 { device } => format!(
+            "{input} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! alsasink device={} sync=false async=false",
+            gst_string(device)?,
+        ),
+        DestinationMediaProfile::WasapiL16 { device } => format!(
+            "{input} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! audioconvert ! wasapisink device={} sync=false async=false",
+            gst_string(device)?,
+        ),
+        DestinationMediaProfile::UdpMpegTs { address, port, .. } => format!(
+            "{} ! udpsink host={} port={port} sync=false async=false",
+            mpeg_ts_branch_input(&queue, path, destination)?,
             gst_string(&address.to_string())?,
         ),
-        (
-            Ok(MediaPath::UdpMpegTsToSrtMpegTs),
-            DestinationMediaProfile::SrtMpegTs { host, port, mode, .. },
-        ) => format!(
-            "{queue} ! srtsink uri={} async=false wait-for-connection=false",
+        // A disconnected sink must not block serialized queries on the shared tee.
+        DestinationMediaProfile::SrtMpegTs { host, port, mode, .. } => format!(
+            "{} ! srtsink uri={} async=false wait-for-connection=false",
+            mpeg_ts_branch_input(&queue, path, destination)?,
             gst_string(&srt_uri(host, *port, *mode)?)?,
         ),
-        (
-            Ok(MediaPath::SrtMpegTsToUdpMpegTs),
-            DestinationMediaProfile::UdpMpegTs { address, port, .. },
-        ) => format!(
-            "{queue} ! udpsink host={} port={port} sync=false async=false",
-            gst_string(&address.to_string())?,
-        ),
-        (
-            Ok(MediaPath::AlsaL16ToRtpL16 | MediaPath::RtpL16ToRtpL16 | MediaPath::HlsToRtpL16 | MediaPath::IcecastToRtpL16 | MediaPath::RtpL24ToRtpL16 | MediaPath::ZephyrConnectRtpToRtpL16 | MediaPath::ZephyrConnectTcpToRtpL16),
-            DestinationMediaProfile::RtpL16 {
-                address,
-                port,
-                payload_type,
-                packet_time_us,
-                ..
-            },
-        ) => format!(
-            "{queue} ! {}rtpL16pay pt={payload_type}{} ! \
-             udpsink host={} port={port} sync={} async=false",
-            if matches!(source, SourceMediaProfile::RtpL24 { .. }) { "audioconvert ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! " } else { "" },
-            rtp_packet_time_properties(*packet_time_us),
-            gst_string(&address.to_string())?,
-            packet_time_us.is_some(),
-        ),
-        (
-            Ok(MediaPath::RtpL24ToRtpL24 | MediaPath::AlsaL16ToRtpL24 | MediaPath::RtpL16ToRtpL24 | MediaPath::HlsToRtpL24 | MediaPath::IcecastToRtpL24 | MediaPath::ZephyrConnectRtpToRtpL24 | MediaPath::ZephyrConnectTcpToRtpL24),
-            DestinationMediaProfile::RtpL24 {
-                address,
-                port,
-                payload_type,
-                packet_time_us,
-                ..
-            },
-        ) => format!(
-            "{queue} ! {}rtpL24pay pt={payload_type}{} ! \
-             udpsink host={} port={port} sync={} async=false",
-            if matches!(source, SourceMediaProfile::RtpL24 { .. }) { "" } else { "audioconvert ! audio/x-raw,format=S24BE,rate=48000,channels=2 ! " },
-            rtp_packet_time_properties(*packet_time_us),
-            gst_string(&address.to_string())?,
-            packet_time_us.is_some(),
-        ),
-        (
-            Ok(MediaPath::RtpL16ToHls | MediaPath::RtpL24ToHls),
-            DestinationMediaProfile::Hls { location },
-        ) => format!(
-            "{queue} ! {}",
-            hls_destination_description(location)?,
-        ),
-        (
-            Ok(MediaPath::RtpL16ToIcecast | MediaPath::RtpL24ToIcecast),
-            DestinationMediaProfile::Icecast { host, port, mount, username, password, codec },
-        ) => format!(
-            "{queue} ! {}",
-            icecast_destination_description(host, *port, mount, username, password, *codec)?,
-        ),
-        (
-            Ok(MediaPath::RtpL16ToAlsaL16 | MediaPath::RtpL24ToAlsaL16 | MediaPath::AlsaL16ToAlsaL16),
-            DestinationMediaProfile::AlsaL16 { device },
-        ) => format!(
-            "{queue} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! alsasink device={} sync=false async=false",
-            gst_string(device)?,
-        ),
-        (
-            Ok(MediaPath::RtpL16ToWasapiL16 | MediaPath::RtpL24ToWasapiL16),
-            DestinationMediaProfile::WasapiL16 { device },
-        ) => format!(
-            "{queue} ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! audioconvert ! wasapisink device={} sync=false async=false",
-            gst_string(device)?,
-        ),
-        (
-            Ok(MediaPath::RtpMp2tToSrtMpegTs | MediaPath::SrtMpegTsToSrtMpegTs),
-            DestinationMediaProfile::SrtMpegTs { host, port, mode, .. },
-        ) => {
-            // A disconnected sink must not block serialized queries on the shared tee.
-            format!(
-                "{queue} ! srtsink uri={} async=false wait-for-connection=false",
-                gst_string(&srt_uri(host, *port, *mode)?)?,
-            )
-        }
-        _ => {
-            return Err(pipeline_error(
-                "unsupported_media_path",
-                "media path does not have a shared-source GStreamer branch",
-            ))
-        }
     };
     bind_selected_destination(destination, description)
+}
+
+/// Branch prefix that produces MPEG-TS bytes, encoding and muxing PCM inputs.
+fn mpeg_ts_branch_input(
+    queue: &str,
+    path: MediaPath,
+    destination: &DestinationMediaProfile,
+) -> PortResult<String> {
+    if path.conversion() != MediaConversion::MpegTsEncode {
+        return Ok(queue.to_owned());
+    }
+    let (codec, bitrate_kbps) = destination.mpeg_ts_audio_encoding().ok_or_else(|| {
+        pipeline_error("invalid_media_profile", "destination does not carry MPEG-TS audio")
+    })?;
+    let encoder = match codec {
+        MpegTsAudioCodec::Aac => format!("voaacenc bitrate={} ! aacparse", bitrate_kbps * 1_000),
+        MpegTsAudioCodec::Mp3 => format!(
+            "lamemp3enc target=bitrate cbr=true bitrate={bitrate_kbps} ! mpegaudioparse"
+        ),
+    };
+    Ok(format!(
+        "{queue} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! \
+         {encoder} ! mpegtsmux alignment=7"
+    ))
+}
+
+/// Link the selected MPEG-TS audio stream to the route decoder once tsdemux exposes it.
+fn configure_route_decode(bin: &gst::Bin, audio_pid: Option<u16>) -> PortResult<()> {
+    let Some(demux) = bin.by_name("route_demux") else {
+        return Ok(());
+    };
+    let convert = bin.by_name("route_convert").ok_or_else(|| {
+        pipeline_error("gstreamer_pipeline_prepare_failed", "route audio converter is missing")
+    })?;
+    let linked = Arc::new(AtomicBool::new(false));
+    let pad_linked = Arc::clone(&linked);
+    demux.connect_pad_added(move |demux, pad| {
+        if audio_pid.is_some_and(|pid| tsdemux_pad_pid(&pad.name()) != Some(pid)) {
+            return;
+        }
+        let Some(caps) = pad.current_caps() else {
+            return;
+        };
+        let Some(format) = caps.structure(0) else {
+            return;
+        };
+        let decoder = match format.name().as_str() {
+            "audio/x-opus" => "opusdec",
+            "audio/mpeg" if format.get::<i32>("mpegversion") == Ok(1) => {
+                "mpegaudioparse ! mpg123audiodec"
+            }
+            "audio/mpeg" if matches!(format.get::<i32>("mpegversion"), Ok(2 | 4)) => {
+                "aacparse ! avdec_aac"
+            }
+            _ => return,
+        };
+        if pad_linked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let result = (|| -> Result<(), String> {
+            let parent = demux
+                .parent()
+                .and_then(|parent| parent.downcast::<gst::Bin>().ok())
+                .ok_or("route demuxer has no parent bin")?;
+            let decoder = gst::parse::bin_from_description(decoder, true)
+                .map_err(|error| format!("route audio decoder is unavailable: {error}"))?;
+            parent.add(&decoder).map_err(|error| error.to_string())?;
+            let sink = decoder.static_pad("sink").ok_or("route decoder has no input pad")?;
+            let output = decoder.static_pad("src").ok_or("route decoder has no output pad")?;
+            let target = convert.static_pad("sink").ok_or("route converter has no input pad")?;
+            output.link(&target).map_err(|error| error.to_string())?;
+            decoder.sync_state_with_parent().map_err(|error| error.to_string())?;
+            pad.link(&sink).map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        if let Err(message) = result {
+            post_route_decode_error(demux, &format!("cannot decode MPEG-TS audio: {message}"));
+        }
+    });
+    demux.connect_no_more_pads(move |demux| {
+        if !linked.load(Ordering::Acquire) {
+            let message = match audio_pid {
+                Some(pid) => format!("MPEG-TS audio PID {pid} was not found or uses an unsupported codec"),
+                None => "MPEG-TS input has no supported audio track (AAC, MPEG-1 audio or Opus)".to_owned(),
+            };
+            post_route_decode_error(demux, &message);
+        }
+    });
+    Ok(())
+}
+
+/// tsdemux names audio pads `audio_<program>_<pid>` with hexadecimal fields.
+fn tsdemux_pad_pid(name: &str) -> Option<u16> {
+    let pid = name.strip_prefix("audio_")?.rsplit('_').next()?;
+    u16::from_str_radix(pid, 16).ok()
+}
+
+fn post_route_decode_error(demux: &gst::Element, message: &str) {
+    tracing::warn!(%message, "route MPEG-TS decode failed");
+    let _ = demux.post_message(
+        gst::message::Error::builder(gst::StreamError::CodecNotFound, message)
+            .src(demux)
+            .build(),
+    );
 }
 
 fn selected_interface_address(name: &str, ipv4: bool) -> PortResult<std::net::IpAddr> {
@@ -3215,42 +3082,6 @@ fn rtp_packet_time_properties(packet_time_us: Option<u32>) -> String {
         let nanoseconds = u64::from(value) * 1000;
         format!(" min-ptime={nanoseconds} max-ptime={nanoseconds}")
     })
-}
-
-fn icecast_destination_description(
-    host: &str,
-    port: u16,
-    mount: &str,
-    username: &str,
-    password: &str,
-    codec: arc_domain::StreamingCodec,
-) -> PortResult<String> {
-    let encoding = match codec {
-        arc_domain::StreamingCodec::Mp3 => "lamemp3enc ! mpegaudioparse",
-        arc_domain::StreamingCodec::Opus => "opusenc ! oggmux",
-        arc_domain::StreamingCodec::Aac => {
-            return Err(pipeline_error(
-                "icecast_aac_unavailable",
-                "AAC Icecast publishing is not supported yet; choose MP3 or Ogg/Opus",
-            ))
-        }
-    };
-    Ok(format!(
-        "audioconvert ! {encoding} ! shout2send name=icecast_output ip={} port={port} mount={} username={} password={} public=false async=false",
-        gst_string(host)?,
-        gst_string(mount)?,
-        gst_string(username)?,
-        gst_string(password)?,
-    ))
-}
-
-fn hls_destination_description(location: &str) -> PortResult<String> {
-    Ok(format!(
-        "audioconvert ! voaacenc ! aacparse ! hls_output.audio hlssink2 name=hls_output \
-         location={} playlist-location={} target-duration=2 playlist-length=3 max-files=5",
-        gst_string(location)?,
-        gst_string(&format!("{location}.m3u8"))?,
-    ))
 }
 
 fn rtp_source_description(
@@ -3441,11 +3272,13 @@ mod tests {
             port: 5000,
             mode: SrtMode::Caller,
             network_interface: Some("lo".to_owned()),
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(),
             port: 5001,
             network_interface: Some("lo".to_owned()),
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let graph = pipeline_description(&source, &destination).unwrap();
         assert!(graph.contains("bindtodevice=lo"));
@@ -3458,6 +3291,7 @@ mod tests {
             port: 5000,
             mode: SrtMode::Listener,
             network_interface: Some("lo".to_owned()),
+            audio_pid: None,
         };
         assert_eq!(shared_source_description(&listener).unwrap_err().code, "network_interface_mismatch");
     }
@@ -3475,11 +3309,13 @@ mod tests {
             bind_address: IpAddr::from([0, 0, 0, 0]),
             port: source_port,
             network_interface: Some("lo".to_owned()),
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(),
             port: receiver.local_addr().unwrap().port(),
             network_interface: Some("lo".to_owned()),
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let pipeline = parse_pipeline(&pipeline_description(&source, &destination).unwrap()).unwrap();
         configure_network_sockets(&pipeline, Some(&source), Some(&destination)).unwrap();
@@ -3511,10 +3347,12 @@ mod tests {
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: Ipv4Addr::UNSPECIFIED.into(), port: source_port,
             network_interface: Some("lo".to_owned()),
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: receiver.local_addr().unwrap().port(),
             network_interface: Some("lo".to_owned()),
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
         let specification = PipelineSpecification {
@@ -3554,10 +3392,12 @@ mod tests {
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: IpAddr::from([239, 255, 60, 148]), port: source_port,
             network_interface: Some("lo".to_owned()),
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: receiver.local_addr().unwrap().port(),
             network_interface: Some("lo".to_owned()),
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let pipeline = parse_pipeline(&pipeline_description(&source, &destination).unwrap()).unwrap();
         configure_network_sockets(&pipeline, Some(&source), Some(&destination)).unwrap();
@@ -3802,7 +3642,7 @@ mod tests {
         };
         for source in sources {
             let estimate = arc_domain::estimate_pipeline_requirements(&source, &destination).unwrap();
-            assert!(estimate.requirements.media_paths.contains(estimate.media_path.as_str()));
+            assert!(estimate.requirements.media_paths.contains(&estimate.media_path.id()));
             let branch = shared_branch_description(&source, &destination).unwrap();
             assert!(branch.contains("audioconvert ! audio/x-raw,format=S24BE"));
             assert!(branch.contains("rtpL24pay"));
@@ -3866,10 +3706,12 @@ mod tests {
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: Ipv4Addr::LOCALHOST.into(), port: 11001,
             network_interface: None,
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: 11002,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let specification = PipelineSpecification {
             pipeline_id: id,
@@ -3887,7 +3729,6 @@ mod tests {
             tee_pad: None,
             observed_state: PipelineObservedState::Running,
             health_reasons: Vec::new(),
-            icecast_problem: None,
         });
         pipeline.bus().unwrap().post(
             gst::message::Error::builder(gst::ResourceError::Failed, "injected output failure")
@@ -3922,10 +3763,12 @@ mod tests {
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: Ipv4Addr::LOCALHOST.into(), port,
             network_interface: None,
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: 11002,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
         let specification = PipelineSpecification {
@@ -3943,7 +3786,6 @@ mod tests {
             let mut state = media.lock_pipelines().unwrap();
             let managed = state.pipelines.get_mut(&specification.pipeline_id).unwrap();
             managed.branch.as_ref().unwrap().add(&element).unwrap();
-            managed.icecast_problem = Some(Arc::new(AtomicI32::new(-4)));
         }
         media.start(specification.pipeline_id, 1).await.unwrap();
         media.prepare(&sibling).await.unwrap();
@@ -3962,7 +3804,6 @@ mod tests {
         assert_eq!(media.observe(id).await.unwrap_err().code, "gstreamer_pipeline_stop_failed");
         assert_eq!(media.prepare(&specification).await.unwrap_err().code, "gstreamer_pipeline_stop_unconfirmed");
         assert_eq!(media.start(id, 1).await.unwrap_err().code, "gstreamer_pipeline_stop_unconfirmed");
-        assert_eq!(media.recover_stream(&specification).await.unwrap_err().code, "gstreamer_pipeline_stop_failed");
         {
             let state = media.lock_pipelines().unwrap();
             assert!(state.pipelines[&id].branch.is_some());
@@ -3976,7 +3817,6 @@ mod tests {
         assert!(observation.health_reasons[0].contains("injected shared output failure"));
         assert!(media.lock_pipelines().unwrap().pipelines[&id].branch.is_none());
         assert_eq!(media.observe(sibling.pipeline_id).await.unwrap().state, PipelineObservedState::Running);
-        media.recover_stream(&specification).await.unwrap();
         media.stop(id, 1).await.unwrap();
         media.stop(sibling.pipeline_id, 1).await.unwrap();
     }
@@ -3992,10 +3832,12 @@ mod tests {
         let source = SourceMediaProfile::UdpMpegTs {
             bind_address: Ipv4Addr::LOCALHOST.into(), port,
             network_interface: None,
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: 11002,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let identity = PipelineSourceIdentity { source_id: Uuid::new_v4(), source_revision: 1 };
         let specification = PipelineSpecification {
@@ -5246,12 +5088,14 @@ mod tests {
                     bind_address: rtp_source,
                     port: 5000,
                     network_interface: None,
+                    audio_pid: None,
                 },
                 DestinationMediaProfile::SrtMpegTs {
                     host: "127.0.0.1".to_owned(),
                     port: 6000,
                     mode: SrtMode::Caller,
                     network_interface: None,
+                    audio_codec: None, audio_bitrate_kbps: None,
                 },
                 "rtpmp2tdepay ! srtsink",
             ),
@@ -5261,12 +5105,14 @@ mod tests {
                     port: 6000,
                     mode: SrtMode::Listener,
                     network_interface: None,
+                    audio_pid: None,
                 },
                 DestinationMediaProfile::SrtMpegTs {
                     host: "127.0.0.1".to_owned(),
                     port: 6002,
                     mode: SrtMode::Caller,
                     network_interface: None,
+                    audio_codec: None, audio_bitrate_kbps: None,
                 },
                 "srtsrc uri=",
             ),
@@ -5773,27 +5619,39 @@ mod tests {
             capabilities.destination_adapters.contains("udp_mpeg_ts"),
             gst::ElementFactory::find("udpsink").is_some()
         );
-        assert_eq!(
-            capabilities.destination_adapters.contains("hls"),
-            ["hlssink2", "mpegtsmux", "splitmuxsink", "giostreamsink",
-                "voaacenc", "aacparse", "audioconvert"]
-                .into_iter()
-                .all(|element| gst::ElementFactory::find(element).is_some())
-        );
-        assert_eq!(
-            capabilities.codecs.contains("aac-lc-encode"),
-            capabilities.destination_adapters.contains("hls")
-        );
+        assert!(!capabilities.destination_adapters.contains("hls"));
+        assert!(!capabilities.destination_adapters.contains("icecast"));
         for (codec, factories) in [
-            ("mp3-encode", &["lamemp3enc", "mpegaudioparse"][..]),
-            ("opus-encode", &["opusenc", "oggmux"][..]),
+            ("aac-lc-encode", &["voaacenc", "aacparse", "mpegtsmux"][..]),
+            ("mp3-encode", &["lamemp3enc", "mpegaudioparse", "mpegtsmux"][..]),
         ] {
-            assert_eq!(capabilities.codecs.contains(codec), factories.iter().all(|factory| {
-                gst::ElementFactory::find(factory).is_some()
-            }));
+            assert_eq!(
+                capabilities.codecs.contains(codec),
+                factories
+                    .iter()
+                    .all(|factory| gst::ElementFactory::find(factory).is_some())
+            );
         }
-        assert_eq!(capabilities.destination_adapters.contains("icecast"),
-            ["shout2send", "audioconvert"].iter().all(|factory| gst::ElementFactory::find(factory).is_some()));
+        assert_eq!(
+            capabilities.media_paths.contains("udp_mpeg_ts_to_rtp_l16"),
+            capabilities.source_adapters.contains("udp_mpeg_ts")
+                && capabilities.destination_adapters.contains("rtp_l16")
+                && ["tsdemux", "audioconvert", "audioresample"]
+                    .into_iter()
+                    .all(|element| gst::ElementFactory::find(element).is_some())
+                && (["aacparse", "avdec_aac"]
+                    .into_iter()
+                    .all(|element| gst::ElementFactory::find(element).is_some())
+                    || ["mpegaudioparse", "mpg123audiodec"]
+                        .into_iter()
+                        .all(|element| gst::ElementFactory::find(element).is_some()))
+        );
+        assert_eq!(
+            capabilities.media_paths.contains("rtp_l16_to_udp_mpeg_ts"),
+            capabilities.source_adapters.contains("rtp_l16")
+                && capabilities.destination_adapters.contains("udp_mpeg_ts")
+                && capabilities.codecs.contains("aac-lc-encode")
+        );
     }
 
     #[test]
@@ -6412,6 +6270,7 @@ mod tests {
             port: source_port,
             mode: SrtMode::Listener,
             network_interface: None,
+            audio_pid: None,
         };
         let route_id = Uuid::new_v4();
         let count = Arc::new(AtomicUsize::new(0));
@@ -6431,6 +6290,7 @@ mod tests {
                         port: destination_port,
                         mode: destination_mode,
                         network_interface: None,
+                        audio_codec: None, audio_bitrate_kbps: None,
                     },
                 )
                 .unwrap(),
@@ -6575,6 +6435,7 @@ mod tests {
             port: srt_port,
             mode: SrtMode::Listener,
             network_interface: None,
+            audio_pid: None,
         };
         let route_id = Uuid::new_v4();
         {
@@ -6694,16 +6555,19 @@ mod tests {
                 port,
                 mode: SrtMode::Listener,
                 network_interface: None,
+                audio_pid: None,
             },
             TestMpegTsTransport::Rtp => SourceMediaProfile::RtpMp2t {
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 port,
                 network_interface: None,
+                audio_pid: None,
             },
             TestMpegTsTransport::Udp => SourceMediaProfile::UdpMpegTs {
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 port,
                 network_interface: None,
+                audio_pid: None,
             },
         };
         assert_eq!(
@@ -6880,12 +6744,14 @@ mod tests {
                         port: source_port,
                         mode: SrtMode::Listener,
                         network_interface: None,
+                        audio_pid: None,
                     }
                 } else {
                     SourceMediaProfile::UdpMpegTs {
                         bind_address: Ipv4Addr::LOCALHOST.into(),
                         port: source_port,
                         network_interface: None,
+                        audio_pid: None,
                     }
                 };
                 let destination = if srt_destination {
@@ -6894,12 +6760,14 @@ mod tests {
                         port: destination_port,
                         mode: SrtMode::Caller,
                         network_interface: None,
+                        audio_codec: None, audio_bitrate_kbps: None,
                     }
                 } else {
                     DestinationMediaProfile::UdpMpegTs {
                         address: Ipv4Addr::LOCALHOST.into(),
                         port: destination_port,
                         network_interface: None,
+                        audio_codec: None, audio_bitrate_kbps: None,
                     }
                 };
                 let (receiver, sink) = if srt_destination {
@@ -6974,6 +6842,7 @@ mod tests {
             bind_address: Ipv4Addr::LOCALHOST.into(),
             port: source_port,
             network_interface: None,
+            audio_pid: None,
         };
         let identity = Some(PipelineSourceIdentity {
             source_id: Uuid::new_v4(), source_revision: 1,
@@ -6981,10 +6850,12 @@ mod tests {
         let udp = phase4_ts_specification(&source, &DestinationMediaProfile::UdpMpegTs {
             address: Ipv4Addr::LOCALHOST.into(), port: udp_port,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         }, identity);
         let srt = phase4_ts_specification(&source, &DestinationMediaProfile::SrtMpegTs {
             host: Ipv4Addr::LOCALHOST.to_string(), port: srt_port, mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         }, identity);
         let (receiver, sink) = srt_receiver(srt_port);
         let udp_receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, udp_port)).unwrap();
@@ -7044,18 +6915,21 @@ mod tests {
             bind_address: loopback.into(),
             port: rtp_port,
             network_interface: None,
+            audio_pid: None,
         };
         let first_destination = DestinationMediaProfile::SrtMpegTs {
             host: loopback.to_string(),
             port: srt_ports[0],
             mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let second_destination = DestinationMediaProfile::SrtMpegTs {
             host: loopback.to_string(),
             port: srt_ports[1],
             mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let estimate = estimate_pipeline_requirements(&source, &first_destination)
             .expect("RTP MPEG-TS to SRT requirements are supported");

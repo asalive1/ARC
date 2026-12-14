@@ -40,13 +40,23 @@ fleet, physical endpoint, long-soak or release/license acceptance.
 
 ## Implementation limitations
 
+- Phase 6 any-to-any routing is deployed to the test server but not yet
+  operator-validated for the new pairs. Routes
+  needing both ALSA and WASAPI are rejected; chain RTP instead. MPEG-TS decode
+  supports AAC and MPEG audio only and decodes once per PCM output branch.
+  Composed paths reserve two capacity units pending measurement. The worker's
+  asynchronous streaming-start protocol, used only by the removed HLS/Icecast
+  outputs, is unused and scheduled for Phase 7 cleanup. One existing Zephyr
+  bind-failure GStreamer test and seven PostgreSQL infrastructure tests also
+  fail on the unchanged baseline.
 - Phase 4 UDP/SRT pass-through corrections are source-tree only, not deployed.
   Isolated tests verify exact encoded bytes, single/shared graphs, restart,
   mixed-output fan-out, sibling Stop isolation and generated UDP AAC preview.
   The new byte-transport tests also pass with existing packaged worker
   libraries, without changing production plugins. This does not establish
   live endpoint, WAN, loss/recovery or soak acceptance.
-- Source-tree HLS output and HTTP input graphs now pass generated-media
+- (HLS output was removed in Phase 6; retained as history.) Source-tree HLS
+  output and HTTP input graphs now pass generated-media
   tests, but are not packaged/deployed. Idle HLS output now remains Starting
   until real audio arrives or the operator stops it; protocol 3 reports actual
   readiness with session/generation fencing. Single/shared delayed audio,

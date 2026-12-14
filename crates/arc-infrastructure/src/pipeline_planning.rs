@@ -451,7 +451,7 @@ pub(crate) async fn validate_route(
         source_revision: route.source_revision,
         destination_id: route.destination_id,
         destination_revision: route.destination_revision,
-        media_path: estimate.media_path.as_str().to_owned(),
+        media_path: estimate.media_path.id(),
         configuration: json!({
             "source": source,
             "destination": destination,

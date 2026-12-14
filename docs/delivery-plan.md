@@ -414,6 +414,19 @@ to any output type and made it Phase 6; hardening moved to Phase 7. Phase 5
 signal integrations continue in parallel. The gap analysis and decisions are
 in the [any-to-any routing review](any-to-any-routing-review.md).
 
+Phase 6 was deployed to the test server on 2026-12-14 (images
+`arc-phase6-{api,ui,worker}:32d118d3`; worker restart approved; all 11
+running routes and ownership claims recovered). The planner composes a
+path for every same-worker pair (64 of 66; ALSA <-> WASAPI is rejected) while
+the 24 previous paths keep identical graphs and requirements. MPEG-TS inputs
+decode AAC or MPEG audio (optional audio PID) for PCM outputs; PCM inputs
+encode AAC-LC (default) or MP3 at a configured bitrate for UDP/SRT MPEG-TS
+outputs; HLS and Icecast outputs are removed from the domain, worker, API,
+OpenAPI and UI. Domain planner tests cover every pair, and generated-audio
+GStreamer tests cover decode and encode. API (56) and UI (120) tests pass. No
+dependency was added. Remaining exit evidence: operator validation of new matrix cells, and measured conversion
+capacity (composed paths currently reserve two units).
+
 The first Phase 5 signal slice is implemented in source: numbered logical GPO
 outputs with TCP/UDP message drivers, `GPO:... STATE:H/L/P` execution for keys
 holding the new `gpo.write` scope, admin High/Low/Pulse controls, and a

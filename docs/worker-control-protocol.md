@@ -129,6 +129,10 @@ without the field retain the independent-graph behavior.
 
 ### Asynchronous HLS startup
 
+> Phase 6 removed HLS and Icecast outputs, so no current destination uses
+> this pending-start mechanism. It remains in protocol 3 for compatibility
+> and is scheduled for Phase 7 cleanup.
+
 Protocol 3 adds `starting` acknowledgements and the dedicated
 `WorkerPipelineStatus` message. Deploy matching API and worker versions together:
 protocol 2 peers are rejected rather than interpreting an accepted idle Start

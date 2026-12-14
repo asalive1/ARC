@@ -73,7 +73,10 @@ import {
   setCsrfToken,
   validateDestination,
   validateSource,
+  DEFAULT_MPEG_TS_AUDIO_BITRATE_KBPS,
+  MP3_BITRATES_KBPS,
   type DestinationMediaProfile,
+  type MpegTsAudioCodec,
   type DestinationRecord,
   type GpioMonitorSnapshot,
   type PlanRouteAssignmentInput,
@@ -174,6 +177,26 @@ export function validSoftwareGpioDebounce(value: string): boolean {
 
 export function validZephyrAudioBuffer(value: string): boolean {
   return /^\d+$/.test(value) && Number(value) <= 5000;
+}
+
+export function isMpegTsSource(kind: SourceMediaProfile["kind"]): boolean {
+  return kind === "udp_mpeg_ts" || kind === "srt_mpeg_ts" || kind === "rtp_mp2t";
+}
+
+/** Blank selects the first audio stream; otherwise an elementary-stream PID (0x10-0x1ffe). */
+export function validMpegTsAudioPid(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed === "" || (/^\d+$/.test(trimmed) && Number(trimmed) >= 16 && Number(trimmed) <= 8190);
+}
+
+export function validMpegTsAudioBitrate(codec: MpegTsAudioCodec, value: string): boolean {
+  if (!/^\d+$/.test(value)) {
+    return false;
+  }
+  const kbps = Number(value);
+  return codec === "mp3"
+    ? (MP3_BITRATES_KBPS as readonly number[]).includes(kbps)
+    : kbps >= 32 && kbps <= 320;
 }
 
 export function validGpioProviderFields(fields: string[], groupOffset: string): boolean {
@@ -623,6 +646,7 @@ function WorkspaceApp({
   const [sourcePayloadType, setSourcePayloadType] = useState("96");
   const [sourceMulticastInterface, setSourceMulticastInterface] = useState("");
   const [sourceNetworkInterface, setSourceNetworkInterface] = useState("");
+  const [sourceAudioPid, setSourceAudioPid] = useState("");
   const [sourceTcpControlEnabled, setSourceTcpControlEnabled] = useState(false);
   const [sourceInterfaceId, setSourceInterfaceId] = useState("");
   const [sourceAllowedAddress, setSourceAllowedAddress] = useState("");
@@ -645,13 +669,9 @@ function WorkspaceApp({
   const [destinationPayloadType, setDestinationPayloadType] = useState("96");
   const [destinationPacketTime, setDestinationPacketTime] = useState("");
   const [destinationNetworkInterface, setDestinationNetworkInterface] = useState("");
-  const [destinationLocation, setDestinationLocation] = useState("/var/lib/arc/hls/segment%05d.ts");
-  const [destinationIcecastHost, setDestinationIcecastHost] = useState("127.0.0.1");
-  const [destinationIcecastMount, setDestinationIcecastMount] = useState("/arc");
-  const [destinationIcecastUsername, setDestinationIcecastUsername] = useState("source");
-  const [destinationIcecastPassword, setDestinationIcecastPassword] = useState("");
-  const [destinationIcecastCodec, setDestinationIcecastCodec] =
-    useState<"aac" | "mp3" | "opus">("mp3");
+  const [destinationAudioCodec, setDestinationAudioCodec] = useState<MpegTsAudioCodec>("aac");
+  const [destinationAudioBitrate, setDestinationAudioBitrate] =
+    useState(String(DEFAULT_MPEG_TS_AUDIO_BITRATE_KBPS));
   const [destinationMode, setDestinationMode] =
     useState<"caller" | "listener">("caller");
   const [sourceId, setSourceId] = useState("");
@@ -843,6 +863,8 @@ function WorkspaceApp({
       setSourceGroupOffset("");
       setSourceName(record.friendlyName);
       setSourceKind(record.configuration.kind);
+      setSourceAudioPid("audioPid" in record.configuration && record.configuration.audioPid !== undefined
+        ? String(record.configuration.audioPid) : "");
       if (record.configuration.kind === "alsa_l16") {
         setSourceDevice(record.configuration.device);
       } else if (record.configuration.kind === "wasapi_l16") {
@@ -902,6 +924,10 @@ function WorkspaceApp({
     setDestinationName(record.friendlyName);
     setDestinationKind(record.configuration.kind);
     setDestinationPacketTime("");
+    setDestinationAudioCodec("audioCodec" in record.configuration ? record.configuration.audioCodec ?? "aac" : "aac");
+    setDestinationAudioBitrate(String("audioBitrateKbps" in record.configuration
+      ? record.configuration.audioBitrateKbps ?? DEFAULT_MPEG_TS_AUDIO_BITRATE_KBPS
+      : DEFAULT_MPEG_TS_AUDIO_BITRATE_KBPS));
     if (record.configuration.kind === "srt_mpeg_ts") {
       setDestinationAddress(record.configuration.host);
       setDestinationPort(String(record.configuration.port));
@@ -909,15 +935,6 @@ function WorkspaceApp({
     } else if (record.configuration.kind === "udp_mpeg_ts") {
       setDestinationAddress(record.configuration.address);
       setDestinationPort(String(record.configuration.port));
-    } else if (record.configuration.kind === "hls") {
-      setDestinationLocation(record.configuration.location);
-    } else if (record.configuration.kind === "icecast") {
-      setDestinationIcecastHost(record.configuration.host);
-      setDestinationPort(String(record.configuration.port));
-      setDestinationIcecastMount(record.configuration.mount);
-      setDestinationIcecastUsername(record.configuration.username);
-      setDestinationIcecastPassword(record.configuration.password);
-      setDestinationIcecastCodec(record.configuration.codec);
     } else if (record.configuration.kind === "alsa_l16" || record.configuration.kind === "wasapi_l16") {
       setDestinationDevice(record.configuration.device);
     } else {
@@ -953,6 +970,7 @@ function WorkspaceApp({
     setSourcePayloadType("96");
     setSourceMulticastInterface("");
     setSourceNetworkInterface("");
+    setSourceAudioPid("");
     setSourceTcpControlEnabled(false);
     setSourceInterfaceId("");
     setSourceAllowedAddress("");
@@ -980,6 +998,8 @@ function WorkspaceApp({
     setDestinationPayloadType("96");
     setDestinationPacketTime("");
     setDestinationNetworkInterface("");
+    setDestinationAudioCodec("aac");
+    setDestinationAudioBitrate(String(DEFAULT_MPEG_TS_AUDIO_BITRATE_KBPS));
     setDestinationMode("caller");
   }
 
@@ -1002,6 +1022,10 @@ function WorkspaceApp({
     if (sourceKind === "zephyr_connect_rtp" && !validZephyrAudioBuffer(sourceAudioBufferMs)) {
       return;
     }
+    if (isMpegTsSource(sourceKind) && !validMpegTsAudioPid(sourceAudioPid)) {
+      return;
+    }
+    const audioPid = sourceAudioPid.trim() === "" ? undefined : Number(sourceAudioPid);
     const profile: SourceMediaProfile = (() => {
       if (sourceKind === "alsa_l16") {
         return { kind: "alsa_l16", device: sourceDevice };
@@ -1010,7 +1034,13 @@ function WorkspaceApp({
         return { kind: "wasapi_l16", device: sourceDevice };
       }
       if (sourceKind === "udp_mpeg_ts") {
-        return { kind: "udp_mpeg_ts", bindAddress: sourceBindAddress, port: Number(sourcePort), networkInterface: sourceNetworkInterface || undefined };
+        return {
+          kind: "udp_mpeg_ts",
+          bindAddress: sourceBindAddress,
+          port: Number(sourcePort),
+          networkInterface: sourceNetworkInterface || undefined,
+          audioPid,
+        };
       }
       if (sourceKind === "hls") {
         return { kind: "hls", uri: sourceUri };
@@ -1025,6 +1055,7 @@ function WorkspaceApp({
           port: Number(sourcePort),
           mode: sourceMode,
           networkInterface: sourceNetworkInterface || undefined,
+          audioPid,
         };
       }
       if (sourceKind === "rtp_l16") {
@@ -1112,6 +1143,7 @@ function WorkspaceApp({
         bindAddress: sourceBindAddress,
         port: Number(sourcePort),
         networkInterface: sourceNetworkInterface || undefined,
+        audioPid,
       };
     })();
     if (editingSourceId) {
@@ -1127,6 +1159,11 @@ function WorkspaceApp({
 
   function submitDestination(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const isMpegTsDestination = destinationKind === "srt_mpeg_ts" || destinationKind === "udp_mpeg_ts";
+    if (isMpegTsDestination && !validMpegTsAudioBitrate(destinationAudioCodec, destinationAudioBitrate)) {
+      return;
+    }
+    const encoding = { audioCodec: destinationAudioCodec, audioBitrateKbps: Number(destinationAudioBitrate) };
     const profile: DestinationMediaProfile = (() => {
       if (destinationKind === "srt_mpeg_ts") {
         return {
@@ -1135,23 +1172,16 @@ function WorkspaceApp({
           port: Number(destinationPort),
           mode: destinationMode,
           networkInterface: destinationNetworkInterface || undefined,
+          ...encoding,
         };
       }
       if (destinationKind === "udp_mpeg_ts") {
-        return { kind: "udp_mpeg_ts", address: destinationAddress, port: Number(destinationPort), networkInterface: destinationNetworkInterface || undefined };
-      }
-      if (destinationKind === "hls") {
-        return { kind: "hls", location: destinationLocation };
-      }
-      if (destinationKind === "icecast") {
         return {
-          kind: "icecast",
-          host: destinationIcecastHost,
+          kind: "udp_mpeg_ts",
+          address: destinationAddress,
           port: Number(destinationPort),
-          mount: destinationIcecastMount,
-          username: destinationIcecastUsername,
-          password: destinationIcecastPassword,
-          codec: destinationIcecastCodec,
+          networkInterface: destinationNetworkInterface || undefined,
+          ...encoding,
         };
       }
       if (destinationKind === "alsa_l16") {
@@ -1485,6 +1515,8 @@ function WorkspaceApp({
                   onSourcePayloadTypeChange={setSourcePayloadType}
                   sourceMulticastInterface={sourceMulticastInterface}
                   onSourceMulticastInterfaceChange={setSourceMulticastInterface}
+                  sourceAudioPid={sourceAudioPid}
+                  onSourceAudioPidChange={setSourceAudioPid}
                   sourceTcpControlEnabled={sourceTcpControlEnabled}
                   onSourceTcpControlEnabledChange={setSourceTcpControlEnabled}
                   sourceInterfaceId={sourceInterfaceId}
@@ -1637,18 +1669,10 @@ function WorkspaceApp({
                   onDestinationPayloadTypeChange={setDestinationPayloadType}
                   destinationPacketTime={destinationPacketTime}
                   onDestinationPacketTimeChange={setDestinationPacketTime}
-                  destinationLocation={destinationLocation}
-                  onDestinationLocationChange={setDestinationLocation}
-                  destinationIcecastHost={destinationIcecastHost}
-                  onDestinationIcecastHostChange={setDestinationIcecastHost}
-                  destinationIcecastMount={destinationIcecastMount}
-                  onDestinationIcecastMountChange={setDestinationIcecastMount}
-                  destinationIcecastUsername={destinationIcecastUsername}
-                  onDestinationIcecastUsernameChange={setDestinationIcecastUsername}
-                  destinationIcecastPassword={destinationIcecastPassword}
-                  onDestinationIcecastPasswordChange={setDestinationIcecastPassword}
-                  destinationIcecastCodec={destinationIcecastCodec}
-                  onDestinationIcecastCodecChange={setDestinationIcecastCodec}
+                  destinationAudioCodec={destinationAudioCodec}
+                  onDestinationAudioCodecChange={setDestinationAudioCodec}
+                  destinationAudioBitrate={destinationAudioBitrate}
+                  onDestinationAudioBitrateChange={setDestinationAudioBitrate}
                   destinationMode={destinationMode}
                   onDestinationModeChange={setDestinationMode}
                   saving={
@@ -2493,6 +2517,8 @@ type ResourceWorkspaceProps =
       onSourcePayloadTypeChange: (value: string) => void;
       sourceMulticastInterface: string;
       onSourceMulticastInterfaceChange: (value: string) => void;
+      sourceAudioPid?: string;
+      onSourceAudioPidChange?: (value: string) => void;
       sourceTcpControlEnabled: boolean;
       onSourceTcpControlEnabledChange: (value: boolean) => void;
       sourceInterfaceId: string;
@@ -2556,18 +2582,10 @@ type ResourceWorkspaceProps =
       onDestinationPayloadTypeChange: (value: string) => void;
       destinationPacketTime: string;
       onDestinationPacketTimeChange: (value: string) => void;
-      destinationLocation: string;
-      onDestinationLocationChange: (value: string) => void;
-      destinationIcecastHost: string;
-      onDestinationIcecastHostChange: (value: string) => void;
-      destinationIcecastMount: string;
-      onDestinationIcecastMountChange: (value: string) => void;
-      destinationIcecastUsername: string;
-      onDestinationIcecastUsernameChange: (value: string) => void;
-      destinationIcecastPassword: string;
-      onDestinationIcecastPasswordChange: (value: string) => void;
-      destinationIcecastCodec: "aac" | "mp3" | "opus";
-      onDestinationIcecastCodecChange: (value: "aac" | "mp3" | "opus") => void;
+      destinationAudioCodec: MpegTsAudioCodec;
+      onDestinationAudioCodecChange: (value: MpegTsAudioCodec) => void;
+      destinationAudioBitrate: string;
+      onDestinationAudioBitrateChange: (value: string) => void;
       destinationMode: "caller" | "listener";
       onDestinationModeChange: (value: "caller" | "listener") => void;
       saving: boolean;
@@ -2940,6 +2958,14 @@ export function SourceFields(
               inputProps={{ maxLength: 255 }}
               helperText="Worker network interface used to join multicast, for example enp7s0. Blank preserves automatic interface selection." />
           )}
+          {isMpegTsSource(props.profileKind) && props.onSourceAudioPidChange && (
+            <TextField label="Audio PID (optional)" type="number" disabled={props.disabled}
+              value={props.sourceAudioPid ?? ""}
+              onChange={(event) => props.onSourceAudioPidChange?.(event.target.value)}
+              inputProps={{ min: 16, max: 8190, step: 1 }}
+              error={!validMpegTsAudioPid(props.sourceAudioPid ?? "")}
+              helperText="Decimal PID (16-8190) used when decoding to PCM outputs. Blank selects the first audio stream." />
+          )}
           {props.profileKind === "zephyr_connect_rtp" && (
             <>
               <TextField label="UDP audio buffer (ms)" type="number" disabled={props.disabled}
@@ -3138,43 +3164,27 @@ export function DestinationFields(
         <MenuItem value="rtp_l16">RTP L16</MenuItem>
         <MenuItem value="rtp_l24">RTP L24</MenuItem>
         <MenuItem value="udp_mpeg_ts">UDP MPEG-TS</MenuItem>
-        <MenuItem value="hls">HLS</MenuItem>
-        <MenuItem value="icecast">Icecast</MenuItem>
         <MenuItem value="alsa_l16">ALSA</MenuItem>
         <MenuItem value="wasapi_l16">WASAPI</MenuItem>
       </TextField>
-      {props.profileKind === "hls" && (
-        <TextField
-          label="HLS segment location"
-          helperText="Use one %05d or %d placeholder, ending in .ts. The worker directory must exist and be writable. Playlist: segment path + .m3u8."
-          disabled={props.disabled}
-          value={props.destinationLocation}
-          onChange={(event) => props.onDestinationLocationChange(event.target.value)}
-          required
-        />
-      )}
-      {props.profileKind === "icecast" && (
+      {(props.profileKind === "srt_mpeg_ts" || props.profileKind === "udp_mpeg_ts") && (
         <>
-          <TextField label="Icecast host" disabled={props.disabled}
-            value={props.destinationIcecastHost}
-            onChange={(event) => props.onDestinationIcecastHostChange(event.target.value)} required />
-          <TextField label="Mount" disabled={props.disabled}
-            value={props.destinationIcecastMount}
-            onChange={(event) => props.onDestinationIcecastMountChange(event.target.value)} required />
-          <TextField label="Username" disabled={props.disabled}
-            value={props.destinationIcecastUsername}
-            onChange={(event) => props.onDestinationIcecastUsernameChange(event.target.value)} required />
-          <TextField label="Password" type="password" disabled={props.disabled}
-            value={props.destinationIcecastPassword}
-            onChange={(event) => props.onDestinationIcecastPasswordChange(event.target.value)} required />
-          <TextField select label="Codec" disabled={props.disabled}
-            value={props.destinationIcecastCodec}
-            helperText="MP3 and Ogg/Opus publishing are supported. AAC publishing is not yet available."
-            onChange={(event) => props.onDestinationIcecastCodecChange(event.target.value as "aac" | "mp3" | "opus")}>
-            <MenuItem value="aac" disabled>AAC (not yet supported)</MenuItem>
+          <TextField select label="Audio codec" disabled={props.disabled}
+            value={props.destinationAudioCodec}
+            helperText="Used when ARC encodes PCM or decoded audio into MPEG-TS. MPEG-TS inputs pass through unchanged."
+            onChange={(event) => props.onDestinationAudioCodecChange(event.target.value as MpegTsAudioCodec)}>
+            <MenuItem value="aac">AAC-LC</MenuItem>
             <MenuItem value="mp3">MP3</MenuItem>
-            <MenuItem value="opus">Ogg/Opus</MenuItem>
           </TextField>
+          <TextField label="Audio bitrate (kbps)" type="number" disabled={props.disabled}
+            value={props.destinationAudioBitrate}
+            onChange={(event) => props.onDestinationAudioBitrateChange(event.target.value)}
+            inputProps={{ min: 32, max: 320, step: 1 }}
+            error={!validMpegTsAudioBitrate(props.destinationAudioCodec, props.destinationAudioBitrate)}
+            helperText={props.destinationAudioCodec === "mp3"
+              ? `MP3: ${MP3_BITRATES_KBPS.join(", ")}`
+              : "AAC: 32-320; default 128"}
+            required />
         </>
       )}
       {props.profileKind === "rtp_l24" && (
@@ -3229,7 +3239,7 @@ export function DestinationFields(
             inputProps={{ min: 1, max: 65535 }}
             required
           />
-          {props.profileKind !== "srt_mpeg_ts" ? (
+          {props.profileKind === "udp_mpeg_ts" ? null : props.profileKind !== "srt_mpeg_ts" ? (
             <TextField
               label="RTP payload type"
               disabled={props.disabled}

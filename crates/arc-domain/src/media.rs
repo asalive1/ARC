@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, net::IpAddr};
+use std::{collections::BTreeSet, error::Error, fmt, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
 use crate::zephyr::{AdtsProfile, ZephyrGpioProfile};
@@ -24,12 +24,16 @@ pub enum SourceMediaProfile {
         mode: SrtMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_interface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_pid: Option<u16>,
     },
     UdpMpegTs {
         bind_address: IpAddr,
         port: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_interface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_pid: Option<u16>,
     },
     Hls {
         uri: String,
@@ -42,6 +46,8 @@ pub enum SourceMediaProfile {
         port: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_interface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_pid: Option<u16>,
     },
     RtpL16 {
         bind_address: IpAddr,
@@ -136,23 +142,22 @@ pub enum DestinationMediaProfile {
         mode: SrtMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_interface: Option<String>,
+        /// Used only when a PCM input is encoded; MPEG-TS inputs pass through.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_codec: Option<MpegTsAudioCodec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_bitrate_kbps: Option<u32>,
     },
     UdpMpegTs {
         address: IpAddr,
         port: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_interface: Option<String>,
-    },
-    Hls {
-        location: String,
-    },
-    Icecast {
-        host: String,
-        port: u16,
-        mount: String,
-        username: String,
-        password: String,
-        codec: StreamingCodec,
+        /// Used only when a PCM input is encoded; MPEG-TS inputs pass through.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_codec: Option<MpegTsAudioCodec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_bitrate_kbps: Option<u32>,
     },
     AlsaL16 {
         device: String,
@@ -162,47 +167,276 @@ pub enum DestinationMediaProfile {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Audio codec used when a PCM input is encoded for an MPEG-TS output.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum StreamingCodec {
+pub enum MpegTsAudioCodec {
+    #[default]
     Aac,
     Mp3,
-    Opus,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaPath {
-    AlsaL16ToRtpL16,
-    AlsaL16ToRtpL24,
-    AlsaL16ToAlsaL16,
-    AlsaL16ToWasapiL16,
-    AlsaL16ToUdpMpegTs,
-    RtpL16ToRtpL16,
-    RtpL16ToRtpL24,
-    RtpL24ToRtpL16,
-    RtpL24ToRtpL24,
-    RtpMp2tToSrtMpegTs,
-    UdpMpegTsToUdpMpegTs,
-    UdpMpegTsToSrtMpegTs,
-    SrtMpegTsToUdpMpegTs,
-    SrtMpegTsToSrtMpegTs,
-    HlsToRtpL16,
-    HlsToRtpL24,
-    IcecastToRtpL16,
-    IcecastToRtpL24,
-    RtpL16ToHls,
-    RtpL24ToHls,
-    RtpL16ToIcecast,
-    RtpL24ToIcecast,
-    RtpL16ToAlsaL16,
-    RtpL24ToAlsaL16,
-    RtpL16ToWasapiL16,
-    RtpL24ToWasapiL16,
-    ZephyrConnectRtpToRtpL16,
-    ZephyrConnectRtpToRtpL24,
-    ZephyrConnectTcpToRtpL16,
-    ZephyrConnectTcpToRtpL24,
+impl MpegTsAudioCodec {
+    /// Worker codec capability required to encode this codec.
+    pub const fn encoder_capability(self) -> &'static str {
+        match self {
+            Self::Aac => "aac-lc-encode",
+            Self::Mp3 => "mp3-encode",
+        }
+    }
+}
+
+pub const DEFAULT_MPEG_TS_AUDIO_BITRATE_KBPS: u32 = 128;
+const MP3_BITRATES_KBPS: [u32; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+
+/// Internal media carried on a source's shared tee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediaFamily {
+    /// 48 kHz stereo linear PCM.
+    Pcm,
+    /// MPEG-TS bytes passed through without decoding.
+    MpegTs,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediaConversion {
+    PassThrough,
+    MpegTsDecode,
+    MpegTsEncode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SourceKind {
+    AlsaL16,
+    WasapiL16,
+    SrtMpegTs,
+    UdpMpegTs,
+    Hls,
+    Icecast,
+    RtpMp2t,
+    RtpL16,
+    RtpL24,
+    ZephyrConnectRtp,
+    ZephyrConnectTcp,
+}
+
+impl SourceKind {
+    pub const ALL: [Self; 11] = [
+        Self::AlsaL16,
+        Self::WasapiL16,
+        Self::SrtMpegTs,
+        Self::UdpMpegTs,
+        Self::Hls,
+        Self::Icecast,
+        Self::RtpMp2t,
+        Self::RtpL16,
+        Self::RtpL24,
+        Self::ZephyrConnectRtp,
+        Self::ZephyrConnectTcp,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlsaL16 => "alsa_l16",
+            Self::WasapiL16 => "wasapi_l16",
+            Self::SrtMpegTs => "srt_mpeg_ts",
+            Self::UdpMpegTs => "udp_mpeg_ts",
+            Self::Hls => "hls",
+            Self::Icecast => "icecast",
+            Self::RtpMp2t => "rtp_mp2t",
+            Self::RtpL16 => "rtp_l16",
+            Self::RtpL24 => "rtp_l24",
+            Self::ZephyrConnectRtp => "zephyr_connect_rtp",
+            Self::ZephyrConnectTcp => "zephyr_connect_tcp",
+        }
+    }
+
+    pub const fn family(self) -> MediaFamily {
+        match self {
+            Self::SrtMpegTs | Self::UdpMpegTs | Self::RtpMp2t => MediaFamily::MpegTs,
+            _ => MediaFamily::Pcm,
+        }
+    }
+
+    const fn platform(self) -> Option<Platform> {
+        match self {
+            Self::AlsaL16 => Some(Platform::Linux),
+            Self::WasapiL16 => Some(Platform::Windows),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum DestinationKind {
+    RtpL16,
+    RtpL24,
+    SrtMpegTs,
+    UdpMpegTs,
+    AlsaL16,
+    WasapiL16,
+}
+
+impl DestinationKind {
+    pub const ALL: [Self; 6] = [
+        Self::RtpL16,
+        Self::RtpL24,
+        Self::SrtMpegTs,
+        Self::UdpMpegTs,
+        Self::AlsaL16,
+        Self::WasapiL16,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RtpL16 => "rtp_l16",
+            Self::RtpL24 => "rtp_l24",
+            Self::SrtMpegTs => "srt_mpeg_ts",
+            Self::UdpMpegTs => "udp_mpeg_ts",
+            Self::AlsaL16 => "alsa_l16",
+            Self::WasapiL16 => "wasapi_l16",
+        }
+    }
+
+    pub const fn accepts(self) -> MediaFamily {
+        match self {
+            Self::SrtMpegTs | Self::UdpMpegTs => MediaFamily::MpegTs,
+            _ => MediaFamily::Pcm,
+        }
+    }
+
+    const fn platform(self) -> Option<Platform> {
+        match self {
+            Self::AlsaL16 => Some(Platform::Linux),
+            Self::WasapiL16 => Some(Platform::Windows),
+            _ => None,
+        }
+    }
+}
+
+/// A planned route: source stage -> optional conversion -> destination stage.
+///
+/// The identifier `<source>_to_<destination>` is stored in assignments and
+/// advertised in worker capabilities, so it must remain stable.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MediaPath {
+    pub source: SourceKind,
+    pub destination: DestinationKind,
+}
+
+/// Paths implemented before Phase 6 keep their names, graphs and requirements.
+#[allow(non_upper_case_globals)]
+impl MediaPath {
+    pub const AlsaL16ToRtpL16: Self = Self::new(SourceKind::AlsaL16, DestinationKind::RtpL16);
+    pub const AlsaL16ToRtpL24: Self = Self::new(SourceKind::AlsaL16, DestinationKind::RtpL24);
+    pub const AlsaL16ToAlsaL16: Self = Self::new(SourceKind::AlsaL16, DestinationKind::AlsaL16);
+    pub const RtpL16ToRtpL16: Self = Self::new(SourceKind::RtpL16, DestinationKind::RtpL16);
+    pub const RtpL16ToRtpL24: Self = Self::new(SourceKind::RtpL16, DestinationKind::RtpL24);
+    pub const RtpL24ToRtpL16: Self = Self::new(SourceKind::RtpL24, DestinationKind::RtpL16);
+    pub const RtpL24ToRtpL24: Self = Self::new(SourceKind::RtpL24, DestinationKind::RtpL24);
+    pub const RtpMp2tToSrtMpegTs: Self = Self::new(SourceKind::RtpMp2t, DestinationKind::SrtMpegTs);
+    pub const UdpMpegTsToUdpMpegTs: Self = Self::new(SourceKind::UdpMpegTs, DestinationKind::UdpMpegTs);
+    pub const UdpMpegTsToSrtMpegTs: Self = Self::new(SourceKind::UdpMpegTs, DestinationKind::SrtMpegTs);
+    pub const SrtMpegTsToUdpMpegTs: Self = Self::new(SourceKind::SrtMpegTs, DestinationKind::UdpMpegTs);
+    pub const SrtMpegTsToSrtMpegTs: Self = Self::new(SourceKind::SrtMpegTs, DestinationKind::SrtMpegTs);
+    pub const HlsToRtpL16: Self = Self::new(SourceKind::Hls, DestinationKind::RtpL16);
+    pub const HlsToRtpL24: Self = Self::new(SourceKind::Hls, DestinationKind::RtpL24);
+    pub const IcecastToRtpL16: Self = Self::new(SourceKind::Icecast, DestinationKind::RtpL16);
+    pub const IcecastToRtpL24: Self = Self::new(SourceKind::Icecast, DestinationKind::RtpL24);
+    pub const RtpL16ToAlsaL16: Self = Self::new(SourceKind::RtpL16, DestinationKind::AlsaL16);
+    pub const RtpL24ToAlsaL16: Self = Self::new(SourceKind::RtpL24, DestinationKind::AlsaL16);
+    pub const RtpL16ToWasapiL16: Self = Self::new(SourceKind::RtpL16, DestinationKind::WasapiL16);
+    pub const RtpL24ToWasapiL16: Self = Self::new(SourceKind::RtpL24, DestinationKind::WasapiL16);
+    pub const ZephyrConnectRtpToRtpL16: Self = Self::new(SourceKind::ZephyrConnectRtp, DestinationKind::RtpL16);
+    pub const ZephyrConnectRtpToRtpL24: Self = Self::new(SourceKind::ZephyrConnectRtp, DestinationKind::RtpL24);
+    pub const ZephyrConnectTcpToRtpL16: Self = Self::new(SourceKind::ZephyrConnectTcp, DestinationKind::RtpL16);
+    pub const ZephyrConnectTcpToRtpL24: Self = Self::new(SourceKind::ZephyrConnectTcp, DestinationKind::RtpL24);
+
+    pub const LEGACY: [Self; 24] = [
+        Self::AlsaL16ToRtpL16,
+        Self::AlsaL16ToRtpL24,
+        Self::AlsaL16ToAlsaL16,
+        Self::RtpL16ToRtpL16,
+        Self::RtpL16ToRtpL24,
+        Self::RtpL24ToRtpL16,
+        Self::RtpL24ToRtpL24,
+        Self::RtpMp2tToSrtMpegTs,
+        Self::UdpMpegTsToUdpMpegTs,
+        Self::UdpMpegTsToSrtMpegTs,
+        Self::SrtMpegTsToUdpMpegTs,
+        Self::SrtMpegTsToSrtMpegTs,
+        Self::HlsToRtpL16,
+        Self::HlsToRtpL24,
+        Self::IcecastToRtpL16,
+        Self::IcecastToRtpL24,
+        Self::RtpL16ToAlsaL16,
+        Self::RtpL24ToAlsaL16,
+        Self::RtpL16ToWasapiL16,
+        Self::RtpL24ToWasapiL16,
+        Self::ZephyrConnectRtpToRtpL16,
+        Self::ZephyrConnectRtpToRtpL24,
+        Self::ZephyrConnectTcpToRtpL16,
+        Self::ZephyrConnectTcpToRtpL24,
+    ];
+}
+
+impl MediaPath {
+    pub const fn new(source: SourceKind, destination: DestinationKind) -> Self {
+        Self { source, destination }
+    }
+
+    pub fn id(self) -> String {
+        format!("{}_to_{}", self.source.as_str(), self.destination.as_str())
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        SourceKind::ALL.into_iter().find_map(|source| {
+            let destination = value.strip_prefix(source.as_str())?.strip_prefix("_to_")?;
+            DestinationKind::ALL.into_iter()
+                .find(|kind| kind.as_str() == destination)
+                .map(|destination| Self::new(source, destination))
+        })
+    }
+
+    pub fn is_legacy(self) -> bool {
+        Self::LEGACY.contains(&self)
+    }
+
+    /// ALSA is Linux-only and WASAPI is Windows-only, so one worker cannot host both.
+    pub fn requires_two_workers(self) -> bool {
+        matches!(
+            (self.source.platform(), self.destination.platform()),
+            (Some(source), Some(destination)) if source != destination
+        )
+    }
+
+    pub const fn conversion(self) -> MediaConversion {
+        match (self.source.family(), self.destination.accepts()) {
+            (MediaFamily::MpegTs, MediaFamily::Pcm) => MediaConversion::MpegTsDecode,
+            (MediaFamily::Pcm, MediaFamily::MpegTs) => MediaConversion::MpegTsEncode,
+            _ => MediaConversion::PassThrough,
+        }
+    }
+}
+
+impl fmt::Display for MediaPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}_to_{}", self.source.as_str(), self.destination.as_str())
+    }
+}
+
+impl Serialize for MediaPath {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for MediaPath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown media path {value:?}")))
+    }
 }
 
 impl SourceMediaProfile {
@@ -217,20 +451,34 @@ impl SourceMediaProfile {
         }
     }
 
-    pub const fn adapter_id(&self) -> &'static str {
+    /// Optional MPEG-TS elementary-stream PID decoded for PCM outputs.
+    pub fn audio_pid(&self) -> Option<u16> {
         match self {
-            Self::AlsaL16 { .. } => "alsa_l16",
-            Self::WasapiL16 { .. } => "wasapi_l16",
-            Self::SrtMpegTs { .. } => "srt_mpeg_ts",
-            Self::UdpMpegTs { .. } => "udp_mpeg_ts",
-            Self::Hls { .. } => "hls",
-            Self::Icecast { .. } => "icecast",
-            Self::RtpMp2t { .. } => "rtp_mp2t",
-            Self::RtpL16 { .. } => "rtp_l16",
-            Self::RtpL24 { .. } => "rtp_l24",
-            Self::ZephyrConnectRtp { .. } => "zephyr_connect_rtp",
-            Self::ZephyrConnectTcp { .. } => "zephyr_connect_tcp",
+            Self::SrtMpegTs { audio_pid, .. }
+            | Self::UdpMpegTs { audio_pid, .. }
+            | Self::RtpMp2t { audio_pid, .. } => *audio_pid,
+            _ => None,
         }
+    }
+
+    pub const fn kind(&self) -> SourceKind {
+        match self {
+            Self::AlsaL16 { .. } => SourceKind::AlsaL16,
+            Self::WasapiL16 { .. } => SourceKind::WasapiL16,
+            Self::SrtMpegTs { .. } => SourceKind::SrtMpegTs,
+            Self::UdpMpegTs { .. } => SourceKind::UdpMpegTs,
+            Self::Hls { .. } => SourceKind::Hls,
+            Self::Icecast { .. } => SourceKind::Icecast,
+            Self::RtpMp2t { .. } => SourceKind::RtpMp2t,
+            Self::RtpL16 { .. } => SourceKind::RtpL16,
+            Self::RtpL24 { .. } => SourceKind::RtpL24,
+            Self::ZephyrConnectRtp { .. } => SourceKind::ZephyrConnectRtp,
+            Self::ZephyrConnectTcp { .. } => SourceKind::ZephyrConnectTcp,
+        }
+    }
+
+    pub const fn adapter_id(&self) -> &'static str {
+        self.kind().as_str()
     }
 }
 
@@ -245,54 +493,31 @@ impl DestinationMediaProfile {
         }
     }
 
-    pub const fn adapter_id(&self) -> &'static str {
+    /// Codec and bitrate used when a PCM input is encoded for this MPEG-TS output.
+    pub fn mpeg_ts_audio_encoding(&self) -> Option<(MpegTsAudioCodec, u32)> {
         match self {
-            Self::RtpL16 { .. } => "rtp_l16",
-            Self::RtpL24 { .. } => "rtp_l24",
-            Self::SrtMpegTs { .. } => "srt_mpeg_ts",
-            Self::UdpMpegTs { .. } => "udp_mpeg_ts",
-            Self::Hls { .. } => "hls",
-            Self::Icecast { .. } => "icecast",
-            Self::AlsaL16 { .. } => "alsa_l16",
-            Self::WasapiL16 { .. } => "wasapi_l16",
+            Self::SrtMpegTs { audio_codec, audio_bitrate_kbps, .. }
+            | Self::UdpMpegTs { audio_codec, audio_bitrate_kbps, .. } => Some((
+                audio_codec.unwrap_or_default(),
+                audio_bitrate_kbps.unwrap_or(DEFAULT_MPEG_TS_AUDIO_BITRATE_KBPS),
+            )),
+            _ => None,
         }
     }
-}
 
-impl MediaPath {
-    pub const fn as_str(self) -> &'static str {
+    pub const fn kind(&self) -> DestinationKind {
         match self {
-            Self::AlsaL16ToRtpL16 => "alsa_l16_to_rtp_l16",
-            Self::AlsaL16ToRtpL24 => "alsa_l16_to_rtp_l24",
-            Self::AlsaL16ToAlsaL16 => "alsa_l16_to_alsa_l16",
-            Self::AlsaL16ToWasapiL16 => "alsa_l16_to_wasapi_l16",
-            Self::AlsaL16ToUdpMpegTs => "alsa_l16_to_udp_mpeg_ts",
-            Self::RtpL16ToRtpL16 => "rtp_l16_to_rtp_l16",
-            Self::RtpL16ToRtpL24 => "rtp_l16_to_rtp_l24",
-            Self::RtpL24ToRtpL16 => "rtp_l24_to_rtp_l16",
-            Self::RtpL24ToRtpL24 => "rtp_l24_to_rtp_l24",
-            Self::RtpMp2tToSrtMpegTs => "rtp_mp2t_to_srt_mpeg_ts",
-            Self::UdpMpegTsToUdpMpegTs => "udp_mpeg_ts_to_udp_mpeg_ts",
-            Self::UdpMpegTsToSrtMpegTs => "udp_mpeg_ts_to_srt_mpeg_ts",
-            Self::SrtMpegTsToUdpMpegTs => "srt_mpeg_ts_to_udp_mpeg_ts",
-            Self::SrtMpegTsToSrtMpegTs => "srt_mpeg_ts_to_srt_mpeg_ts",
-            Self::HlsToRtpL16 => "hls_to_rtp_l16",
-            Self::HlsToRtpL24 => "hls_to_rtp_l24",
-            Self::IcecastToRtpL16 => "icecast_to_rtp_l16",
-            Self::IcecastToRtpL24 => "icecast_to_rtp_l24",
-            Self::RtpL16ToHls => "rtp_l16_to_hls",
-            Self::RtpL24ToHls => "rtp_l24_to_hls",
-            Self::RtpL16ToIcecast => "rtp_l16_to_icecast",
-            Self::RtpL24ToIcecast => "rtp_l24_to_icecast",
-            Self::RtpL16ToAlsaL16 => "rtp_l16_to_alsa_l16",
-            Self::RtpL24ToAlsaL16 => "rtp_l24_to_alsa_l16",
-            Self::RtpL16ToWasapiL16 => "rtp_l16_to_wasapi_l16",
-            Self::RtpL24ToWasapiL16 => "rtp_l24_to_wasapi_l16",
-            Self::ZephyrConnectRtpToRtpL16 => "zephyr_connect_rtp_to_rtp_l16",
-            Self::ZephyrConnectRtpToRtpL24 => "zephyr_connect_rtp_to_rtp_l24",
-            Self::ZephyrConnectTcpToRtpL16 => "zephyr_connect_tcp_to_rtp_l16",
-            Self::ZephyrConnectTcpToRtpL24 => "zephyr_connect_tcp_to_rtp_l24",
+            Self::RtpL16 { .. } => DestinationKind::RtpL16,
+            Self::RtpL24 { .. } => DestinationKind::RtpL24,
+            Self::SrtMpegTs { .. } => DestinationKind::SrtMpegTs,
+            Self::UdpMpegTs { .. } => DestinationKind::UdpMpegTs,
+            Self::AlsaL16 { .. } => DestinationKind::AlsaL16,
+            Self::WasapiL16 { .. } => DestinationKind::WasapiL16,
         }
+    }
+
+    pub const fn adapter_id(&self) -> &'static str {
+        self.kind().as_str()
     }
 }
 
@@ -301,13 +526,13 @@ pub enum MediaProfileError {
     InvalidAlsaDevice,
     InvalidWasapiDevice,
     InvalidHost,
-    IcecastAacUnavailable,
     InvalidPort,
     InvalidRtpPayloadType,
     InvalidRtpPacketTime,
     InvalidMulticastInterface,
-    InvalidHlsLocation,
-    UnsupportedConversion,
+    InvalidMpegTsAudioPid,
+    InvalidMpegTsAudioBitrate,
+    CrossWorkerRouteUnsupported,
     InvalidZephyrProfile,
 }
 
@@ -317,15 +542,15 @@ impl fmt::Display for MediaProfileError {
             Self::InvalidAlsaDevice => "ALSA device must not be empty",
             Self::InvalidWasapiDevice => "WASAPI endpoint ID must not be empty",
             Self::InvalidHost => "SRT host must not be empty or contain whitespace",
-            Self::IcecastAacUnavailable => "AAC Icecast publishing is not supported yet; choose MP3 or Ogg/Opus",
             Self::InvalidPort => "media endpoint port must be nonzero",
             Self::InvalidRtpPayloadType => {
                 "RTP audio payload type must be in the dynamic range 96..=127"
             }
             Self::InvalidRtpPacketTime => "RTP packet time must be 125 to 4000 microseconds in steps of 125",
             Self::InvalidMulticastInterface => "interface names must be nonempty, at most 255 bytes, without control characters or commas; legacy and selected interfaces must match",
-            Self::InvalidHlsLocation => "HLS segment location must end in .ts and contain exactly one %05d or %d segment number placeholder",
-            Self::UnsupportedConversion => "media conversion is not supported by Phase 1",
+            Self::InvalidMpegTsAudioPid => "MPEG-TS audio PID must be 16 to 8190",
+            Self::InvalidMpegTsAudioBitrate => "MPEG-TS audio bitrate must be 32 to 320 kb/s; MP3 also requires a standard MPEG-1 Layer III bitrate",
+            Self::CrossWorkerRouteUnsupported => "ALSA and WASAPI endpoints run on different workers; route through an RTP output and an RTP input instead",
             Self::InvalidZephyrProfile => "Zephyr Connect profile is invalid",
         };
         formatter.write_str(message)
@@ -340,75 +565,11 @@ pub fn plan_media_path(
 ) -> Result<MediaPath, MediaProfileError> {
     validate_source_profile(source)?;
     validate_destination_profile(destination)?;
-
-    match (source, destination) {
-        (SourceMediaProfile::AlsaL16 { .. }, DestinationMediaProfile::RtpL16 { .. }) => {
-            Ok(MediaPath::AlsaL16ToRtpL16)
-        }
-        (SourceMediaProfile::AlsaL16 { .. }, DestinationMediaProfile::RtpL24 { .. }) =>
-            Ok(MediaPath::AlsaL16ToRtpL24),
-        (SourceMediaProfile::AlsaL16 { .. }, DestinationMediaProfile::AlsaL16 { .. }) =>
-            Ok(MediaPath::AlsaL16ToAlsaL16),
-        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::RtpL16 { .. }) => {
-            Ok(MediaPath::RtpL16ToRtpL16)
-        }
-        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::RtpL24 { .. }) =>
-            Ok(MediaPath::RtpL16ToRtpL24),
-        (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::RtpL16 { .. }) =>
-            Ok(MediaPath::RtpL24ToRtpL16),
-        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::Hls { .. }) =>
-            Ok(MediaPath::RtpL16ToHls),
-        (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::Hls { .. }) =>
-            Ok(MediaPath::RtpL24ToHls),
-        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::Icecast { .. }) =>
-            Ok(MediaPath::RtpL16ToIcecast),
-        (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::Icecast { .. }) =>
-            Ok(MediaPath::RtpL24ToIcecast),
-        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::AlsaL16 { .. }) =>
-            Ok(MediaPath::RtpL16ToAlsaL16),
-        (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::AlsaL16 { .. }) =>
-            Ok(MediaPath::RtpL24ToAlsaL16),
-        (SourceMediaProfile::RtpL16 { .. }, DestinationMediaProfile::WasapiL16 { .. }) =>
-            Ok(MediaPath::RtpL16ToWasapiL16),
-        (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::WasapiL16 { .. }) =>
-            Ok(MediaPath::RtpL24ToWasapiL16),
-        (SourceMediaProfile::RtpL24 { .. }, DestinationMediaProfile::RtpL24 { .. }) => {
-            Ok(MediaPath::RtpL24ToRtpL24)
-        }
-        (SourceMediaProfile::UdpMpegTs { .. }, DestinationMediaProfile::UdpMpegTs { .. }) =>
-            Ok(MediaPath::UdpMpegTsToUdpMpegTs),
-        (SourceMediaProfile::UdpMpegTs { .. }, DestinationMediaProfile::SrtMpegTs { .. }) =>
-            Ok(MediaPath::UdpMpegTsToSrtMpegTs),
-        (SourceMediaProfile::SrtMpegTs { .. }, DestinationMediaProfile::UdpMpegTs { .. }) =>
-            Ok(MediaPath::SrtMpegTsToUdpMpegTs),
-        (SourceMediaProfile::RtpMp2t { .. }, DestinationMediaProfile::SrtMpegTs { .. }) => {
-            Ok(MediaPath::RtpMp2tToSrtMpegTs)
-        }
-        (SourceMediaProfile::SrtMpegTs { .. }, DestinationMediaProfile::SrtMpegTs { .. }) => {
-            Ok(MediaPath::SrtMpegTsToSrtMpegTs)
-        }
-        (SourceMediaProfile::Hls { .. }, DestinationMediaProfile::RtpL16 { .. }) =>
-            Ok(MediaPath::HlsToRtpL16),
-        (SourceMediaProfile::Hls { .. }, DestinationMediaProfile::RtpL24 { .. }) =>
-            Ok(MediaPath::HlsToRtpL24),
-        (SourceMediaProfile::Icecast { .. }, DestinationMediaProfile::RtpL16 { .. }) =>
-            Ok(MediaPath::IcecastToRtpL16),
-        (SourceMediaProfile::Icecast { .. }, DestinationMediaProfile::RtpL24 { .. }) =>
-            Ok(MediaPath::IcecastToRtpL24),
-        (
-            SourceMediaProfile::ZephyrConnectRtp { .. },
-            DestinationMediaProfile::RtpL16 { .. },
-        ) => Ok(MediaPath::ZephyrConnectRtpToRtpL16),
-        (SourceMediaProfile::ZephyrConnectRtp { .. }, DestinationMediaProfile::RtpL24 { .. }) =>
-            Ok(MediaPath::ZephyrConnectRtpToRtpL24),
-        (
-            SourceMediaProfile::ZephyrConnectTcp { .. },
-            DestinationMediaProfile::RtpL16 { .. },
-        ) => Ok(MediaPath::ZephyrConnectTcpToRtpL16),
-        (SourceMediaProfile::ZephyrConnectTcp { .. }, DestinationMediaProfile::RtpL24 { .. }) =>
-            Ok(MediaPath::ZephyrConnectTcpToRtpL24),
-        _ => Err(MediaProfileError::UnsupportedConversion),
+    let path = MediaPath::new(source.kind(), destination.kind());
+    if path.requires_two_workers() {
+        return Err(MediaProfileError::CrossWorkerRouteUnsupported);
     }
+    Ok(path)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -420,12 +581,21 @@ pub struct PipelineEstimate {
     pub egress_payload_bits_per_second: Option<u64>,
 }
 
+type PathRequirements = (
+    Option<Platform>,
+    BTreeSet<String>,
+    Option<u64>,
+    Option<u64>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+);
+
 pub fn estimate_pipeline_requirements(
     source: &SourceMediaProfile,
     destination: &DestinationMediaProfile,
 ) -> Result<PipelineEstimate, MediaProfileError> {
     let media_path = plan_media_path(source, destination)?;
-    let (platform, audio_backends, ingress, egress, codecs, signal_parsers) =
+    let (platform, audio_backends, ingress, egress, codecs, signal_parsers): PathRequirements =
         match media_path {
         MediaPath::AlsaL16ToRtpL16 | MediaPath::AlsaL16ToRtpL24 => (
             Some(Platform::Linux),
@@ -443,8 +613,6 @@ pub fn estimate_pipeline_requirements(
             Default::default(),
             Default::default(),
         ),
-        MediaPath::AlsaL16ToWasapiL16 | MediaPath::AlsaL16ToUdpMpegTs =>
-            return Err(MediaProfileError::UnsupportedConversion),
         MediaPath::RtpL16ToWasapiL16 | MediaPath::RtpL24ToWasapiL16 => (
             Some(Platform::Windows),
             ["wasapi".to_owned()].into_iter().collect(),
@@ -493,26 +661,7 @@ pub fn estimate_pipeline_requirements(
             ["aac-lc".to_owned(), "mp3".to_owned(), "opus".to_owned()].into_iter().collect(),
             Default::default(),
         ),
-        MediaPath::RtpL16ToHls | MediaPath::RtpL24ToHls => (
-            None,
-            Default::default(),
-            None,
-            None,
-            ["aac-lc-encode".to_owned()].into_iter().collect(),
-            Default::default(),
-        ),
-        MediaPath::RtpL16ToIcecast | MediaPath::RtpL24ToIcecast => (
-            None,
-            Default::default(),
-            None,
-            None,
-            [match destination {
-                DestinationMediaProfile::Icecast { codec: StreamingCodec::Mp3, .. } => "mp3-encode",
-                DestinationMediaProfile::Icecast { codec: StreamingCodec::Opus, .. } => "opus-encode",
-                _ => return Err(MediaProfileError::IcecastAacUnavailable),
-            }.to_owned()].into_iter().collect(),
-            Default::default(),
-        ),
+        _ => composed_path_requirements(media_path, destination),
     };
     Ok(PipelineEstimate {
         media_path,
@@ -524,15 +673,16 @@ pub fn estimate_pipeline_requirements(
             codecs,
             signal_parsers,
             media_paths: {
-                let mut required = std::collections::BTreeSet::new();
-                if matches!(media_path,
+                let mut required = BTreeSet::new();
+                // Pre-Phase 6 workers advertise only the L24 paths below; every
+                // composed path is gated on its own identifier.
+                if !media_path.is_legacy() || matches!(media_path,
                     MediaPath::RtpL24ToWasapiL16 | MediaPath::AlsaL16ToRtpL24
                     | MediaPath::RtpL16ToRtpL24 | MediaPath::RtpL24ToRtpL16
-                    | MediaPath::RtpL24ToAlsaL16 | MediaPath::RtpL24ToHls
-                    | MediaPath::RtpL24ToIcecast | MediaPath::HlsToRtpL24
+                    | MediaPath::RtpL24ToAlsaL16 | MediaPath::HlsToRtpL24
                     | MediaPath::IcecastToRtpL24 | MediaPath::ZephyrConnectRtpToRtpL24
                     | MediaPath::ZephyrConnectTcpToRtpL24) {
-                    required.insert(media_path.as_str().to_owned());
+                    required.insert(media_path.id());
                 }
                 match destination {
                     DestinationMediaProfile::RtpL16 { packet_time_us: Some(_), .. } => {
@@ -558,9 +708,52 @@ pub fn estimate_pipeline_requirements(
     })
 }
 
+fn composed_path_requirements(
+    media_path: MediaPath,
+    destination: &DestinationMediaProfile,
+) -> PathRequirements {
+    let platform = media_path.source.platform().or(media_path.destination.platform());
+    let mut audio_backends = BTreeSet::new();
+    if media_path.source == SourceKind::AlsaL16 || media_path.destination == DestinationKind::AlsaL16 {
+        audio_backends.insert("alsa".to_owned());
+    }
+    if media_path.source == SourceKind::WasapiL16 || media_path.destination == DestinationKind::WasapiL16 {
+        audio_backends.insert("wasapi".to_owned());
+    }
+    let mut codecs = BTreeSet::new();
+    match media_path.source {
+        SourceKind::Hls | SourceKind::Icecast => {
+            codecs.extend(["aac-lc", "mp3", "opus"].map(str::to_owned));
+        }
+        SourceKind::ZephyrConnectRtp | SourceKind::ZephyrConnectTcp => {
+            codecs.insert("aac-lc".to_owned());
+        }
+        _ => {}
+    }
+    let encoding = (media_path.conversion() == MediaConversion::MpegTsEncode)
+        .then(|| destination.mpeg_ts_audio_encoding())
+        .flatten();
+    if let Some((codec, _)) = encoding {
+        codecs.insert(codec.encoder_capability().to_owned());
+    }
+    let egress = match media_path.destination {
+        DestinationKind::RtpL16 => Some(48_000 * 2 * 16),
+        DestinationKind::RtpL24 => Some(48_000 * 2 * 24),
+        _ => encoding.map(|(_, bitrate_kbps)| u64::from(bitrate_kbps) * 1_000),
+    };
+    let mut signal_parsers = BTreeSet::new();
+    if media_path.source == SourceKind::ZephyrConnectRtp {
+        signal_parsers.insert("zephyr_gpio".to_owned());
+    }
+    (platform, audio_backends, None, egress, codecs, signal_parsers)
+}
+
 pub fn validate_source_profile(source: &SourceMediaProfile) -> Result<(), MediaProfileError> {
     if source.network_interface().is_some_and(|interface| !valid_interface_name(interface)) {
         return Err(MediaProfileError::InvalidMulticastInterface);
+    }
+    if source.audio_pid().is_some_and(|pid| !(0x10..=0x1ffe).contains(&pid)) {
+        return Err(MediaProfileError::InvalidMpegTsAudioPid);
     }
     if let SourceMediaProfile::RtpL24 {
         multicast_interface: Some(legacy),
@@ -717,8 +910,7 @@ pub fn validate_destination_profile(
         DestinationMediaProfile::RtpL16 { port: 0, .. }
         | DestinationMediaProfile::RtpL24 { port: 0, .. }
         | DestinationMediaProfile::SrtMpegTs { port: 0, .. }
-        | DestinationMediaProfile::UdpMpegTs { port: 0, .. }
-        | DestinationMediaProfile::Icecast { port: 0, .. } => Err(MediaProfileError::InvalidPort),
+        | DestinationMediaProfile::UdpMpegTs { port: 0, .. } => Err(MediaProfileError::InvalidPort),
         DestinationMediaProfile::RtpL16 { payload_type, .. }
         | DestinationMediaProfile::RtpL24 { payload_type, .. }
             if !(96..=127).contains(payload_type) =>
@@ -736,28 +928,13 @@ pub fn validate_destination_profile(
         {
             Err(MediaProfileError::InvalidHost)
         }
-        DestinationMediaProfile::Hls { location } => {
-            let numbered = location.split_once("%05d").or_else(|| location.split_once("%d"));
-            if !location.ends_with(".ts")
-                || location.chars().any(char::is_control)
-                || !numbered.is_some_and(|(before, after)| {
-                    !before.contains('%') && !after.contains('%')
-                        && !after.contains(['/', '\\'])
-                })
-            {
-                Err(MediaProfileError::InvalidHlsLocation)
-            } else {
-                Ok(())
-            }
+        DestinationMediaProfile::SrtMpegTs { audio_codec, audio_bitrate_kbps: Some(bitrate), .. }
+        | DestinationMediaProfile::UdpMpegTs { audio_codec, audio_bitrate_kbps: Some(bitrate), .. }
+            if !(32..=320).contains(bitrate)
+                || (*audio_codec == Some(MpegTsAudioCodec::Mp3) && !MP3_BITRATES_KBPS.contains(bitrate)) =>
+        {
+            Err(MediaProfileError::InvalidMpegTsAudioBitrate)
         }
-        DestinationMediaProfile::Icecast { codec: StreamingCodec::Aac, .. } =>
-            Err(MediaProfileError::IcecastAacUnavailable),
-        DestinationMediaProfile::Icecast { host, mount, username, password, .. } if
-            host.trim().is_empty()
-                || mount.trim().is_empty()
-                || username.trim().is_empty()
-                || password.is_empty() =>
-            Err(MediaProfileError::InvalidHost),
         DestinationMediaProfile::AlsaL16 { device } if device.trim().is_empty() =>
             Err(MediaProfileError::InvalidAlsaDevice),
         DestinationMediaProfile::WasapiL16 { device } if device.trim().is_empty() =>
@@ -769,7 +946,6 @@ pub fn validate_destination_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StreamingCodec;
     use crate::zephyr::ZephyrTimingMode;
 
     #[test]
@@ -821,69 +997,19 @@ mod tests {
     }
 
     #[test]
-    fn icecast_output_requires_only_the_selected_encoder_and_rejects_aac() {
-        let source = SourceMediaProfile::RtpL16 {
-            bind_address: IpAddr::from([127, 0, 0, 1]), port: 5004, payload_type: 96,
-            network_interface: None,
-        };
-        for (codec, expected) in [(StreamingCodec::Mp3, "mp3-encode"), (StreamingCodec::Opus, "opus-encode")] {
-            let destination = DestinationMediaProfile::Icecast {
-                host: "127.0.0.1".to_owned(), port: 8000, mount: "/radio".to_owned(),
-                username: "source".to_owned(), password: "example".to_owned(), codec,
-            };
-            let estimate = estimate_pipeline_requirements(&source, &destination).unwrap();
-            assert_eq!(estimate.requirements.codecs, [expected.to_owned()].into_iter().collect());
-            assert_eq!(estimate.requirements.egress_bits_per_second, None);
-        }
-        let unavailable = DestinationMediaProfile::Icecast {
-            host: "127.0.0.1".to_owned(), port: 8000, mount: "/radio".to_owned(),
-            username: "source".to_owned(), password: "example".to_owned(), codec: StreamingCodec::Aac,
-        };
-        assert_eq!(estimate_pipeline_requirements(&source, &unavailable), Err(MediaProfileError::IcecastAacUnavailable));
-    }
-
-    #[test]
-    fn hls_output_requires_numbered_segments_and_only_an_aac_encoder() {
-        let source = SourceMediaProfile::RtpL16 {
-            bind_address: IpAddr::from([127, 0, 0, 1]),
-            port: 5004,
-            payload_type: 96,
-            network_interface: None,
-        };
-        for (location, valid) in [
-            ("/tmp/channel/segment%05d.ts", true),
-            ("segment%d.ts", true),
-            ("/tmp/hls", false),
-            ("segment.ts", false),
-            ("segment%s.ts", false),
-            ("%d-%05d.ts", false),
-            ("%05d/segment.ts", false),
-            ("segment%05d.ts\n", false),
-        ] {
-            let destination = DestinationMediaProfile::Hls { location: location.to_owned() };
-            assert_eq!(validate_destination_profile(&destination).is_ok(), valid, "{location}");
-            if valid {
-                let requirements = estimate_pipeline_requirements(&source, &destination).unwrap().requirements;
-                assert_eq!(
-                    requirements.codecs,
-                    ["aac-lc-encode".to_owned()].into_iter().collect(),
-                );
-            }
-        }
-    }
-
-    #[test]
     fn plans_mpeg_ts_rtp_to_srt_as_pass_through() {
         let source = SourceMediaProfile::RtpMp2t {
             bind_address: IpAddr::from([0, 0, 0, 0]),
             port: 5000,
             network_interface: None,
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::SrtMpegTs {
             host: "127.0.0.1".to_owned(),
             port: 6000,
             mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
 
         assert_eq!(
@@ -963,12 +1089,14 @@ mod tests {
             port: 6000,
             mode: SrtMode::Listener,
             network_interface: None,
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::SrtMpegTs {
             host: "127.0.0.1".to_owned(),
             port: 6002,
             mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
 
         assert_eq!(
@@ -1080,21 +1208,125 @@ mod tests {
     }
 
     #[test]
-    fn rejects_conversion_without_a_phase_one_profile() {
+    fn pcm_to_mpeg_ts_encodes_with_the_selected_codec_and_bitrate() {
         let source = SourceMediaProfile::AlsaL16 {
             device: "hw:1,0".to_owned(),
         };
-        let destination = DestinationMediaProfile::SrtMpegTs {
+        let mut destination = DestinationMediaProfile::SrtMpegTs {
             host: "127.0.0.1".to_owned(),
             port: 6000,
             mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
+        let estimate = estimate_pipeline_requirements(&source, &destination).unwrap();
+        assert_eq!(estimate.media_path.conversion(), MediaConversion::MpegTsEncode);
+        assert_eq!(estimate.requirements.codecs, ["aac-lc-encode".to_owned()].into_iter().collect());
+        assert_eq!(estimate.requirements.media_paths, ["alsa_l16_to_srt_mpeg_ts".to_owned()].into_iter().collect());
+        assert_eq!(estimate.requirements.egress_bits_per_second, Some(128_000));
+        if let DestinationMediaProfile::SrtMpegTs { audio_codec, audio_bitrate_kbps, .. } = &mut destination {
+            *audio_codec = Some(MpegTsAudioCodec::Mp3);
+            *audio_bitrate_kbps = Some(192);
+        }
+        let estimate = estimate_pipeline_requirements(&source, &destination).unwrap();
+        assert_eq!(estimate.requirements.codecs, ["mp3-encode".to_owned()].into_iter().collect());
+        assert_eq!(estimate.requirements.egress_bits_per_second, Some(192_000));
+        for (codec, bitrate, valid) in [
+            (None, 32, true), (None, 320, true), (None, 31, false), (None, 321, false),
+            (Some(MpegTsAudioCodec::Aac), 100, true), (Some(MpegTsAudioCodec::Mp3), 100, false),
+        ] {
+            if let DestinationMediaProfile::SrtMpegTs { audio_codec, audio_bitrate_kbps, .. } = &mut destination {
+                *audio_codec = codec;
+                *audio_bitrate_kbps = Some(bitrate);
+            }
+            assert_eq!(
+                validate_destination_profile(&destination).is_ok(), valid, "{codec:?} {bitrate}"
+            );
+        }
+    }
 
-        assert_eq!(
-            plan_media_path(&source, &destination),
-            Err(MediaProfileError::UnsupportedConversion)
-        );
+    #[test]
+    fn every_same_worker_pair_has_a_planned_path() {
+        let sources = [
+            SourceMediaProfile::AlsaL16 { device: "hw:0".to_owned() },
+            SourceMediaProfile::WasapiL16 { device: "endpoint".to_owned() },
+            SourceMediaProfile::SrtMpegTs {
+                host: "127.0.0.1".to_owned(), port: 6000, mode: SrtMode::Listener,
+                network_interface: None, audio_pid: Some(0x101),
+            },
+            SourceMediaProfile::UdpMpegTs {
+                bind_address: IpAddr::from([0, 0, 0, 0]), port: 5000,
+                network_interface: None, audio_pid: None,
+            },
+            SourceMediaProfile::Hls { uri: "http://127.0.0.1/index.m3u8".to_owned() },
+            SourceMediaProfile::Icecast { uri: "http://127.0.0.1:8000/arc".to_owned() },
+            SourceMediaProfile::RtpMp2t {
+                bind_address: IpAddr::from([0, 0, 0, 0]), port: 5000,
+                network_interface: None, audio_pid: None,
+            },
+            SourceMediaProfile::RtpL16 {
+                bind_address: IpAddr::from([0, 0, 0, 0]), port: 5004, payload_type: 96,
+                network_interface: None,
+            },
+            SourceMediaProfile::RtpL24 {
+                bind_address: IpAddr::from([0, 0, 0, 0]), port: 5004, payload_type: 96,
+                multicast_interface: None, network_interface: None,
+            },
+        ];
+        let destinations = [
+            DestinationMediaProfile::RtpL16 {
+                address: IpAddr::from([127, 0, 0, 1]), port: 5004, payload_type: 96,
+                packet_time_us: None, network_interface: None,
+            },
+            DestinationMediaProfile::RtpL24 {
+                address: IpAddr::from([127, 0, 0, 1]), port: 5004, payload_type: 96,
+                packet_time_us: None, network_interface: None,
+            },
+            DestinationMediaProfile::SrtMpegTs {
+                host: "127.0.0.1".to_owned(), port: 6000, mode: SrtMode::Caller,
+                network_interface: None, audio_codec: None, audio_bitrate_kbps: None,
+            },
+            DestinationMediaProfile::UdpMpegTs {
+                address: IpAddr::from([127, 0, 0, 1]), port: 5000,
+                network_interface: None, audio_codec: None, audio_bitrate_kbps: None,
+            },
+            DestinationMediaProfile::AlsaL16 { device: "hw:0".to_owned() },
+            DestinationMediaProfile::WasapiL16 { device: "endpoint".to_owned() },
+        ];
+        let mut planned = 0;
+        for source in &sources {
+            for destination in &destinations {
+                let path = MediaPath::new(source.kind(), destination.kind());
+                let result = estimate_pipeline_requirements(source, destination);
+                if path.requires_two_workers() {
+                    assert_eq!(result, Err(MediaProfileError::CrossWorkerRouteUnsupported), "{path}");
+                    continue;
+                }
+                let estimate = result.unwrap_or_else(|error| panic!("{path}: {error}"));
+                assert_eq!(estimate.media_path, path);
+                assert_eq!(MediaPath::parse(&path.id()), Some(path));
+                assert_eq!(path.to_string(), path.id());
+                if !path.is_legacy() {
+                    assert!(estimate.requirements.media_paths.contains(&path.id()), "{path}");
+                }
+                planned += 1;
+            }
+        }
+        assert_eq!(planned, 9 * 6 - 2);
+    }
+
+    #[test]
+    fn mpeg_ts_audio_pid_must_be_an_elementary_stream_pid() {
+        for (pid, valid) in [(0x0f, false), (0x10, true), (0x1ffe, true), (0x1fff, false)] {
+            let source = SourceMediaProfile::UdpMpegTs {
+                bind_address: IpAddr::from([0, 0, 0, 0]), port: 5000,
+                network_interface: None, audio_pid: Some(pid),
+            };
+            assert_eq!(
+                validate_source_profile(&source).err(),
+                (!valid).then_some(MediaProfileError::InvalidMpegTsAudioPid)
+            );
+        }
     }
 
     #[test]
@@ -1103,12 +1335,14 @@ mod tests {
             bind_address: IpAddr::from([0, 0, 0, 0]),
             port: 0,
             network_interface: None,
+            audio_pid: None,
         };
         let destination = DestinationMediaProfile::SrtMpegTs {
             host: "127.0.0.1".to_owned(),
             port: 6000,
             mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
 
         assert_eq!(
@@ -1282,11 +1516,13 @@ mod tests {
             bind_address: IpAddr::from([0, 0, 0, 0]),
             port: 5000,
             network_interface: None,
+            audio_pid: None,
         };
         let udp_destination = DestinationMediaProfile::UdpMpegTs {
             address: IpAddr::from([127, 0, 0, 1]),
             port: 5001,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         assert_eq!(
             plan_media_path(&udp_source, &udp_destination),
@@ -1316,24 +1552,6 @@ mod tests {
             Ok(MediaPath::IcecastToRtpL16)
         );
 
-        let rtp_source = SourceMediaProfile::RtpL16 {
-            bind_address: IpAddr::from([0, 0, 0, 0]),
-            port: 5004,
-            payload_type: 96,
-            network_interface: None,
-        };
-        let icecast_destination = DestinationMediaProfile::Icecast {
-            host: "127.0.0.1".to_owned(),
-            port: 8000,
-            mount: "/arc".to_owned(),
-            username: "source".to_owned(),
-            password: "test".to_owned(),
-            codec: StreamingCodec::Opus,
-        };
-        assert_eq!(
-            plan_media_path(&rtp_source, &icecast_destination),
-            Ok(MediaPath::RtpL16ToIcecast)
-        );
     }
 
     #[test]
@@ -1404,6 +1622,7 @@ mod tests {
             port: 6000,
             mode: SrtMode::Listener,
             network_interface: None,
+            audio_pid: None,
         };
 
         assert_eq!(
@@ -1438,6 +1657,7 @@ mod tests {
             port: 5000,
             mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         let cases = [
             (
@@ -1479,6 +1699,7 @@ mod tests {
                     bind_address: address,
                     port: 5000,
                     network_interface: None,
+                    audio_pid: None,
                 },
                 srt.clone(),
                 MediaPath::RtpMp2tToSrtMpegTs,
@@ -1491,6 +1712,7 @@ mod tests {
                     port: 5000,
                     mode: SrtMode::Listener,
                     network_interface: None,
+                    audio_pid: None,
                 },
                 srt,
                 MediaPath::SrtMpegTsToSrtMpegTs,
@@ -1617,7 +1839,7 @@ mod tests {
         let destination = DestinationMediaProfile::WasapiL16 { device: "test".to_owned() };
         let estimate = estimate_pipeline_requirements(&source, &destination).unwrap();
         assert_eq!(estimate.media_path, MediaPath::RtpL24ToWasapiL16);
-        assert_eq!(estimate.media_path.as_str(), "rtp_l24_to_wasapi_l16");
+        assert_eq!(estimate.media_path.id(), "rtp_l24_to_wasapi_l16");
         assert_eq!(estimate.requirements.source_adapter.as_deref(), Some("rtp_l24"));
         assert_eq!(estimate.requirements.destination_adapter.as_deref(), Some("wasapi_l16"));
         assert_eq!(estimate.requirements.platform, Some(Platform::Windows));
@@ -1656,22 +1878,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_native_paths_without_an_implementable_graph() {
-        let source = SourceMediaProfile::AlsaL16 { device: "null".to_owned() };
-        let destinations = [
-            DestinationMediaProfile::WasapiL16 { device: "test".to_owned() },
-            DestinationMediaProfile::UdpMpegTs {
-                address: IpAddr::from([127, 0, 0, 1]),
-                port: 5000,
-                network_interface: None,
-            },
-        ];
-        for destination in destinations {
-            assert_eq!(
-                estimate_pipeline_requirements(&source, &destination),
-                Err(MediaProfileError::UnsupportedConversion)
-            );
-        }
+    fn rejects_alsa_and_wasapi_on_one_route() {
+        let alsa = SourceMediaProfile::AlsaL16 { device: "null".to_owned() };
+        let wasapi = DestinationMediaProfile::WasapiL16 { device: "test".to_owned() };
+        assert_eq!(
+            estimate_pipeline_requirements(&alsa, &wasapi),
+            Err(MediaProfileError::CrossWorkerRouteUnsupported)
+        );
+        let wasapi = SourceMediaProfile::WasapiL16 { device: "test".to_owned() };
+        let alsa = DestinationMediaProfile::AlsaL16 { device: "null".to_owned() };
+        assert_eq!(
+            estimate_pipeline_requirements(&wasapi, &alsa),
+            Err(MediaProfileError::CrossWorkerRouteUnsupported)
+        );
     }
 
     #[test]
@@ -1684,6 +1903,7 @@ mod tests {
             port: 5000,
             mode: SrtMode::Caller,
             network_interface: None,
+            audio_codec: None, audio_bitrate_kbps: None,
         };
         assert_eq!(
             estimate_pipeline_requirements(&source, &destination),
@@ -1692,10 +1912,7 @@ mod tests {
         let source = SourceMediaProfile::AlsaL16 {
             device: "hw:0".to_owned(),
         };
-        assert_eq!(
-            estimate_pipeline_requirements(&source, &destination),
-            Err(MediaProfileError::UnsupportedConversion)
-        );
+        assert!(estimate_pipeline_requirements(&source, &destination).is_ok());
     }
 
     #[test]

@@ -45,6 +45,12 @@ GPO outputs and `GPO:... STATE:H/L/P` commands were deployed on 2026-12-14
 worker restart; all 11 running pipelines and output claims were preserved.
 No GPO outputs are configured yet; see [GPO outputs](#gpo-outputs). The
 rollback override is `compose.phase45.yaml.before-gpo-32d118d3`.
+Phase 6 any-to-any routing was deployed later on 2026-12-14 with
+`arc-phase6-{api,ui,worker}:32d118d3`. The approved worker restart briefly
+interrupted audio; all 11 running routes and output claims recovered. HLS and
+Icecast outputs are no longer available. Roll back with
+`compose.phase45.yaml.before-phase6-32d118d3` (the previous API, UI and
+worker images).
 
 The deployment uses `compose.phase45.yaml` through `./compose-media` in
 `/home/woafr/arc-ui-preview`. The API retains its loopback-only HTTP publishing.

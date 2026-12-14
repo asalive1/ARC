@@ -1,9 +1,12 @@
 # Any-input-to-any-output routing review
 
 **Snapshot: 2026-12-14.** This is the Phase 6 plan in the
-[delivery plan](delivery-plan.md); nothing in this document is implemented
-yet. It answers: what would it take for every ARC input type to route to every
-ARC output type (for example ALSA input -> UDP MPEG-TS output)?
+[delivery plan](delivery-plan.md). It answers: what would it take for every
+ARC input type to route to every ARC output type (for example ALSA input ->
+UDP MPEG-TS output)? Classes A-D and the HLS/Icecast output removal are
+implemented, tested and deployed to the test server on 2026-12-14, but **not yet operator- or
+soak-validated**;
+see [Implementation status](#implementation-status). Class E is deferred.
 
 ## Scope
 
@@ -118,6 +121,50 @@ other.
 - **Licensing:** classes A-D need no new packages (`voaacenc`/`libvo-aacenc`,
   LAME, mpg123, LGPL libav decoders, `mpegtsmux`/`tsdemux` are already in
   the image). Any new codec (MP2 encode, AC-3) requires a licensing review.
+
+## Implementation status
+
+Implemented and deployed to the test server on 2026-12-14; operator validation is pending.
+The Linux worker advertises all 50 Linux same-worker paths:
+
+- **Planner.** `MediaPath` is now `<source kind>_to_<destination kind>`.
+  The 24 previously listed paths keep their exact graphs and resource
+  estimates, so existing assignments and older workers are unaffected. Other
+  paths are composed from the source family (PCM or MPEG-TS), the
+  destination family and a conversion (`pass_through`, `mpeg_ts_decode` or
+  `mpeg_ts_encode`). Composed paths are only placed on workers that advertise
+  the exact path, which a worker does when it has the adapters and the
+  conversion elements. ALSA and WASAPI on one route are rejected
+  (`invalid_media_profile`, HTTP 422) with guidance to chain an RTP output
+  and an RTP input. 64 of 66 pairs are plannable.
+- **Class A/B.** PCM -> PCM and TS -> TS reuse the existing branch graphs.
+- **Class C.** Each PCM destination branch demuxes (`tsdemux`) and decodes
+  AAC (`aacparse ! avdec_aac`) or MPEG audio (`mpegaudioparse !
+  mpg123audiodec`) to 48 kHz stereo PCM. Inputs gain an optional `audioPid`
+  (16-8190); without it the first audio stream is used. A missing PID or an
+  unsupported codec fails the route with a clear error.
+- **Class D.** UDP/SRT MPEG-TS outputs gain `audioCodec` (`aac` default or
+  `mp3`) and `audioBitrateKbps` (default 128; AAC 32-320, MP3 standard
+  rates). PCM inputs are encoded (`voaacenc ! aacparse` or `lamemp3enc !
+  mpegaudioparse`) into `mpegtsmux`. MPEG-TS inputs still pass through
+  unchanged and ignore these fields.
+- **HLS and Icecast outputs** are removed from the domain, worker, API,
+  OpenAPI and UI. They remain inputs.
+
+Differences from the proposal above:
+
+- Decode runs **per destination branch**, not in one shared decoded tee per
+  source. This is simpler and isolates branch failures, but N PCM outputs of
+  one TS input decode N times. A shared decoded tee is a Phase 7
+  optimization.
+- No `identity sync=true` is added after decode: TS inputs are live network
+  sources, so output follows arrival timing. Long-run drift against device
+  clocks still needs the soak test.
+- Composed paths use 2 capacity units, the same as the previous paths, until
+  decode/encode cost is measured on the test server.
+- The worker's generic streaming start/recovery protocol (previously used
+  only by HLS/Icecast outputs) is now unused and left in place for Phase 7
+  cleanup.
 
 ## Suggested order
 

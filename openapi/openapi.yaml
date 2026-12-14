@@ -1894,6 +1894,31 @@ components:
       minLength: 1
       maxLength: 255
       description: Optional worker interface name. Omit for system routing; strict device selection currently requires a matching capable Linux worker.
+    MpegTsAudioPid:
+      type: integer
+      minimum: 16
+      maximum: 8190
+      description: Optional MPEG-TS elementary-stream PID decoded when this input feeds a PCM output. Omit to use the first audio stream. Ignored for MPEG-TS pass-through.
+    MpegTsAudioCodec:
+      type: string
+      enum: [aac, mp3]
+      default: aac
+      description: Codec ARC encodes when a PCM or decoded input feeds this MPEG-TS output. MPEG-TS inputs pass through unchanged.
+    MpegTsAudioBitrate:
+      type: integer
+      minimum: 32
+      maximum: 320
+      default: 128
+      description: Encoder bitrate in kbps. MP3 accepts 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320.
+    MediaPath:
+      type: string
+      pattern: "^(alsa_l16|wasapi_l16|rtp_l16|rtp_l24|rtp_mp2t|udp_mpeg_ts|srt_mpeg_ts|hls|icecast|zephyr_connect_rtp|zephyr_connect_tcp)_to_(alsa_l16|wasapi_l16|rtp_l16|rtp_l24|udp_mpeg_ts|srt_mpeg_ts)$"
+      description: >-
+        Planned media path, formed as <source kind>_to_<destination kind>. Any
+        same-worker source and destination kinds may be planned; PCM routes are
+        converted, MPEG-TS inputs feeding PCM outputs are decoded, and PCM inputs
+        feeding MPEG-TS outputs are encoded with the destination's codec and
+        bitrate. Routes that need both ALSA and WASAPI are rejected.
     CreateSourceRequest:
       type: object
       required: [friendlyName, profile]
@@ -1992,6 +2017,7 @@ components:
             bindAddress: {type: string}
             port: {type: integer, minimum: 1, maximum: 65535}
             networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
+            audioPid: {$ref: "#/components/schemas/MpegTsAudioPid"}
         - type: object
           required: [kind, uri]
           properties:
@@ -2031,6 +2057,7 @@ components:
               type: string
               enum: [caller, listener]
             networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
+            audioPid: {$ref: "#/components/schemas/MpegTsAudioPid"}
         - type: object
           required: [kind, bindAddress, port]
           properties:
@@ -2038,6 +2065,7 @@ components:
               type: string
               const: rtp_mp2t
             networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
+            audioPid: {$ref: "#/components/schemas/MpegTsAudioPid"}
             bindAddress:
               type: string
             port:
@@ -2275,7 +2303,7 @@ components:
                   maxItems: 5
                   items: {type: [integer, "null"], minimum: 0, maximum: 4}
     DestinationMediaProfile:
-      description: RTP L24 uses 48 kHz stereo linear PCM and an endpoint-local dynamic payload type.
+      description: RTP L24 uses 48 kHz stereo linear PCM and an endpoint-local dynamic payload type. HLS and Icecast are input-only.
       oneOf:
         - type: object
           required: [kind, address, port]
@@ -2284,28 +2312,8 @@ components:
             address: {type: string}
             port: {type: integer, minimum: 1, maximum: 65535}
             networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
-        - type: object
-          required: [kind, location]
-          properties:
-            kind: {type: string, const: hls}
-            location:
-              type: string
-              minLength: 1
-              description: Worker-local segment path ending in .ts, with exactly one %05d or %d placeholder in the filename. The directory must exist and be writable. Playlist is written at this path plus .m3u8; serve the directory separately over HTTP.
-              example: /var/lib/arc/hls/segment%05d.ts
-        - type: object
-          required: [kind, host, port, mount, username, password, codec]
-          properties:
-            kind: {type: string, const: icecast}
-            host: {type: string, minLength: 1}
-            port: {type: integer, minimum: 1, maximum: 65535}
-            mount: {type: string, minLength: 1}
-            username: {type: string, minLength: 1}
-            password: {type: string, minLength: 1}
-            codec:
-              type: string
-              enum: [aac, mp3, opus]
-              description: MP3 and Ogg/Opus publishing are supported when installed on the worker. AAC is reserved in the schema but rejected explicitly until a compatible publisher is available.
+            audioCodec: {$ref: "#/components/schemas/MpegTsAudioCodec"}
+            audioBitrateKbps: {$ref: "#/components/schemas/MpegTsAudioBitrate"}
         - type: object
           required: [kind, device]
           properties:
@@ -2378,6 +2386,8 @@ components:
               type: string
               enum: [caller, listener]
             networkInterface: {$ref: "#/components/schemas/NetworkInterfaceSelection"}
+            audioCodec: {$ref: "#/components/schemas/MpegTsAudioCodec"}
+            audioBitrateKbps: {$ref: "#/components/schemas/MpegTsAudioBitrate"}
     RoutePlanRequest:
       type: object
       required: [source, destination]
@@ -2390,10 +2400,7 @@ components:
       type: object
       required: [mediaPath, estimate]
       properties:
-        mediaPath:
-          type: string
-          enum:
-            [alsa_l16_to_rtp_l16, alsa_l16_to_rtp_l24, rtp_l16_to_rtp_l16, rtp_l16_to_rtp_l24, rtp_l24_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, hls_to_rtp_l24, icecast_to_rtp_l16, icecast_to_rtp_l24, rtp_l16_to_hls, rtp_l24_to_hls, rtp_l16_to_icecast, rtp_l24_to_icecast, rtp_l16_to_alsa_l16, rtp_l24_to_alsa_l16, rtp_l16_to_wasapi_l16, rtp_l24_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_rtp_to_rtp_l24, zephyr_connect_tcp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l24]
+        mediaPath: {$ref: "#/components/schemas/MediaPath"}
         estimate:
           $ref: "#/components/schemas/RouteResourceEstimate"
     PlanRouteAssignmentRequest:
@@ -2429,10 +2436,7 @@ components:
         state:
           type: string
           enum: [planned, unavailable, waiting, cancelled]
-        mediaPath:
-          type: string
-          enum:
-            [alsa_l16_to_rtp_l16, alsa_l16_to_rtp_l24, rtp_l16_to_rtp_l16, rtp_l16_to_rtp_l24, rtp_l24_to_rtp_l16, rtp_l24_to_rtp_l24, rtp_mp2t_to_srt_mpeg_ts, srt_mpeg_ts_to_srt_mpeg_ts, udp_mpeg_ts_to_udp_mpeg_ts, udp_mpeg_ts_to_srt_mpeg_ts, srt_mpeg_ts_to_udp_mpeg_ts, hls_to_rtp_l16, hls_to_rtp_l24, icecast_to_rtp_l16, icecast_to_rtp_l24, rtp_l16_to_hls, rtp_l24_to_hls, rtp_l16_to_icecast, rtp_l24_to_icecast, rtp_l16_to_alsa_l16, rtp_l24_to_alsa_l16, rtp_l16_to_wasapi_l16, rtp_l24_to_wasapi_l16, alsa_l16_to_alsa_l16, alsa_l16_to_wasapi_l16, alsa_l16_to_udp_mpeg_ts, zephyr_connect_rtp_to_rtp_l16, zephyr_connect_rtp_to_rtp_l24, zephyr_connect_tcp_to_rtp_l16, zephyr_connect_tcp_to_rtp_l24]
+        mediaPath: {$ref: "#/components/schemas/MediaPath"}
         estimate:
           $ref: "#/components/schemas/RouteResourceEstimate"
         assignment:

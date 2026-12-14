@@ -19,11 +19,11 @@ already locked `sysinfo` crate and adds it to `arc-gstreamer`. Strict Linux
 UDP interface binding also uses the Rust `gio` and `socket2` crates. Recheck
 their complete platform-specific dependency closure, notices and distribution
 inventory before release; this feature change is not a release approval.
-The experimental 2026-12-14 test deployment uses `arc-gpo-api:32d118d3`,
-`arc-interface-worker:32d118d3`, and `arc-gpo-ui:32d118d3`. The API and UI
-images were rebuilt from the existing Dockerfiles for the GPO slice with no new
-dependencies; the 2026-12-11 `arc-interface-{api,ui}:32d118d3` images remain
-the rollback.
+The experimental 2026-12-14 test deployment uses
+`arc-phase6-{api,ui,worker}:32d118d3`, rebuilt from the existing Dockerfiles
+for Phase 6 with no new dependencies. The previous `arc-gpo-api:32d118d3`,
+`arc-gpo-ui:32d118d3` and `arc-interface-worker:32d118d3` images remain the
+rollback; before Phase 6 the GPO slice rebuilt only the API and UI images.
 
 The 2026-12-04 experimental test deployment now uses
 `arc-phase45-api:20261204`, `arc-phase45-ui:20261204` and
@@ -242,6 +242,15 @@ Opus, Ogg and Shout plugin modules. Review the actual libmp3lame, libopus,
 libogg, libshout and transitive dependencies/notices before production
 allowlisting; factory presence or plugin metadata is not release approval.
 No Cargo manifests, production Dockerfiles or deployed images changed.
+
+Phase 6 any-to-any routing (source tree, 2026-12-14) adds no package or
+manifest. It reuses the already-inventoried `voaacenc`/`aacparse` and
+`lamemp3enc`/`mpegaudioparse` encoders with `mpegtsmux` for PCM to MPEG-TS,
+and `tsdemux` with `avdec_aac` (decoder-only FFmpeg) or `mpg123audiodec` for
+MPEG-TS to PCM. Removing HLS and Icecast outputs means ARC no longer selects
+`hlssink2`, `splitmuxsink`, `shout2send` or the Opus/Ogg encoders; their
+packages may still be present in the worker image until a later image
+reduction, and the notice review above still applies while they ship.
 
 Icecast 2.4.4 was installed solely as an isolated, loopback test-server
 executable and is not linked into, included with or selected as an ARC

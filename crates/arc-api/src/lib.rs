@@ -6023,6 +6023,7 @@ mod tests {
             },
             last_heartbeat: Utc::now(),
         };
+        expire_existing_test_workers(&pool).await;
         let registry = PgWorkerRegistry::new(pool.clone());
         registry
             .register(worker.clone())
@@ -8108,6 +8109,7 @@ mod tests {
         );
         drop(app);
         let worker_id = Uuid::new_v4();
+        expire_existing_test_workers(&pool).await;
         let registry = PgWorkerRegistry::new(pool.clone());
         let mut worker = Worker {
             id: worker_id,
@@ -8189,6 +8191,15 @@ mod tests {
         );
     }
 
+    /// Placement picks the lowest eligible worker ID, so workers left by earlier
+    /// tests in the shared database must not stay eligible.
+    pub(crate) async fn expire_existing_test_workers(pool: &arc_infrastructure::postgres::PgPool) {
+        sqlx::query("UPDATE workers SET last_heartbeat = clock_timestamp() - interval '1 day'")
+            .execute(pool)
+            .await
+            .expect("existing test workers expire");
+    }
+
     #[tokio::test]
     #[ignore = "requires an isolated PostgreSQL database; set DATABASE_URL and run ignored tests"]
     async fn assignment_planning_api_pins_revisions() {
@@ -8255,6 +8266,7 @@ mod tests {
             },
             last_heartbeat: Utc::now(),
         };
+        expire_existing_test_workers(&pool).await;
         let registry = PgWorkerRegistry::new(pool.clone());
         registry.register(worker.clone()).await.unwrap();
         worker.state = WorkerState::Accepting;
@@ -8532,6 +8544,7 @@ mod tests {
             },
             last_heartbeat: Utc::now(),
         };
+        expire_existing_test_workers(&pool).await;
         let registry = PgWorkerRegistry::new(pool.clone());
         registry
             .register(worker.clone())
@@ -8804,6 +8817,7 @@ mod tests {
             },
             last_heartbeat: Utc::now(),
         };
+        expire_existing_test_workers(&pool).await;
         let registry = PgWorkerRegistry::new(pool.clone());
         registry
             .register(worker.clone())

@@ -761,6 +761,7 @@ mod tests {
             },
             last_heartbeat: Utc::now(),
         };
+        crate::tests::expire_existing_test_workers(&pool).await;
         let registry = PgWorkerRegistry::new(pool.clone());
         worker.capabilities.platform = Some(arc_domain::Platform::Linux);
         worker.capabilities.architecture = Some(arc_domain::Architecture::X86_64);

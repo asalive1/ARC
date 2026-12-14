@@ -46,9 +46,9 @@ fleet, physical endpoint, long-soak or release/license acceptance.
   supports AAC and MPEG audio only and decodes once per PCM output branch.
   Composed paths reserve two capacity units pending measurement. The worker's
   asynchronous streaming-start protocol, used only by the removed HLS/Icecast
-  outputs, is unused and scheduled for Phase 7 cleanup. One existing Zephyr
-  bind-failure GStreamer test and seven PostgreSQL infrastructure tests also
-  fail on the unchanged baseline.
+  outputs, is unused and scheduled for Phase 7 cleanup. Seven ignored
+  PostgreSQL infrastructure tests outside CI still fail when run together on
+  one shared database, as they did before Phase 6.
 - Phase 4 UDP/SRT pass-through corrections are source-tree only, not deployed.
   Isolated tests verify exact encoded bytes, single/shared graphs, restart,
   mixed-output fan-out, sibling Stop isolation and generated UDP AAC preview.

@@ -4478,8 +4478,24 @@ mod tests {
         );
         assert!(state.source_groups[&identity].zephyr_task.is_none());
         assert!(state.source_groups[&identity].active_branches.is_empty());
+        let failed = state.pipelines.remove(&first).unwrap();
+        assert!(matches!(failed.observed_state, PipelineObservedState::Failed));
+        assert!(failed.branch.is_none() && failed.tee_pad.is_none());
 
+        // A failed start is cleaned up; the controller prepares again before retrying.
         drop(reservation);
+        let first = Uuid::new_v4();
+        prepare_shared_pipeline(
+            &mut state,
+            first,
+            1,
+            "first test branch retry".to_owned(),
+            identity,
+            shared_source_description(&source).unwrap(),
+            "queue ! appsink sync=false async=false".to_owned(),
+        )
+        .unwrap();
+        attach_zephyr_profile(&mut state, identity, &source).unwrap();
         start_shared_pipeline(&mut state, first).unwrap();
         assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, receive_port)).is_err());
         let second = Uuid::new_v4();
